@@ -128,3 +128,15 @@ for the next one added.
 The loan amortisation work is fork-local, so this convention is too. It would
 still be worth proposing upstream on its own merits, but as a discussion rather
 than as a rule that arrived inside an unrelated change.
+
+### Tests: one clock per assertion
+
+A test that freezes time with `travel_to` and asserts against a fixed date must
+not also read fixtures dated from the real clock (`3.days.ago` in a YAML
+fixture, or created before `travel_to`). `travel_to` does not move fixtures, so
+the test passes on most days and fails on the one day the real-clock fixture
+lands on the asserted date. Upstream's `accounts_controller_test.rb:1630` did
+this and failed every CI run on 2026-11-29. When you review a test, check every
+date it asserts: it must come from the frozen clock or a fixture with a fixed
+date, or the assertion must be scoped to the element that holds the frozen-clock
+figure.
