@@ -1,9 +1,17 @@
 class MercuryItem::Importer
-  attr_reader :mercury_item, :mercury_provider
+  # Mercury's largest and default page of transactions.
+  TRANSACTIONS_PAGE_SIZE = 1000
+  # Stops a paging loop whose pages never come back short.
+  MAX_TRANSACTION_PAGES = 100
 
-  def initialize(mercury_item, mercury_provider:)
+  attr_reader :mercury_item, :mercury_provider, :sync_start_date
+
+  # sync_start_date: an explicit window start (the sync's), which overrides
+  # where each account's fetch would otherwise start.
+  def initialize(mercury_item, mercury_provider:, sync_start_date: nil)
     @mercury_item = mercury_item
     @mercury_provider = mercury_provider
+    @sync_start_date = sync_start_date
   end
 
   def import
@@ -191,11 +199,7 @@ class MercuryItem::Importer
       Rails.logger.info "MercuryItem::Importer - Fetching transactions for account #{mercury_account.account_id} from #{start_date}"
 
       begin
-        # Fetch transactions
-        transactions_data = mercury_provider.get_account_transactions(
-          mercury_account.account_id,
-          start_date: start_date
-        )
+        transactions_data = fetch_transaction_pages(mercury_account, start_date: start_date)
 
         # Validate response structure
         unless transactions_data.is_a?(Hash)
@@ -282,7 +286,71 @@ class MercuryItem::Importer
       end
     end
 
+    # Every page from start_date, each transaction id once. A short page is the
+    # last: Mercury does not document what the response's total counts. A full
+    # page with no new ids ends it too, with a warning, for an API that ignores
+    # the offset.
+    def fetch_transaction_pages(mercury_account, start_date:)
+      transactions = []
+      seen_ids = Set.new
+
+      MAX_TRANSACTION_PAGES.times do |page|
+        data = mercury_provider.get_account_transactions(
+          mercury_account.account_id,
+          start_date: start_date,
+          offset: page * transactions_page_size,
+          limit: transactions_page_size
+        )
+        return nil unless data.is_a?(Hash)
+
+        batch = data[:transactions].to_a
+        transactions.concat(batch)
+        return { transactions: unique_transactions(transactions) } if batch.size < transactions_page_size
+
+        new_ids = batch.filter_map { |tx| tx.with_indifferent_access[:id] if tx.is_a?(Hash) }.to_set - seen_ids
+        if new_ids.empty?
+          Rails.logger.warn "MercuryItem::Importer - Stopped paging transactions for account #{mercury_account.account_id}: a full page repeated earlier ids"
+          DebugLogEntry.capture(
+            category: "provider_sync_warning",
+            level: "warn",
+            message: "Stopped paging transactions: a full page repeated earlier ids; later transactions may not be fetched",
+            source: self.class.name,
+            provider_key: "mercury",
+            family: mercury_item.family,
+            account_provider: mercury_account.account_provider,
+            metadata: { mercury_item_id: mercury_item.id, account_id: mercury_account.account_id, offset: page * transactions_page_size, page_size: transactions_page_size }
+          )
+          return { transactions: unique_transactions(transactions) }
+        end
+
+        seen_ids.merge(new_ids)
+      end
+
+      Rails.logger.warn "MercuryItem::Importer - Stopped paging transactions for account #{mercury_account.account_id} after #{MAX_TRANSACTION_PAGES} pages"
+      DebugLogEntry.capture(
+        category: "provider_sync_warning",
+        level: "warn",
+        message: "Stopped paging transactions at the page cap; later transactions were not fetched",
+        source: self.class.name,
+        provider_key: "mercury",
+        family: mercury_item.family,
+        account_provider: mercury_account.account_provider,
+        metadata: { mercury_item_id: mercury_item.id, account_id: mercury_account.account_id, pages: MAX_TRANSACTION_PAGES, page_size: transactions_page_size }
+      )
+      { transactions: unique_transactions(transactions) }
+    end
+
+    def unique_transactions(transactions)
+      transactions.uniq { |tx| tx.is_a?(Hash) ? tx.with_indifferent_access[:id] : tx }
+    end
+
+    def transactions_page_size
+      TRANSACTIONS_PAGE_SIZE
+    end
+
     def determine_sync_start_date(mercury_account)
+      return sync_start_date if sync_start_date.present?
+
       # Check if this account has any stored transactions
       # If not, treat it as a first sync for this account even if the item has been synced before
       has_stored_transactions = mercury_account.raw_transactions_payload.to_a.any?

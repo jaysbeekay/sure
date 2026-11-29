@@ -1,6 +1,14 @@
 ---
 pt-BR:
   lunchflow_items:
+    syncer:
+      accounts_failed:
+        one: "Importação do Lunchflow: %{count} conta não foi atualizada"
+        other: "Importação do Lunchflow: %{count} contas não foram atualizadas"
+      import_failed_with_error: "Importação do Lunchflow: %{error}"
+      transactions_failed:
+        one: "Importação do Lunchflow: falha ao buscar transações de %{count} conta"
+        other: "Importação do Lunchflow: falha ao buscar transações de %{count} contas"
     api_error:
       title: Erro de conexão com o Lunch Flow
       unable_to_connect: Não é possível conectar ao Lunch Flow
@@ -115,7 +123,7 @@ pt-BR:
       api_error: "Erro da API: %{message}"
       fetch_failed: Não foi possível buscar as contas
       no_accounts_to_setup: Nenhuma conta para configurar
-      no_api_key: A chave de API do Lunch Flow não está configurada. Verifique as configurações da sua conexão.
+      no_api_token: A chave de API do Lunch Flow não está configurada. Verifique as configurações da sua conexão.
       page_title: Configurar contas do Lunch Flow
       account_types:
         skip: Ignorar esta conta
