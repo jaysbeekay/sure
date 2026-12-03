@@ -971,6 +971,19 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     assert_select "[data-portfolio-issue-kind='ambiguous_constituent'] li", text: /DUAL/
   end
 
+  test "data quality names a position that went below zero and links to its account's holdings" do
+    security = Security.create!(ticker: "SHORT", name: "Below zero")
+    Holding.create!(account: accounts(:investment), security: security, date: 2.days.ago.to_date, qty: 1, price: 10, amount: 10, currency: "USD")
+      .update_columns(qty: -3, amount: -30)
+
+    get portfolio_path
+    assert_response :success
+
+    assert_select "[data-portfolio-issue-kind='negative_position'] li", text: /SHORT/
+    assert_select "[data-portfolio-issue-kind='negative_position'] a[href=?]", account_path(accounts(:investment), tab: "holdings"),
+                  text: I18n.t("portfolios.data_quality.below_zero", date: I18n.l(2.days.ago.to_date, format: :long))
+  end
+
   test "data quality lists the reasons and hides itself when there is nothing to fix" do
     unpriced = Security.create!(ticker: "NOPX", name: "Unpriced")
     offline = Security.create!(ticker: "OFFL", name: "Offline", offline: true)

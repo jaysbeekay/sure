@@ -3770,6 +3770,27 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_equal [ [ :negative_position, security ] ], @statement.data_quality_issues.map { |i| [ i.kind, i.security ] }
   end
 
+  # The batch reads every investment account at once; it must answer as
+  # Account#negative_positions does for each, a linked account included.
+  test "data_quality_issues reads negative positions as each account does, skipping linked accounts" do
+    manual = create_investment_account(balance: 5000)
+    other = create_investment_account(balance: 5000)
+    linked = create_investment_account(balance: 5000)
+    item = @family.coinstats_items.create!(name: "CoinStats", api_key: "test-key")
+    AccountProvider.create!(account: linked, provider: item.coinstats_accounts.create!(name: "Linked", currency: "USD"))
+    security = create_portfolio_security
+    [ manual, other, linked ].each_with_index do |account, i|
+      Holding.create!(account: account, security: security, date: (3 + i).days.ago.to_date, qty: 1, price: 10, amount: 10, currency: "USD")
+        .update_columns(qty: -(i + 1), amount: -10 * (i + 1))
+    end
+
+    issues = InvestmentStatement.new(@family).data_quality_issues.select { |i| i.kind == :negative_position }
+
+    expected = [ manual, other, linked ].flat_map { |account| account.negative_positions.map { |position| [ account, position ] } }
+    assert_equal 2, expected.size, "the linked account reports none of its own"
+    assert_equal expected.sort_by { |account, _| account.id }, issues.map { |i| [ i.account, i.detail ] }.sort_by { |account, _| account.id }
+  end
+
   test "data_quality_issues issues a bounded number of queries" do
     account = create_investment_account(balance: 5000)
     6.times do |i|
