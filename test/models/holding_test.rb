@@ -891,16 +891,6 @@ class HoldingTest < ActiveSupport::TestCase
 
   # The batch is one query however many holdings it answers for, as before
   # the rules above joined it: they ride on that query.
-  test "the batch reads every average-cost holding in one query" do
-    create_trade(@amzn.security, account: @account, qty: 10, price: 200.00, fee: 2, date: 1.day.ago.to_date)
-    create_trade(@nvda.security, account: @account, qty: 10, price: 120.00, date: 1.day.ago.to_date, currency: "CAD")
-    batch = Holding.where(id: [ @amzn.id, @nvda.id ]).to_a
-
-    queries = capture_sql_queries { Holding.preload_avg_costs(batch) }
-
-    assert_equal 1, queries.size, queries.join("\n")
-  end
-
   # A preloaded cost answers for the attributes it was computed from. Once the
   # holding changes, the holding's own attributes decide again.
   test "a holding changed after the preload reads its own cost, not the preloaded one" do

@@ -355,7 +355,8 @@ class InvestmentStatement
   # quote dates from two queries, so the list is bounded regardless of the
   # number of holdings. A position that went below zero on any day
   # (Account#negative_positions, the account page's warning) is flagged even
-  # once it recovered, so it reads a few queries per investment account.
+  # once it recovered, read for every investment account at once
+  # (#negative_positions_by_account).
   # A fund whose constituents name an ambiguous listing is flagged too
   # (#ambiguous_constituent_issues). `as_of` is the price cut-off only; the
   # holdings are today's.
@@ -365,8 +366,8 @@ class InvestmentStatement
 
     issues = []
 
-    investment_accounts.each do |account|
-      account.negative_positions.each do |position|
+    negative_positions_by_account.each do |account, positions|
+      positions.each do |position|
         issues << DataQualityIssue.new(kind: :negative_position, holding: nil, security: position.security, detail: position, account: account)
       end
     end
@@ -1599,6 +1600,31 @@ class InvestmentStatement
     # (not a carried-forward or provisional row, nor a zero placeholder, which
     # the price importer skips too), or the date of a holding a provider
     # synced with its own price, whichever is later.
+    # Account#negative_positions for every investment account, in three
+    # queries however many accounts there are, so the portfolio page's query
+    # count does not grow with them. The same rules: unlinked accounts only,
+    # standard securities, rows the provider did not write.
+    def negative_positions_by_account
+      accounts = investment_accounts.where.not(id: Account.linked.select(:id)).to_a
+      return {} if accounts.empty?
+
+      rows = Holding
+        .joins(:security)
+        .merge(Security.standard)
+        .where(account_id: accounts.map(&:id), account_provider_id: nil)
+        .where("holdings.qty < 0")
+        .group(:account_id, :security_id)
+        .pluck(:account_id, :security_id, Arel.sql("MIN(holdings.date)"), Arel.sql("MIN(holdings.qty)"))
+      return {} if rows.empty?
+
+      securities = Security.where(id: rows.map(&:second)).index_by(&:id)
+      accounts_by_id = accounts.index_by(&:id)
+      rows.group_by(&:first).to_h do |account_id, account_rows|
+        positions = account_rows.map { |_, security_id, first_date, lowest_qty| Account::NegativePosition.new(securities[security_id], first_date, lowest_qty) }
+        [ accounts_by_id[account_id], positions ]
+      end
+    end
+
     def latest_quote_dates(as_of)
       @latest_quote_dates ||= {}
       @latest_quote_dates[as_of] ||= read_latest_quote_dates(as_of)

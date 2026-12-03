@@ -1067,11 +1067,17 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
   #             confirmed transfers, and the balance sheet and account cards
   #             each preload a Crypto accountable; the account_shares
   #             preload is gone, one fewer. All once per page
+  #  123 -> 126 merged with the 2026-12-03 upstream sync. Measured in the same
+  #             environment: 123 on the 2026-11-24 sync, 126 here. Upstream's
+  #             average-cost preload reads splits in a query of its own
+  #             (we-promise/sure#4151), and data quality now flags positions
+  #             that went below zero, read for all investment accounts at once
+  #             (an accounts query and a holdings query). All once per page
   #
   # No rise is per holding, and the comparison's is bounded rather than
   # merely small: the two tests above prove both, and those assertions -- not
   # this constant -- are the ones that matter.
-  PORTFOLIO_QUERY_CEILING = 123
+  PORTFOLIO_QUERY_CEILING = 126
 
   # The section hides itself on every fixture family, so nothing rendered this
   # partial and CI green said nothing about it. One measurable disposal and one

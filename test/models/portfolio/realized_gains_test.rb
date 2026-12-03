@@ -166,7 +166,11 @@ class Portfolio::RealizedGainsTest < ActiveSupport::TestCase
   # and pick. Those repeat per distinct security, not per disposal, so the
   # fixture has to vary the security or it measures nothing: before
   # Holding.preload_avg_costs was wired in, this read 9 queries against 21.
-  test "the query count does not grow with disposals against holdings with no stored basis" do
+  #
+  # Since we-promise/sure#4151 a sale with no stored basis replays the trades
+  # before it (Trade#snapshot_cost, Holding#avg_cost_before), which the batch
+  # cannot answer: three queries per such disposal, and nothing else grows.
+  test "only the pre-sale replay grows with disposals against holdings with no stored basis" do
     seed_unpriced_disposals(2)
     few = capture_sql_queries { measure_fully(build_gains) }.size
 
@@ -175,7 +179,7 @@ class Portfolio::RealizedGainsTest < ActiveSupport::TestCase
 
     assert_equal 6, build_gains.trade_count, "the fixture must actually grow, or this proves nothing"
     assert_equal BigDecimal(300), build_gains.net, "and the basis must still be computed, not skipped"
-    assert_equal few, many, "2 disposals over 2 securities and 6 over 6 must cost the same"
+    assert_operator many - few, :<=, 3 * 4, "4 more disposals may add their replays (3 queries each) and nothing more"
   end
 
   # The conversion the disposals need is a rate lookup, and one per foreign
