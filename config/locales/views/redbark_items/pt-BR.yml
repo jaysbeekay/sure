@@ -24,13 +24,13 @@ pt-BR:
     sync:
       success: Sincronização iniciada
     panel:
+      save_and_connect: Salvar configuração
+      update_connection: Atualizar configuração
       step_1: Crie uma chave de API em app.redbark.com, em Settings
       step_2: Insira sua chave de API abaixo e clique no botão Salvar
       step_3: Após conectar com sucesso, acesse a aba Contas para configurar as novas contas
       optional: (Opcional)
       optional_with_default: (opcional, padrão %{default_value})
-      save_button: Salvar configuração
-      update_button: Atualizar configuração
       fields:
         api_key:
           label: Chave de API
@@ -42,9 +42,6 @@ pt-BR:
       success: Conexão com a Redbark atualizada
     destroy:
       success: Conexão com a Redbark removida
-      unlink_failed:
-        one: Não foi possível desvincular %{count} conta. Tente novamente.
-        other: Não foi possível desvincular %{count} contas. Tente novamente.
     index:
       title: Conexões Redbark
     loading:
@@ -55,12 +52,8 @@ pt-BR:
       delete: Excluir conexão
       deletion_in_progress: exclusão em andamento...
       error: Erro
-      more_accounts_available:
-        one: "%{count} conta adicional disponível"
-        other: "%{count} contas adicionais disponíveis"
       no_accounts_description: Esta conexão ainda não tem contas vinculadas.
       no_accounts_title: Nenhuma conta
-      provider_name: Redbark
       requires_update: A conexão precisa ser atualizada
       setup_action: Configurar novas contas
       setup_description: "%{linked} de %{total} contas vinculadas. Escolha os tipos de conta para as contas recém-importadas da Redbark."
@@ -88,24 +81,15 @@ pt-BR:
       account_already_linked: Esta conta já está vinculada a um provedor
       all_accounts_already_linked: Todas as contas da Redbark já estão vinculadas
       api_error: "Erro da API: %{message}"
-      balance_label: "Saldo:"
       cancel: Cancelar
-      cancel_button: Cancelar
       configure_name_in_provider: Não é possível importar - configure o nome da conta na Redbark
-      connect_hint: Conecte uma conta da Redbark para ativar a sincronização automática.
       description: Selecione uma conta da Redbark para vincular a esta conta. As transações serão sincronizadas e desduplicadas automaticamente.
-      header: Vincular à Redbark
       link_account: Vincular conta
-      link_button: Vincular esta conta
-      linking_to: "Vinculando a:"
       no_account_specified: Nenhuma conta especificada
-      no_accounts: Nenhuma conta da Redbark não vinculada encontrada.
       no_accounts_found: Nenhuma conta da Redbark encontrada. Verifique a configuração da sua chave de API.
       no_api_key: A chave de API da Redbark não está configurada. Configure-a nas Configurações.
       no_credentials_configured: Configure primeiro suas credenciais da Redbark nas Configurações do provedor.
       no_name_placeholder: (Sem nome)
-      settings_link: Ir para Configurações do provedor
-      subtitle: Escolha uma conta da Redbark
       title: Vincular %{account_name} à Redbark
     link_existing_account:
       account_already_linked: Esta conta já está vinculada a um provedor
@@ -114,7 +98,6 @@ pt-BR:
       provider_account_already_linked: Esta conta da Redbark já está vinculada a outra conta
       provider_account_not_found: Conta da Redbark não encontrada
       missing_parameters: Parâmetros obrigatórios ausentes
-      no_api_key: Chave de API da Redbark não encontrada. Configure-a nas Configurações do provedor.
       success: "%{account_name} vinculada com sucesso à Redbark"
     setup_accounts:
       account_type_label: "Tipo de conta:"
@@ -129,7 +112,6 @@ pt-BR:
       instructions: Selecione as contas que você quer importar da Redbark. Você pode escolher várias contas.
       no_accounts: Nenhuma conta não vinculada encontrada nesta conexão Redbark.
       no_accounts_to_setup: Nenhuma conta para configurar
-      no_api_key: A chave de API da Redbark não está configurada. Verifique as configurações da sua conexão.
       select_all: Selecionar todas
       account_types:
         skip: Ignorar esta conta
@@ -159,7 +141,6 @@ pt-BR:
           other: Outro empréstimo
       balance: Saldo
       cancel: Cancelar
-      done: Concluído
       choose_account_type: "Escolha o tipo de conta correto para cada conta da Redbark:"
       create_accounts: Criar contas
       creating_accounts: Criando contas...
@@ -176,7 +157,5 @@ pt-BR:
     complete_account_setup:
       all_skipped: Todas as contas foram ignoradas. Nenhuma conta foi criada.
       creation_failed: "Falha ao criar as contas: %{error}"
-      creation_failed_generic: Falha ao criar as contas.
-      setup_failed: Não foi possível criar %{count} conta(s). Nada mais foi alterado - corrija o problema e tente novamente.
       no_accounts: Nenhuma conta para configurar.
       success: "%{count} conta(s) criada(s) com sucesso."
