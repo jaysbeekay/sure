@@ -35,6 +35,7 @@ class ProviderItem::OptInExtrasComponentTest < ActiveSupport::TestCase
     html = render_card
 
     assert_not_includes html, "Needs new key"
+    assert_includes html, "Syncing..."
   end
 
   test "setup renders a provider's extra fields once for each account" do
