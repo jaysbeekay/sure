@@ -2,6 +2,7 @@
 tr:
   redbark_items:
     default_name: Redbark Bağlantısı
+    default_connection_name: Redbark Bağlantısı
     sync_status:
       no_accounts: Hesap bulunamadı
       synced:
@@ -69,11 +70,11 @@ tr:
       accounts_selected: hesap seçildi
       api_error: 'API hatası: %{message}'
       cancel: İptal
-      configure_name_in_provider: İçe aktarılamıyor - lütfen hesap adını Redbark'ta yapılandırın
+      configure_name_in_redbark: İçe aktarılamıyor - lütfen hesap adını Redbark'ta yapılandırın
       description: '%{product_name} hesabınıza bağlamak istediğiniz hesapları seçin.'
       link_accounts: Seçili hesapları bağla
       no_accounts_found: Hesap bulunamadı. Lütfen API anahtarı yapılandırmanızı kontrol edin.
-      no_api_key: Redbark API anahtarı yapılandırılmamış. Lütfen Ayarlar'dan yapılandırın.
+      no_api_token: Redbark API anahtarı yapılandırılmamış. Lütfen Ayarlar'dan yapılandırın.
       no_credentials_configured: Lütfen önce Sağlayıcı Ayarları'ndan Redbark kimlik bilgilerinizi yapılandırın.
       no_name_placeholder: (Adsız)
       title: Redbark Hesaplarını Seçin
@@ -82,16 +83,17 @@ tr:
       all_accounts_already_linked: Tüm Redbark hesapları zaten bağlı
       api_error: 'API hatası: %{message}'
       cancel: İptal
-      configure_name_in_provider: İçe aktarılamıyor - lütfen hesap adını Redbark'ta yapılandırın
+      configure_name_in_redbark: İçe aktarılamıyor - lütfen hesap adını Redbark'ta yapılandırın
       description: Bu hesapla bağlamak için bir Redbark hesabı seçin. İşlemler otomatik olarak senkronize edilir ve yinelenenler ayıklanır.
       link_account: Hesabı bağla
       no_account_specified: Hesap belirtilmedi
       no_accounts_found: Redbark hesabı bulunamadı. Lütfen API anahtarı yapılandırmanızı kontrol edin.
-      no_api_key: Redbark API anahtarı yapılandırılmamış. Lütfen Ayarlar'dan yapılandırın.
+      no_api_token: Redbark API anahtarı yapılandırılmamış. Lütfen Ayarlar'dan yapılandırın.
       no_credentials_configured: Lütfen önce Sağlayıcı Ayarları'ndan Redbark kimlik bilgilerinizi yapılandırın.
       no_name_placeholder: (Adsız)
       title: '%{account_name} hesabını Redbark ile bağla'
     link_existing_account:
+      no_api_token: Redbark API anahtarı bulunamadı. Lütfen Sağlayıcı Ayarları'ndan yapılandırın.
       account_already_linked: Bu hesap zaten bir sağlayıcıya bağlı
       api_error: 'API hatası: %{message}'
       invalid_account_name: Adı boş olan bir hesap bağlanamaz
@@ -100,6 +102,7 @@ tr:
       missing_parameters: Gerekli parametreler eksik
       success: '%{account_name} hesabı Redbark ile başarıyla bağlandı'
     setup_accounts:
+      no_api_token: Redbark API anahtarı yapılandırılmamış. Lütfen bağlantı ayarlarınızı kontrol edin.
       account_type_label: 'Hesap Türü:'
       accounts_count:
         one: '%{count} hesap mevcut'

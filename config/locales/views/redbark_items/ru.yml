@@ -2,6 +2,7 @@
 ru:
   redbark_items:
     default_name: Подключение Redbark
+    default_connection_name: Подключение Redbark
     sync_status:
       no_accounts: Счета не найдены
       synced:
@@ -73,11 +74,11 @@ ru:
       accounts_selected: выбрано счетов
       api_error: 'Ошибка API: %{message}'
       cancel: Отмена
-      configure_name_in_provider: Невозможно импортировать — укажите название счёта в Redbark
+      configure_name_in_redbark: Невозможно импортировать — укажите название счёта в Redbark
       description: Выберите счета, которые хотите привязать к вашему аккаунту %{product_name}.
       link_accounts: Привязать выбранные счета
       no_accounts_found: Счета не найдены. Пожалуйста, проверьте настройки API-ключа.
-      no_api_key: API-ключ Redbark не настроен. Пожалуйста, настройте его в Настройках.
+      no_api_token: API-ключ Redbark не настроен. Пожалуйста, настройте его в Настройках.
       no_credentials_configured: Пожалуйста, сначала настройте учётные данные Redbark в Настройках провайдера.
       no_name_placeholder: (Без имени)
       title: Выберите счета Redbark
@@ -86,16 +87,17 @@ ru:
       all_accounts_already_linked: Все счета Redbark уже привязаны
       api_error: 'Ошибка API: %{message}'
       cancel: Отмена
-      configure_name_in_provider: Невозможно импортировать — укажите название счёта в Redbark
+      configure_name_in_redbark: Невозможно импортировать — укажите название счёта в Redbark
       description: Выберите счёт Redbark для привязки к этому счёту. Операции будут синхронизироваться, а дубликаты удаляться автоматически.
       link_account: Привязать счёт
       no_account_specified: Счёт не указан
       no_accounts_found: Счета Redbark не найдены. Пожалуйста, проверьте настройки API-ключа.
-      no_api_key: API-ключ Redbark не настроен. Пожалуйста, настройте его в Настройках.
+      no_api_token: API-ключ Redbark не настроен. Пожалуйста, настройте его в Настройках.
       no_credentials_configured: Пожалуйста, сначала настройте учётные данные Redbark в Настройках провайдера.
       no_name_placeholder: (Без имени)
       title: Привязать %{account_name} к Redbark
     link_existing_account:
+      no_api_token: API-ключ Redbark не найден. Пожалуйста, настройте его в Настройках провайдера.
       account_already_linked: Этот счёт уже привязан к провайдеру
       api_error: 'Ошибка API: %{message}'
       invalid_account_name: Невозможно привязать счёт с пустым именем
@@ -104,6 +106,7 @@ ru:
       missing_parameters: Отсутствуют обязательные параметры
       success: Счёт %{account_name} успешно привязан к Redbark
     setup_accounts:
+      no_api_token: API-ключ Redbark не настроен. Пожалуйста, проверьте настройки подключения.
       account_type_label: 'Тип счёта:'
       accounts_count:
         one: Доступен %{count} счёт

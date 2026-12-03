@@ -2,6 +2,7 @@
 ca:
   redbark_items:
     default_name: Connexió de Redbark
+    default_connection_name: Connexió de Redbark
     sync_status:
       no_accounts: No s'han trobat comptes
       synced:
@@ -69,11 +70,11 @@ ca:
       accounts_selected: comptes seleccionats
       api_error: 'Error de l''API: %{message}'
       cancel: Cancel·la
-      configure_name_in_provider: 'No es pot importar: configura el nom del compte a Redbark'
+      configure_name_in_redbark: 'No es pot importar: configura el nom del compte a Redbark'
       description: Selecciona els comptes que vols enllaçar al teu compte de %{product_name}.
       link_accounts: Enllaça els comptes seleccionats
       no_accounts_found: No s'han trobat comptes. Comprova la configuració de la clau API.
-      no_api_key: La clau API de Redbark no està configurada. Configura-la a Configuració.
+      no_api_token: La clau API de Redbark no està configurada. Configura-la a Configuració.
       no_credentials_configured: Configura primer les credencials de Redbark a la configuració de proveïdors.
       no_name_placeholder: (Sense nom)
       title: Selecciona comptes de Redbark
@@ -82,16 +83,17 @@ ca:
       all_accounts_already_linked: Tots els comptes de Redbark ja estan enllaçats
       api_error: 'Error de l''API: %{message}'
       cancel: Cancel·la
-      configure_name_in_provider: 'No es pot importar: configura el nom del compte a Redbark'
+      configure_name_in_redbark: 'No es pot importar: configura el nom del compte a Redbark'
       description: Selecciona un compte de Redbark per enllaçar-lo amb aquest compte. Les transaccions se sincronitzaran i es deduplicaran automàticament.
       link_account: Enllaça el compte
       no_account_specified: No s'ha especificat cap compte
       no_accounts_found: No s'han trobat comptes de Redbark. Comprova la configuració de la clau API.
-      no_api_key: La clau API de Redbark no està configurada. Configura-la a Configuració.
+      no_api_token: La clau API de Redbark no està configurada. Configura-la a Configuració.
       no_credentials_configured: Configura primer les credencials de Redbark a la configuració de proveïdors.
       no_name_placeholder: (Sense nom)
       title: Enllaça %{account_name} amb Redbark
     link_existing_account:
+      no_api_token: No s'ha trobat la clau API de Redbark. Configura-la a la configuració de proveïdors.
       account_already_linked: Aquest compte ja està enllaçat a un proveïdor
       api_error: 'Error de l''API: %{message}'
       invalid_account_name: No es pot enllaçar un compte sense nom
@@ -100,6 +102,7 @@ ca:
       missing_parameters: Falten paràmetres obligatoris
       success: '%{account_name} s''ha enllaçat correctament amb Redbark'
     setup_accounts:
+      no_api_token: La clau API de Redbark no està configurada. Comprova la configuració de la connexió.
       account_type_label: 'Tipus de compte:'
       accounts_count:
         one: '%{count} compte disponible'

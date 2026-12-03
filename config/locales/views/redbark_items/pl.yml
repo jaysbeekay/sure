@@ -9,6 +9,7 @@ pl:
     create:
       success: Połączenie Redbark zostało pomyślnie utworzone
     default_name: Połączenie Redbark
+    default_connection_name: Połączenie Redbark
     destroy:
       success: Połączenie Redbark zostało usunięte
     errors:
@@ -23,6 +24,7 @@ pl:
         other: "%{count} instytucji"
       none: Brak połączonych instytucji
     link_existing_account:
+      no_api_token: Nie znaleziono klucza API Redbark. Skonfiguruj go w Ustawieniach
       account_already_linked: To konto jest już połączone z dostawcą
       api_error: 'Błąd API: %{message}'
       invalid_account_name: Nie można połączyć konta bez nazwy
@@ -71,12 +73,12 @@ pl:
       accounts_selected: wybranych kont
       api_error: 'Błąd API: %{message}'
       cancel: Anuluj
-      configure_name_in_provider: Nie można zaimportować - skonfiguruj nazwę konta
+      configure_name_in_redbark: Nie można zaimportować - skonfiguruj nazwę konta
         w Redbark
       description: Wybierz konta, które chcesz połączyć z kontem %{product_name}.
       link_accounts: Połącz wybrane konta
       no_accounts_found: Nie znaleziono kont. Sprawdź konfigurację klucza API.
-      no_api_key: Klucz API Redbark nie jest skonfigurowany. Skonfiguruj go w Ustawieniach.
+      no_api_token: Klucz API Redbark nie jest skonfigurowany. Skonfiguruj go w Ustawieniach.
       no_credentials_configured: Skonfiguruj najpierw klucz API Redbark w Ustawieniach
         dostawcy.
       no_name_placeholder: "(Brak nazwy)"
@@ -86,7 +88,7 @@ pl:
       all_accounts_already_linked: Wszystkie konta Redbark są już połączone
       api_error: 'Błąd API: %{message}'
       cancel: Anuluj
-      configure_name_in_provider: Nie można zaimportować - skonfiguruj nazwę konta
+      configure_name_in_redbark: Nie można zaimportować - skonfiguruj nazwę konta
         w Redbark
       description: Wybierz konto Redbark do połączenia z tym kontem. Transakcje będą
         synchronizowane i deduplikowane automatycznie.
@@ -94,12 +96,13 @@ pl:
       no_account_specified: Nie podano konta
       no_accounts_found: Nie znaleziono kont Redbark. Sprawdź konfigurację klucza
         API.
-      no_api_key: Klucz API Redbark nie jest skonfigurowany. Skonfiguruj go w Ustawieniach.
+      no_api_token: Klucz API Redbark nie jest skonfigurowany. Skonfiguruj go w Ustawieniach.
       no_credentials_configured: Skonfiguruj najpierw klucz API Redbark w Ustawieniach
         dostawcy.
       no_name_placeholder: "(Brak nazwy)"
       title: Połącz %{account_name} z Redbark
     setup_accounts:
+      no_api_token: Klucz API Redbark nie jest skonfigurowany. Sprawdź ustawienia połączenia.
       account_type_label: 'Typ konta:'
       account_types:
         credit_card: Karta kredytowa

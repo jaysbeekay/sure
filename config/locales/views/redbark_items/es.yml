@@ -2,6 +2,7 @@
 es:
   redbark_items:
     default_name: "Conexión de Redbark"
+    default_connection_name: "Conexión de Redbark"
     sync_status:
       no_accounts: "No se encontraron cuentas"
       synced:
@@ -69,11 +70,11 @@ es:
       accounts_selected: "cuentas seleccionadas"
       api_error: "Error de API: %{message}"
       cancel: "Cancelar"
-      configure_name_in_provider: "No se puede importar; configura el nombre de la cuenta en Redbark"
+      configure_name_in_redbark: "No se puede importar; configura el nombre de la cuenta en Redbark"
       description: "Selecciona las cuentas que quieres vincular a tu cuenta de %{product_name}."
       link_accounts: "Vincular cuentas seleccionadas"
       no_accounts_found: "No se encontraron cuentas. Comprueba la configuración de tu clave API."
-      no_api_key: "La clave API de Redbark no está configurada. Configúrala en Ajustes."
+      no_api_token: "La clave API de Redbark no está configurada. Configúrala en Ajustes."
       no_credentials_configured: "Configura primero tus credenciales de Redbark en Ajustes del proveedor."
       no_name_placeholder: "(Sin nombre)"
       title: "Seleccionar cuentas de Redbark"
@@ -82,16 +83,17 @@ es:
       all_accounts_already_linked: "Todas las cuentas de Redbark ya están vinculadas"
       api_error: "Error de API: %{message}"
       cancel: "Cancelar"
-      configure_name_in_provider: "No se puede importar; configura el nombre de la cuenta en Redbark"
+      configure_name_in_redbark: "No se puede importar; configura el nombre de la cuenta en Redbark"
       description: "Selecciona una cuenta de Redbark para vincularla con esta cuenta. Las transacciones se sincronizarán y deduplicarán automáticamente."
       link_account: "Vincular cuenta"
       no_account_specified: "No se especificó ninguna cuenta"
       no_accounts_found: "No se encontraron cuentas de Redbark. Comprueba la configuración de tu clave API."
-      no_api_key: "La clave API de Redbark no está configurada. Configúrala en Ajustes."
+      no_api_token: "La clave API de Redbark no está configurada. Configúrala en Ajustes."
       no_credentials_configured: "Configura primero tus credenciales de Redbark en Ajustes del proveedor."
       no_name_placeholder: "(Sin nombre)"
       title: "Vincular %{account_name} con Redbark"
     link_existing_account:
+      no_api_token: "No se encontró la clave API de Redbark. Configúrala en Ajustes del proveedor."
       account_already_linked: "Esta cuenta ya está vinculada a un proveedor"
       api_error: "Error de API: %{message}"
       invalid_account_name: "No se puede vincular una cuenta sin nombre"
@@ -100,6 +102,7 @@ es:
       missing_parameters: "Faltan parámetros obligatorios"
       success: "%{account_name} se vinculó correctamente con Redbark"
     setup_accounts:
+      no_api_token: "La clave API de Redbark no está configurada. Revisa la configuración de tu conexión."
       account_type_label: "Tipo de cuenta:"
       accounts_count:
         one: "%{count} cuenta disponible"

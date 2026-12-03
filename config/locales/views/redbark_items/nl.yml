@@ -2,6 +2,7 @@
 nl:
   redbark_items:
     default_name: "Redbark-koppeling"
+    default_connection_name: "Redbark-koppeling"
     sync_status:
       no_accounts: "Geen accounts gevonden"
       synced:
@@ -69,11 +70,11 @@ nl:
       accounts_selected: "accounts geselecteerd"
       api_error: "API-fout: %{message}"
       cancel: "Annuleren"
-      configure_name_in_provider: "Kan niet importeren - stel de accountnaam in bij Redbark"
+      configure_name_in_redbark: "Kan niet importeren - stel de accountnaam in bij Redbark"
       description: "Selecteer de accounts die u wilt koppelen aan uw %{product_name}-account."
       link_accounts: "Geselecteerde accounts koppelen"
       no_accounts_found: "Geen accounts gevonden. Controleer de configuratie van uw API-sleutel."
-      no_api_key: "Redbark-API-sleutel is niet geconfigureerd. Configureer deze in de instellingen."
+      no_api_token: "Redbark-API-sleutel is niet geconfigureerd. Configureer deze in de instellingen."
       no_credentials_configured: "Configureer eerst uw Redbark-inloggegevens in de providerinstellingen."
       no_name_placeholder: "(Geen naam)"
       title: "Redbark-accounts selecteren"
@@ -82,16 +83,17 @@ nl:
       all_accounts_already_linked: "Alle Redbark-accounts zijn al gekoppeld"
       api_error: "API-fout: %{message}"
       cancel: "Annuleren"
-      configure_name_in_provider: "Kan niet importeren - stel de accountnaam in bij Redbark"
+      configure_name_in_redbark: "Kan niet importeren - stel de accountnaam in bij Redbark"
       description: "Selecteer een Redbark-account om aan dit account te koppelen. Transacties worden automatisch gesynchroniseerd en ontdubbeld."
       link_account: "Account koppelen"
       no_account_specified: "Geen account opgegeven"
       no_accounts_found: "Geen Redbark-accounts gevonden. Controleer de configuratie van uw API-sleutel."
-      no_api_key: "Redbark-API-sleutel is niet geconfigureerd. Configureer deze in de instellingen."
+      no_api_token: "Redbark-API-sleutel is niet geconfigureerd. Configureer deze in de instellingen."
       no_credentials_configured: "Configureer eerst uw Redbark-inloggegevens in de providerinstellingen."
       no_name_placeholder: "(Geen naam)"
       title: "%{account_name} koppelen met Redbark"
     link_existing_account:
+      no_api_token: "Redbark-API-sleutel niet gevonden. Configureer deze in de providerinstellingen."
       account_already_linked: "Dit account is al aan een provider gekoppeld"
       api_error: "API-fout: %{message}"
       invalid_account_name: "Kan account zonder naam niet koppelen"
@@ -100,6 +102,7 @@ nl:
       missing_parameters: "Verplichte parameters ontbreken"
       success: "%{account_name} gekoppeld met Redbark"
     setup_accounts:
+      no_api_token: "Redbark-API-sleutel is niet geconfigureerd. Controleer uw koppelingsinstellingen."
       account_type_label: "Accounttype:"
       accounts_count:
         one: "%{count} account beschikbaar"

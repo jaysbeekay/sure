@@ -9,6 +9,7 @@ de:
     create:
       success: Redbark-Verbindung erstellt
     default_name: Redbark-Verbindung
+    default_connection_name: Redbark-Verbindung
     destroy:
       success: Redbark-Verbindung entfernt
     errors:
@@ -21,6 +22,7 @@ de:
         other: "%{count} Institute"
       none: Keine Institute verbunden
     link_existing_account:
+      no_api_token: Kein Redbark-API-Key gefunden. Richte ihn in den Anbietereinstellungen ein.
       account_already_linked: Dieses Konto ist bereits mit einem Anbieter verknüpft
       api_error: 'API-Fehler: %{message}'
       invalid_account_name: Ein Konto ohne Namen lässt sich nicht verknüpfen
@@ -66,11 +68,11 @@ de:
       accounts_selected: Konten ausgewählt
       api_error: 'API-Fehler: %{message}'
       cancel: Abbrechen
-      configure_name_in_provider: Import nicht möglich – hinterleg den Kontonamen in Redbark
+      configure_name_in_redbark: Import nicht möglich – hinterleg den Kontonamen in Redbark
       description: Wähl die Konten, die du mit deinem %{product_name}-Konto verknüpfen willst.
       link_accounts: Gewählte Konten verknüpfen
       no_accounts_found: Keine Konten gefunden. Prüf die Konfiguration deines API-Keys.
-      no_api_key: Der Redbark-API-Key ist nicht eingerichtet. Trag ihn in den Einstellungen ein.
+      no_api_token: Der Redbark-API-Key ist nicht eingerichtet. Trag ihn in den Einstellungen ein.
       no_credentials_configured: Richte zuerst deine Redbark-Zugangsdaten in den Anbietereinstellungen ein.
       no_name_placeholder: "(kein Name)"
       title: Redbark-Konten wählen
@@ -79,16 +81,17 @@ de:
       all_accounts_already_linked: Alle Redbark-Konten sind bereits verknüpft
       api_error: 'API-Fehler: %{message}'
       cancel: Abbrechen
-      configure_name_in_provider: Import nicht möglich – hinterleg den Kontonamen in Redbark
+      configure_name_in_redbark: Import nicht möglich – hinterleg den Kontonamen in Redbark
       description: Wähl ein Redbark-Konto, das mit diesem Konto verknüpft werden soll. Transaktionen werden automatisch abgeglichen und Dubletten entfernt.
       link_account: Konto verknüpfen
       no_account_specified: Kein Konto angegeben
       no_accounts_found: Keine Redbark-Konten gefunden. Prüf die Konfiguration deines API-Keys.
-      no_api_key: Der Redbark-API-Key ist nicht eingerichtet. Trag ihn in den Einstellungen ein.
+      no_api_token: Der Redbark-API-Key ist nicht eingerichtet. Trag ihn in den Einstellungen ein.
       no_credentials_configured: Richte zuerst deine Redbark-Zugangsdaten in den Anbietereinstellungen ein.
       no_name_placeholder: "(kein Name)"
       title: "%{account_name} mit Redbark verknüpfen"
     setup_accounts:
+      no_api_token: Der Redbark-API-Key ist nicht eingerichtet. Prüf deine Verbindungseinstellungen.
       account_type_label: 'Kontoart:'
       account_types:
         credit_card: Kreditkarte

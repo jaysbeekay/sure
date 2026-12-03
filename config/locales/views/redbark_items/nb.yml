@@ -2,6 +2,7 @@
 nb:
   redbark_items:
     default_name: Redbark-tilkobling
+    default_connection_name: Redbark-tilkobling
     sync_status:
       no_accounts: Fant ingen kontoer
       synced:
@@ -71,11 +72,11 @@ nb:
       accounts_selected: kontoer valgt
       api_error: 'API-feil: %{message}'
       cancel: Avbryt
-      configure_name_in_provider: Kan ikke importere – angi et kontonavn i Redbark
+      configure_name_in_redbark: Kan ikke importere – angi et kontonavn i Redbark
       description: Velg kontoene du vil koble til %{product_name}-kontoen din.
       link_accounts: Koble til valgte kontoer
       no_accounts_found: Fant ingen kontoer. Kontroller API-nøkkelkonfigurasjonen.
-      no_api_key: Redbark-API-nøkkelen er ikke konfigurert. Konfigurer den under Innstillinger.
+      no_api_token: Redbark-API-nøkkelen er ikke konfigurert. Konfigurer den under Innstillinger.
       no_credentials_configured: Konfigurer påloggingsinformasjonen for Redbark under leverandørinnstillingene først.
       no_name_placeholder: (Uten navn)
       title: Velg Redbark-kontoer
@@ -84,16 +85,17 @@ nb:
       all_accounts_already_linked: Alle Redbark-kontoer er allerede koblet til
       api_error: 'API-feil: %{message}'
       cancel: Avbryt
-      configure_name_in_provider: Kan ikke importere – angi et kontonavn i Redbark
+      configure_name_in_redbark: Kan ikke importere – angi et kontonavn i Redbark
       description: Velg en Redbark-konto som skal kobles til denne kontoen. Transaksjoner synkroniseres, og duplikater fjernes automatisk.
       link_account: Koble til konto
       no_account_specified: Ingen konto er angitt
       no_accounts_found: Fant ingen Redbark-kontoer. Kontroller API-nøkkelkonfigurasjonen.
-      no_api_key: Redbark-API-nøkkelen er ikke konfigurert. Konfigurer den under Innstillinger.
+      no_api_token: Redbark-API-nøkkelen er ikke konfigurert. Konfigurer den under Innstillinger.
       no_credentials_configured: Konfigurer påloggingsinformasjonen for Redbark under leverandørinnstillingene først.
       no_name_placeholder: (Uten navn)
       title: Koble %{account_name} til Redbark
     link_existing_account:
+      no_api_token: Fant ikke Redbark-API-nøkkelen. Konfigurer den under leverandørinnstillingene.
       account_already_linked: Denne kontoen er allerede koblet til en leverandør
       api_error: 'API-feil: %{message}'
       invalid_account_name: Kan ikke koble til en konto uten navn
@@ -102,6 +104,7 @@ nb:
       missing_parameters: Påkrevde parametere mangler
       success: '%{account_name} er koblet til Redbark'
     setup_accounts:
+      no_api_token: Redbark-API-nøkkelen er ikke konfigurert. Kontroller tilkoblingsinnstillingene.
       account_type_label: 'Kontotype:'
       accounts_count:
         one: '%{count} konto tilgjengelig'

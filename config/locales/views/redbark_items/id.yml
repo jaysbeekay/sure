@@ -2,6 +2,7 @@
 id:
   redbark_items:
     default_name: "Koneksi Redbark"
+    default_connection_name: "Koneksi Redbark"
     # Model method strings (i18n for item_model.rb)
     sync_status:
       no_accounts: "Tidak ada rekening ditemukan"
@@ -82,11 +83,11 @@ id:
       accounts_selected: "rekening dipilih"
       api_error: "Kesalahan API: %{message}"
       cancel: "Batal"
-      configure_name_in_provider: "Tidak dapat mengimpor - silakan konfigurasikan nama rekening di Redbark"
+      configure_name_in_redbark: "Tidak dapat mengimpor - silakan konfigurasikan nama rekening di Redbark"
       description: "Pilih rekening yang ingin Anda tautkan ke akun %{product_name} Anda."
       link_accounts: "Tautkan rekening yang dipilih"
       no_accounts_found: "Tidak ada rekening ditemukan. Silakan periksa konfigurasi kunci API Anda."
-      no_api_key: "Kunci API Redbark belum dikonfigurasi. Silakan konfigurasikan di Pengaturan."
+      no_api_token: "Kunci API Redbark belum dikonfigurasi. Silakan konfigurasikan di Pengaturan."
       no_credentials_configured: "Silakan konfigurasikan kredensial Redbark Anda terlebih dahulu di Pengaturan Penyedia."
       no_name_placeholder: "(Tanpa nama)"
       title: "Pilih Rekening Redbark"
@@ -97,18 +98,19 @@ id:
       all_accounts_already_linked: "Semua rekening Redbark sudah tertaut"
       api_error: "Kesalahan API: %{message}"
       cancel: "Batal"
-      configure_name_in_provider: "Tidak dapat mengimpor - silakan konfigurasikan nama rekening di Redbark"
+      configure_name_in_redbark: "Tidak dapat mengimpor - silakan konfigurasikan nama rekening di Redbark"
       description: "Pilih rekening Redbark untuk ditautkan dengan rekening ini. Transaksi akan disinkronkan dan dideduplikasi secara otomatis."
       link_account: "Tautkan rekening"
       no_account_specified: "Tidak ada rekening yang ditentukan"
       no_accounts_found: "Tidak ada rekening Redbark ditemukan. Silakan periksa konfigurasi kunci API Anda."
-      no_api_key: "Kunci API Redbark belum dikonfigurasi. Silakan konfigurasikan di Pengaturan."
+      no_api_token: "Kunci API Redbark belum dikonfigurasi. Silakan konfigurasikan di Pengaturan."
       no_credentials_configured: "Silakan konfigurasikan kredensial Redbark Anda terlebih dahulu di Pengaturan Penyedia."
       no_name_placeholder: "(Tanpa nama)"
       title: "Tautkan %{account_name} dengan Redbark"
 
     # Link existing account
     link_existing_account:
+      no_api_token: "Kunci API Redbark tidak ditemukan. Silakan konfigurasikan di Pengaturan Penyedia."
       account_already_linked: "Rekening ini sudah ditautkan ke penyedia lain"
       api_error: "Kesalahan API: %{message}"
       invalid_account_name: "Tidak dapat menautkan rekening dengan nama kosong"
@@ -119,6 +121,7 @@ id:
 
     # Setup accounts wizard
     setup_accounts:
+      no_api_token: "Kunci API Redbark belum dikonfigurasi. Silakan periksa pengaturan koneksi Anda."
       account_type_label: "Jenis Rekening:"
       accounts_count:
         one: "%{count} rekening tersedia"

@@ -9,6 +9,7 @@ fr:
     create:
       success: Connexion Redbark créée avec succès
     default_name: Connexion Redbark
+    default_connection_name: Connexion Redbark
     destroy:
       success: Connexion Redbark supprimée
     errors:
@@ -21,6 +22,7 @@ fr:
         other: "%{count} institutions"
       none: Aucune institution connectée
     link_existing_account:
+      no_api_token: Clé d'API Redbark introuvable. Configurez-la dans les paramètres des fournisseurs.
       account_already_linked: Ce compte est déjà lié à un fournisseur
       api_error: 'Erreur d''API : %{message}'
       invalid_account_name: Impossible de lier un compte dont le nom est vide
@@ -66,11 +68,11 @@ fr:
       accounts_selected: comptes sélectionnés
       api_error: 'Erreur d''API : %{message}'
       cancel: Annuler
-      configure_name_in_provider: 'Importation impossible : renseignez le nom du compte dans Redbark'
+      configure_name_in_redbark: 'Importation impossible : renseignez le nom du compte dans Redbark'
       description: Sélectionnez les comptes que vous souhaitez lier à votre compte %{product_name}.
       link_accounts: Lier les comptes sélectionnés
       no_accounts_found: Aucun compte trouvé. Vérifiez la configuration de votre clé d'API.
-      no_api_key: La clé d'API Redbark n'est pas configurée. Configurez-la dans les paramètres.
+      no_api_token: La clé d'API Redbark n'est pas configurée. Configurez-la dans les paramètres.
       no_credentials_configured: Configurez d'abord vos identifiants Redbark dans les paramètres des fournisseurs.
       no_name_placeholder: "(sans nom)"
       title: Sélectionner des comptes Redbark
@@ -79,16 +81,17 @@ fr:
       all_accounts_already_linked: Tous les comptes Redbark sont déjà liés
       api_error: 'Erreur d''API : %{message}'
       cancel: Annuler
-      configure_name_in_provider: 'Importation impossible : renseignez le nom du compte dans Redbark'
+      configure_name_in_redbark: 'Importation impossible : renseignez le nom du compte dans Redbark'
       description: Sélectionnez un compte Redbark à lier à ce compte. Les transactions seront synchronisées et dédoublonnées automatiquement.
       link_account: Lier le compte
       no_account_specified: Aucun compte indiqué
       no_accounts_found: Aucun compte Redbark trouvé. Vérifiez la configuration de votre clé d'API.
-      no_api_key: La clé d'API Redbark n'est pas configurée. Configurez-la dans les paramètres.
+      no_api_token: La clé d'API Redbark n'est pas configurée. Configurez-la dans les paramètres.
       no_credentials_configured: Configurez d'abord vos identifiants Redbark dans les paramètres des fournisseurs.
       no_name_placeholder: "(sans nom)"
       title: Lier %{account_name} à Redbark
     setup_accounts:
+      no_api_token: La clé d'API Redbark n'est pas configurée. Vérifiez les paramètres de votre connexion.
       account_type_label: 'Type de compte :'
       account_types:
         credit_card: Carte de crédit

@@ -2,6 +2,7 @@
 zh-TW:
   redbark_items:
     default_name: Redbark 連線
+    default_connection_name: Redbark 連線
     sync_status:
       no_accounts: 找不到帳戶
       synced:
@@ -69,11 +70,11 @@ zh-TW:
       accounts_selected: 個帳戶已選擇
       api_error: API 錯誤：%{message}
       cancel: 取消
-      configure_name_in_provider: 無法匯入 - 請先在 Redbark 設定帳戶名稱
+      configure_name_in_redbark: 無法匯入 - 請先在 Redbark 設定帳戶名稱
       description: 選擇您想要連結到 %{product_name} 的帳戶。
       link_accounts: 連結所選帳戶
       no_accounts_found: 找不到帳戶。請檢查您的 API 金鑰設定。
-      no_api_key: 尚未設定 Redbark API 金鑰，請前往「設定」完成設定。
+      no_api_token: 尚未設定 Redbark API 金鑰，請前往「設定」完成設定。
       no_credentials_configured: 請先在供應商設定中設定您的 Redbark 憑證。
       no_name_placeholder: （無名稱）
       title: 選擇 Redbark 帳戶
@@ -82,16 +83,17 @@ zh-TW:
       all_accounts_already_linked: 所有 Redbark 帳戶都已連結
       api_error: API 錯誤：%{message}
       cancel: 取消
-      configure_name_in_provider: 無法匯入 - 請先在 Redbark 設定帳戶名稱
+      configure_name_in_redbark: 無法匯入 - 請先在 Redbark 設定帳戶名稱
       description: 選擇要與此帳戶連結的 Redbark 帳戶。交易將會自動同步並去除重複。
       link_account: 連結帳戶
       no_account_specified: 未指定帳戶
       no_accounts_found: 找不到任何 Redbark 帳戶。請檢查您的 API 金鑰設定。
-      no_api_key: 尚未設定 Redbark API 金鑰，請前往「設定」完成設定。
+      no_api_token: 尚未設定 Redbark API 金鑰，請前往「設定」完成設定。
       no_credentials_configured: 請先在供應商設定中設定您的 Redbark 憑證。
       no_name_placeholder: （無名稱）
       title: 將 %{account_name} 與 Redbark 連結
     link_existing_account:
+      no_api_token: 找不到 Redbark API 金鑰。請在供應商設定中設定。
       account_already_linked: 此帳戶已與供應商連結
       api_error: API 錯誤：%{message}
       invalid_account_name: 無法連結名稱空白的帳戶
@@ -100,6 +102,7 @@ zh-TW:
       missing_parameters: 缺少必要參數
       success: 已成功將 %{account_name} 與 Redbark 連結
     setup_accounts:
+      no_api_token: 尚未設定 Redbark API 金鑰。請檢查您的連線設定。
       account_type_label: 帳戶類型：
       accounts_count:
         one: 有 %{count} 個帳戶可用
