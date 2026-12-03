@@ -287,7 +287,87 @@ class PreflightConventionsTest < Minitest::Test
   end
 
   def test_leaves_a_hex_content_attribute_outside_theme_color
-    hits = check({}, "app/views/layouts/a.html.erb" => %(<meta name="description" content="#bed">\n))
+    hits = check({}, "app/views/layouts/a.html.erb" => <<~ERB)
+      <meta name="description" content="#bed">
+      <div data-content="#fafafa" data-x="theme-color">a</div>
+      <div data-x="theme-color" data-content="#fafafa">b</div>
+      <meta data-name="theme-color" content="#fafafa">
+      <meta name="theme-color" data-content="#fafafa">
+      <meta data-content="#fafafa" name="theme-color">
+      <meta content="#fafafa" data-name="theme-color">
+    ERB
+
+    assert_empty hits
+  end
+
+  def test_flags_a_hex_inside_a_tailwind_arbitrary_value
+    hits = check({}, "app/views/a/show.html.erb" => %(<div class="shadow-[0_1px_2px_#000]">a</div>\n))
+
+    assert_equal [ 1 ], lines_for(hits, "design-tokens")
+  end
+
+  def test_flags_a_hex_theme_color_from_a_tag_helper
+    hits = check({}, "app/views/layouts/a.html.erb" => <<~ERB)
+      <%= tag.meta name: "theme-color", content: "#fafafa" %>
+      <%= tag.meta content: "#0a0a0a", name: "theme-color" %>
+    ERB
+
+    assert_equal [ 1, 2 ], lines_for(hits, "design-tokens")
+  end
+
+  def test_flags_a_hex_custom_property_in_a_style_block
+    hits = check({}, "app/views/a/show.html.erb" => <<~ERB)
+      <div style="color: var(--x); --accent: #abcdef">a</div>
+      <style>:root { --accent: #abcdef; }</style>
+      <div class="[--accent:#abcdef]">b</div>
+      <style>:root { color: inherit; --accent: #abcdef }</style>
+    ERB
+
+    assert_equal [ 1, 2, 3, 4 ], lines_for(hits, "design-tokens")
+  end
+
+  def test_leaves_double_dashes_outside_a_css_context
+    hits = check({}, "app/views/a/show.html.erb" => <<~ERB)
+      <!--note: see #123 -->
+      <a href="/x" data-y="--foo: #bad">a</a>
+      <p>Changed --since: #1234</p>
+    ERB
+
+    assert_empty hits
+  end
+
+  def test_leaves_a_hex_looking_id_in_a_tailwind_variant
+    hits = check({}, "app/views/a/show.html.erb" => %(<div class="[&>#addon]:hidden">a</div>\n))
+
+    assert_empty hits
+  end
+
+  def test_leaves_custom_properties_without_a_hex
+    hits = check({}, "app/views/a/show.html.erb" => <<~ERB)
+      <div style="--h: 12px">a</div>
+      <div style="--x: var(--y)">b</div>
+    ERB
+
+    assert_empty hits
+  end
+
+  def test_leaves_a_box_shadow_without_a_hex
+    hits = check({}, "app/views/a/show.html.erb" => %(<div style="box-shadow: none">a</div>\n))
+
+    assert_empty hits
+  end
+
+  def test_leaves_a_gradient_of_tokens_only
+    hits = check({}, "app/views/a/show.html.erb" => %(<div style="background-image: linear-gradient(var(--a), var(--b))">a</div>\n))
+
+    assert_empty hits
+  end
+
+  def test_leaves_a_hex_that_is_only_a_var_fallback
+    hits = check({}, "app/views/a/show.html.erb" => <<~ERB)
+      <div style="box-shadow: 0 1px 2px var(--shadow, #fff)">a</div>
+      <div style="--ring: var(--focus, var(--accent, #abc))">b</div>
+    ERB
 
     assert_empty hits
   end

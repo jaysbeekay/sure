@@ -46,19 +46,22 @@ module PreflightConventions
   BLACK_WHITE = /\b(?:bg|text|border)-(?:white|black)\b/
   HEX_DIGITS = "(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})"
   # A hex colour only where a colour is set: a Tailwind arbitrary value
-  # (`bg-[#fff]`), a colour property or attribute (`color: #fff`,
-  # `fill="#fff"`), a box shadow, a gradient, a CSS custom property
-  # (`--accent: #fff`) or a theme-color meta tag. Bare hex elsewhere, such as
-  # anchors, Stimulus actions and HTML entities, is not.
+  # (`bg-[#fff]`, `shadow-[0_1px_#000]`), a colour property or attribute
+  # (`color: #fff`, `fill="#fff"`), a box shadow, a gradient, a CSS custom
+  # property in a style value or block (`--accent: #fff`) or a theme-color
+  # meta tag, in HTML or a tag helper. Bare hex elsewhere, such as anchors,
+  # Stimulus actions and HTML entities, is not.
   HEX_COLOUR = /
-    \[\##{HEX_DIGITS}\] |
+    \[[^\]\s]*\##{HEX_DIGITS}(?![0-9a-z])[^\]\s]*\] |
     \b(?:color|background(?:-color)?|fill|stroke|border(?:-color)?)\s*[:=]\s*["']?\##{HEX_DIGITS}\b |
     \bbox-shadow\s*:[^;"']*\##{HEX_DIGITS}\b |
     \b(?:repeating-)?(?:linear|radial|conic)-gradient\([^;"']*\##{HEX_DIGITS}\b |
-    --[\w-]+\s*:[^;"']*\##{HEX_DIGITS}\b |
-    \btheme-color\b[^>]*\bcontent\s*=\s*["']?\##{HEX_DIGITS}\b |
-    \bcontent\s*=\s*["']?\##{HEX_DIGITS}\b[^>]*\btheme-color\b
+    (?:\bstyle\s*=\s*["'][^"']*?|[{;]\s*)--[\w-]+\s*:[^;"']*\##{HEX_DIGITS}\b |
+    (?<![\w-])name\s*[:=]\s*["']?theme-color\b[^>]*(?<![\w-])content\s*[:=]\s*["']?\##{HEX_DIGITS}\b |
+    (?<![\w-])content\s*[:=]\s*["']?\##{HEX_DIGITS}\b[^>]*(?<![\w-])name\s*[:=]\s*["']?theme-color\b
   /ix
+  # A hex inside `var()` is a fallback: the colour comes from the token.
+  VAR_CALL = /\bvar\([^()]*\)/
   UI_PATHS = %r{\Aapp/(?:views|components)/.+\.(?:erb|rb)\z}
 
   # Rule 4: new migrations use the current Rails migration version.
@@ -250,7 +253,7 @@ module PreflightConventions
         if code.match?(PALETTE) || code.match?(BLACK_WHITE)
           found << Hit.new(path, line, "design-tokens", "raw Tailwind palette class; use a design-system token (AGENTS.md)")
         end
-        if code.match?(HEX_COLOUR)
+        if code.gsub(VAR_CALL, "").match?(HEX_COLOUR)
           found << Hit.new(path, line, "design-tokens", "hex colour literal; use a design-system token (AGENTS.md)")
         end
         found
