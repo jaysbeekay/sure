@@ -5,15 +5,16 @@
 # each account's default type and depository subtype in `defaults`
 # ({ provider_account.id => { account_type:, depository_subtype: } }).
 # Messages come from the provider's own `<key>_items.setup_accounts.*` and
-# `<key>_items.subtype_select.*` keys.
+# `<key>_items.subtype_select.*` keys. A provider with more to ask for each
+# account passes `extra_fields:`, a lambda that renders them for one.
 #
 # `variant: :classic` reproduces the markup Lunch Flow's and Mercury's setup
 # pages have: subtype selects hidden by an inline style rather than the
 # `hidden` class (the account-type selector clears both).
 class ProviderItem::AccountSetupComponent < ApplicationComponent
-  attr_reader :item, :provider_accounts, :api_error, :account_type_options, :displayable_account_type_options, :subtype_options
+  attr_reader :item, :provider_accounts, :api_error, :account_type_options, :displayable_account_type_options, :subtype_options, :extra_fields
 
-  def initialize(item:, provider_accounts:, api_error:, account_type_options:, displayable_account_type_options:, subtype_options:, defaults:, variant: :kit)
+  def initialize(item:, provider_accounts:, api_error:, account_type_options:, displayable_account_type_options:, subtype_options:, defaults:, variant: :kit, extra_fields: nil)
     @item = item
     @provider_accounts = provider_accounts
     @api_error = api_error
@@ -22,6 +23,7 @@ class ProviderItem::AccountSetupComponent < ApplicationComponent
     @subtype_options = subtype_options
     @defaults = defaults
     @variant = variant
+    @extra_fields = extra_fields
   end
 
   def classic?
