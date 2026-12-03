@@ -109,6 +109,8 @@ id:
       title: "Tautkan %{account_name} dengan Redbark"
 
     # Link existing account
+    link_accounts:
+      no_api_token: "Kunci API Redbark belum dikonfigurasi. Silakan konfigurasikan di Pengaturan."
     link_existing_account:
       no_api_token: "Kunci API Redbark tidak ditemukan. Silakan konfigurasikan di Pengaturan Penyedia."
       account_already_linked: "Rekening ini sudah ditautkan ke penyedia lain"
@@ -173,6 +175,11 @@ id:
       title: "Atur Rekening Redbark Anda"
 
     setup_required:
+      setup_steps: "Langkah Pengaturan:"
+      setup_step_1_html: "Buka <strong>Pengaturan → Penyedia</strong>"
+      setup_step_2_html: "Temukan bagian <strong>Redbark</strong>"
+      setup_step_3: "Masukkan kunci API Redbark Anda"
+      setup_step_4: "Kembali ke sini untuk menautkan rekening Anda"
       title: Hubungkan Redbark terlebih dahulu
       not_configured_title: Redbark belum terhubung
       not_configured_description: Tambahkan kunci API Redbark Anda di Pengaturan Penyedia, lalu kembali ke sini untuk menautkan rekening.

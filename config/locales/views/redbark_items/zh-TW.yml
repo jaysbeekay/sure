@@ -92,6 +92,8 @@ zh-TW:
       no_credentials_configured: 請先在供應商設定中設定您的 Redbark 憑證。
       no_name_placeholder: （無名稱）
       title: 將 %{account_name} 與 Redbark 連結
+    link_accounts:
+      no_api_token: "尚未設定 Redbark API 金鑰，請前往「設定」完成設定。"
     link_existing_account:
       no_api_token: 找不到 Redbark API 金鑰。請在供應商設定中設定。
       account_already_linked: 此帳戶已與供應商連結
@@ -153,6 +155,11 @@ zh-TW:
       sync_start_date_label: 開始同步交易的日期：
       title: 設定您的 Redbark 帳戶
     setup_required:
+      setup_steps: "設定步驟："
+      setup_step_1_html: "前往 <strong>設定 → 供應商</strong>"
+      setup_step_2_html: "找到 <strong>Redbark</strong> 區塊"
+      setup_step_3: "輸入您的 Redbark API 金鑰"
+      setup_step_4: "回到這裡連結您的帳戶"
       title: 請先連接 Redbark
       not_configured_title: 尚未連接 Redbark
       not_configured_description: 請先在供應商設定中新增您的 Redbark API 金鑰，然後回到這裡連結帳戶。

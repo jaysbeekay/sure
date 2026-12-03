@@ -96,6 +96,8 @@ ru:
       no_credentials_configured: Пожалуйста, сначала настройте учётные данные Redbark в Настройках провайдера.
       no_name_placeholder: (Без имени)
       title: Привязать %{account_name} к Redbark
+    link_accounts:
+      no_api_token: "API-ключ Redbark не настроен. Пожалуйста, настройте его в Настройках."
     link_existing_account:
       no_api_token: API-ключ Redbark не найден. Пожалуйста, настройте его в Настройках провайдера.
       account_already_linked: Этот счёт уже привязан к провайдеру
@@ -159,6 +161,11 @@ ru:
       sync_start_date_label: 'Синхронизировать операции начиная с:'
       title: Настройте ваши счета Redbark
     setup_required:
+      setup_steps: "Шаги настройки:"
+      setup_step_1_html: "Перейдите в <strong>Настройки → Провайдеры</strong>"
+      setup_step_2_html: "Найдите раздел <strong>Redbark</strong>"
+      setup_step_3: "Введите ваш API-ключ Redbark"
+      setup_step_4: "Вернитесь сюда, чтобы связать ваши счета"
       title: Сначала подключите Redbark
       not_configured_title: Redbark ещё не подключён
       not_configured_description: Добавьте API-ключ Redbark в настройках провайдеров, затем вернитесь сюда, чтобы привязать счета.

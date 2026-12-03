@@ -21,6 +21,8 @@ de:
         one: "%{count} Institut"
         other: "%{count} Institute"
       none: Keine Institute verbunden
+    link_accounts:
+      no_api_token: "Der Redbark-API-Key ist nicht eingerichtet. Trag ihn in den Einstellungen ein."
     link_existing_account:
       no_api_token: Kein Redbark-API-Key gefunden. Richte ihn in den Anbietereinstellungen ein.
       account_already_linked: Dieses Konto ist bereits mit einem Anbieter verknüpft
@@ -142,6 +144,11 @@ de:
       sync_start_date_label: 'Transaktionen synchronisieren ab:'
       title: Redbark-Konten einrichten
     setup_required:
+      setup_steps: "So richtest du es ein:"
+      setup_step_1_html: "Geh zu <strong>Einstellungen → Anbieter</strong>"
+      setup_step_2_html: "Such den Abschnitt <strong>Redbark</strong>"
+      setup_step_3: "Trag deinen Redbark-API-Key ein"
+      setup_step_4: "Komm hierher zurück, um deine Konten zu verknüpfen"
       go_to_provider_settings: Zu den Anbietereinstellungen
       not_configured_description: Hinterleg deinen Redbark-API-Key in den Anbietereinstellungen und komm dann hierher zurück, um Konten zu verknüpfen.
       not_configured_title: Redbark ist noch nicht verbunden

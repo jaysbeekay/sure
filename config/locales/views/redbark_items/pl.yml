@@ -23,6 +23,8 @@ pl:
         one: "%{count} instytucja"
         other: "%{count} instytucji"
       none: Brak połączonych instytucji
+    link_accounts:
+      no_api_token: "Klucz API Redbark nie jest skonfigurowany. Skonfiguruj go w Ustawieniach."
     link_existing_account:
       no_api_token: Nie znaleziono klucza API Redbark. Skonfiguruj go w Ustawieniach
       account_already_linked: To konto jest już połączone z dostawcą
@@ -158,6 +160,11 @@ pl:
       sync_start_date_label: 'Synchronizuj transakcje od:'
       title: Skonfiguruj swoje konta Redbark
     setup_required:
+      setup_steps: "Kroki konfiguracji:"
+      setup_step_1_html: "Przejdź do <strong>Ustawienia → Dostawcy</strong>"
+      setup_step_2_html: "Znajdź sekcję <strong>Redbark</strong>"
+      setup_step_3: "Wpisz swój klucz API Redbark"
+      setup_step_4: "Wróć tutaj, żeby połączyć swoje konta"
       go_to_provider_settings: Przejdź do ustawień dostawcy
       not_configured_description: Dodaj swój klucz API Redbark w Ustawieniach dostawcy,
         a następnie wróć tutaj, aby połączyć konta.

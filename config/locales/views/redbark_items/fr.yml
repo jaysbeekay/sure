@@ -21,6 +21,8 @@ fr:
         one: "%{count} institution"
         other: "%{count} institutions"
       none: Aucune institution connectée
+    link_accounts:
+      no_api_token: "La clé d'API Redbark n'est pas configurée. Configurez-la dans les paramètres."
     link_existing_account:
       no_api_token: Clé d'API Redbark introuvable. Configurez-la dans les paramètres des fournisseurs.
       account_already_linked: Ce compte est déjà lié à un fournisseur
@@ -142,6 +144,11 @@ fr:
       sync_start_date_label: 'Synchroniser les transactions à partir du :'
       title: Configurer vos comptes Redbark
     setup_required:
+      setup_steps: "Étapes de configuration :"
+      setup_step_1_html: "Accédez à <strong>Paramètres → Fournisseurs</strong>."
+      setup_step_2_html: "Recherchez la section <strong>Redbark</strong>"
+      setup_step_3: "Entrez votre clé API Redbark"
+      setup_step_4: "Revenez ici pour lier vos comptes"
       go_to_provider_settings: Ouvrir les paramètres des fournisseurs
       not_configured_description: Ajoutez votre clé d'API Redbark dans les paramètres des fournisseurs, puis revenez ici pour lier des comptes.
       not_configured_title: Redbark n'est pas encore connecté

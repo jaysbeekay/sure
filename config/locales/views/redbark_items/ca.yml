@@ -92,6 +92,8 @@ ca:
       no_credentials_configured: Configura primer les credencials de Redbark a la configuració de proveïdors.
       no_name_placeholder: (Sense nom)
       title: Enllaça %{account_name} amb Redbark
+    link_accounts:
+      no_api_token: "La clau API de Redbark no està configurada. Configura-la a Configuració."
     link_existing_account:
       no_api_token: No s'ha trobat la clau API de Redbark. Configura-la a la configuració de proveïdors.
       account_already_linked: Aquest compte ja està enllaçat a un proveïdor
@@ -153,6 +155,11 @@ ca:
       sync_start_date_label: 'Comença a sincronitzar transaccions des de:'
       title: Configura els teus comptes de Redbark
     setup_required:
+      setup_steps: "Passos de configuració:"
+      setup_step_1_html: "Ves a <strong>Configuració → Proveïdors</strong>"
+      setup_step_2_html: "Localitza la secció <strong>Redbark</strong>"
+      setup_step_3: "Introdueix la teva clau API de Redbark"
+      setup_step_4: "Torna aquí per enllaçar els teus comptes"
       title: Connecta primer Redbark
       not_configured_title: Redbark encara no està connectat
       not_configured_description: Afegeix la teva clau API de Redbark a la configuració de proveïdors i torna aquí per enllaçar comptes.

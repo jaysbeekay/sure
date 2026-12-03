@@ -10,7 +10,9 @@ class RedbarkItem::LocalesTest < ActiveSupport::TestCase
     default_connection_name
     select_accounts.configure_name_in_redbark select_existing_account.configure_name_in_redbark
     select_accounts.no_api_token select_existing_account.no_api_token
-    link_existing_account.no_api_token setup_accounts.no_api_token
+    link_existing_account.no_api_token setup_accounts.no_api_token link_accounts.no_api_token
+    setup_required.setup_steps setup_required.setup_step_1_html setup_required.setup_step_2_html
+    setup_required.setup_step_3 setup_required.setup_step_4
   ].freeze
 
   ORPHANED_KEYS = %w[
@@ -39,6 +41,9 @@ class RedbarkItem::LocalesTest < ActiveSupport::TestCase
     assert_equal "No se puede importar; configura el nombre de la cuenta en Redbark", I18n.t("redbark_items.select_accounts.configure_name_in_redbark", locale: :es)
     assert_equal "No se encontró la clave API de Redbark. Configúrala en Ajustes del proveedor.", I18n.t("redbark_items.link_existing_account.no_api_token", locale: :es)
     assert_equal "La clave API de Redbark no está configurada. Revisa la configuración de tu conexión.", I18n.t("redbark_items.setup_accounts.no_api_token", locale: :es)
+    assert_equal "La clave API de Redbark no está configurada. Configúrala en Ajustes.", I18n.t("redbark_items.link_accounts.no_api_token", locale: :es)
+    assert_equal "Busca la sección de <strong>Redbark</strong>", I18n.t("redbark_items.setup_required.setup_step_2_html", locale: :es)
+    assert_equal "Trag deinen Redbark-API-Key ein", I18n.t("redbark_items.setup_required.setup_step_3", locale: :de)
   end
 
   private

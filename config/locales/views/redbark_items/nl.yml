@@ -92,6 +92,8 @@ nl:
       no_credentials_configured: "Configureer eerst uw Redbark-inloggegevens in de providerinstellingen."
       no_name_placeholder: "(Geen naam)"
       title: "%{account_name} koppelen met Redbark"
+    link_accounts:
+      no_api_token: "Redbark-API-sleutel is niet geconfigureerd. Configureer deze in de instellingen."
     link_existing_account:
       no_api_token: "Redbark-API-sleutel niet gevonden. Configureer deze in de providerinstellingen."
       account_already_linked: "Dit account is al aan een provider gekoppeld"
@@ -153,6 +155,11 @@ nl:
       sync_start_date_label: "Transacties synchroniseren vanaf:"
       title: "Uw Redbark-accounts instellen"
     setup_required:
+      setup_steps: "Configuratiestappen:"
+      setup_step_1_html: "Ga naar <strong>Instellingen → Providers</strong>"
+      setup_step_2_html: "Zoek het onderdeel <strong>Redbark</strong>"
+      setup_step_3: "Voer uw Redbark-API-sleutel in"
+      setup_step_4: "Keer hier terug om uw accounts te koppelen"
       title: "Koppel eerst Redbark"
       not_configured_title: "Redbark is nog niet gekoppeld"
       not_configured_description: "Voeg uw Redbark-API-sleutel toe in de providerinstellingen en kom dan hier terug om accounts te koppelen."

@@ -92,6 +92,8 @@ es:
       no_credentials_configured: "Configura primero tus credenciales de Redbark en Ajustes del proveedor."
       no_name_placeholder: "(Sin nombre)"
       title: "Vincular %{account_name} con Redbark"
+    link_accounts:
+      no_api_token: "La clave API de Redbark no está configurada. Configúrala en Ajustes."
     link_existing_account:
       no_api_token: "No se encontró la clave API de Redbark. Configúrala en Ajustes del proveedor."
       account_already_linked: "Esta cuenta ya está vinculada a un proveedor"
@@ -153,6 +155,11 @@ es:
       sync_start_date_label: "Empezar a sincronizar transacciones desde:"
       title: "Configura tus cuentas de Redbark"
     setup_required:
+      setup_steps: "Pasos de configuración:"
+      setup_step_1_html: "Ve a <strong>Ajustes → Proveedores</strong>"
+      setup_step_2_html: "Busca la sección de <strong>Redbark</strong>"
+      setup_step_3: "Introduce tu clave de API de Redbark"
+      setup_step_4: "Vuelve aquí para vincular tus cuentas"
       title: Conecta Redbark primero
       not_configured_title: Redbark aún no está conectado
       not_configured_description: Añade tu clave API de Redbark en Ajustes del proveedor y luego vuelve aquí para vincular cuentas.

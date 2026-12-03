@@ -92,6 +92,8 @@ tr:
       no_credentials_configured: Lütfen önce Sağlayıcı Ayarları'ndan Redbark kimlik bilgilerinizi yapılandırın.
       no_name_placeholder: (Adsız)
       title: '%{account_name} hesabını Redbark ile bağla'
+    link_accounts:
+      no_api_token: "Redbark API anahtarı yapılandırılmamış. Lütfen Ayarlar'dan yapılandırın."
     link_existing_account:
       no_api_token: Redbark API anahtarı bulunamadı. Lütfen Sağlayıcı Ayarları'ndan yapılandırın.
       account_already_linked: Bu hesap zaten bir sağlayıcıya bağlı
@@ -153,6 +155,11 @@ tr:
       sync_start_date_label: 'İşlemleri şu tarihten itibaren senkronize et:'
       title: Redbark Hesaplarınızı Ayarlayın
     setup_required:
+      setup_steps: "Kurulum Adımları:"
+      setup_step_1_html: "<strong>Ayarlar → Sağlayıcılar</strong> bölümüne gidin"
+      setup_step_2_html: "<strong>Redbark</strong> bölümünü bulun"
+      setup_step_3: "Redbark API anahtarınızı girin"
+      setup_step_4: "Hesaplarınızı bağlamak için buraya geri dönün"
       title: Önce Redbark'ı bağlayın
       not_configured_title: Redbark henüz bağlı değil
       not_configured_description: Redbark API anahtarınızı Sağlayıcı ayarları altında ekleyin, ardından hesapları bağlamak için buraya dönün.

@@ -94,6 +94,8 @@ nb:
       no_credentials_configured: Konfigurer påloggingsinformasjonen for Redbark under leverandørinnstillingene først.
       no_name_placeholder: (Uten navn)
       title: Koble %{account_name} til Redbark
+    link_accounts:
+      no_api_token: "Redbark-API-nøkkelen er ikke konfigurert. Konfigurer den under Innstillinger."
     link_existing_account:
       no_api_token: Fant ikke Redbark-API-nøkkelen. Konfigurer den under leverandørinnstillingene.
       account_already_linked: Denne kontoen er allerede koblet til en leverandør
@@ -155,6 +157,11 @@ nb:
       sync_start_date_label: 'Synkroniser transaksjoner fra:'
       title: Sett opp Redbark-kontoene dine
     setup_required:
+      setup_steps: "Slik konfigurerer du:"
+      setup_step_1_html: "Gå til <strong>Innstillinger → Leverandører</strong>"
+      setup_step_2_html: "Finn delen <strong>Redbark</strong>"
+      setup_step_3: "Skriv inn Redbark API-nøkkelen din"
+      setup_step_4: "Kom tilbake hit for å koble til kontoene dine"
       title: Koble til Redbark først
       not_configured_title: Redbark er ikke koblet til ennå
       not_configured_description: Legg til Redbark-API-nøkkelen under leverandørinnstillingene, og kom deretter tilbake hit for å koble til kontoer.

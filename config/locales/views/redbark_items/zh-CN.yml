@@ -101,6 +101,8 @@ zh-CN:
       no_name_placeholder: "（无名称）"
       title: "将 %{account_name} 与 Redbark 关联"
 
+    link_accounts:
+      no_api_token: "Redbark API 密钥尚未配置。请在“设置”中进行配置。"
     link_existing_account:
       no_api_token: "未找到 Redbark API 密钥。请在提供商设置中进行配置。"
       account_already_linked: "此账户已关联到提供商"
@@ -164,6 +166,11 @@ zh-CN:
       title: "设置您的 Redbark 账户"
 
     setup_required:
+      setup_steps: "设置步骤："
+      setup_step_1_html: "前往 <strong>设置 → 提供商</strong>"
+      setup_step_2_html: "找到 <strong>Redbark</strong> 区块"
+      setup_step_3: "输入您的 Redbark API 密钥"
+      setup_step_4: "返回此处连接您的账户"
       title: "请先连接 Redbark"
       not_configured_title: "尚未连接 Redbark"
       not_configured_description: "请先在提供商设置中添加您的 Redbark API 密钥，然后返回此处关联账户。"
