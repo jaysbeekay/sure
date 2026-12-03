@@ -86,8 +86,11 @@ from this fork.
    **the mirror**, `mirror/upstream-main`, an exact copy of upstream `main` that a
    workflow force-resets every three hours.
 
-   *Issues link both ways too.* A change bound upstream gets an upstream issue as
-   well as the fork issue, each naming the other's number, verified by grep.
+   *One issue per change, not two* (owner, 2026-12-01). A change bound upstream is
+   tracked by its upstream issue alone: the fork pre-flight PR names that issue
+   (`Part of we-promise/sure#N`) and no fork twin issue is raised. Post a bare
+   `@codebot` on the pre-flight's first draft so the Gatekeeper still reviews the
+   plan. Fork-only work keeps its fork issue.
 9. **A feedback check includes every poster** *(both repos)*. When asked to
    check for feedback since a given time, include every issue comment, review
    and inline thread posted in that window, whatever account posted it. The
@@ -98,9 +101,11 @@ from this fork.
    citing its id. Filtering by author hid the unanswered sweeps on #211 and
    #248 on 2026-10-01.
 10. **Every PR is linked to an issue** *(both repos)*. A PR body names the issue
-    it answers with `Closes #`, `Fixes #` or `Part of #`. A fork PR names a fork
-    issue; an upstream PR names an upstream issue, and rule 8 adds the cross-links
-    between the two repositories. No issue, no PR: raise the issue first.
+    it answers with `Closes #`, `Fixes #` or `Part of #`. A fork-only PR names a
+    fork issue; a pre-flight names its upstream issue (rule 8); an upstream PR names
+    an upstream issue, and a slice of programme work names the programme's
+    coordination issue (`Part of #N`) rather than an issue of its own. No issue, no
+    PR: find or raise the issue first.
 11. **Every issue is classified as a bug or a feature request** *(this fork)*.
     Label it `bug` or `enhancement` when raising it, and write the body in the
     matching structure from step 1 of the sequence below.
@@ -118,6 +123,14 @@ from this fork.
       code (in the PR or a follow-up issue) instead of deleting it.
 
     This is what keeps upstream PRs inside the ~300-line limit.
+
+13. **Raise as few issues as the work allows** *(both repos)* (owner, 2026-12-01).
+    Before raising one, look for an open issue that already covers the code (rule
+    10's coordination issues, the parent plan, the issue a review finding came
+    from). Slices of a plan are rows or sections in their parent issue, not child
+    issues. A follow-up from a declined review finding, or a small decision, goes
+    into an existing issue on the same code. Raise a new issue only for a new
+    problem no open issue covers.
 
 ### Issue and pull request sequence (this fork)
 
