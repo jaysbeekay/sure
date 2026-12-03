@@ -67,9 +67,12 @@ class RedbarkAccount < ProviderAccount
   end
 
   # The name an account is linked under: its institution and its own name.
+  # Blank when the account has no name of its own, so it is not linked.
   def self.name_for(account_data)
     data = account_data.with_indifferent_access
-    data[:institutionName].present? ? "#{data[:institutionName]} - #{data[:name]}" : data[:name]
+    return data[:name] if data[:name].blank? || data[:institutionName].blank?
+
+    "#{data[:institutionName]} - #{data[:name]}"
   end
 
   # Only a fallback: linking uses the currency the snapshot upsert settled on.

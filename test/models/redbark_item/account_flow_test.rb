@@ -67,7 +67,7 @@ class RedbarkItem::AccountFlowTest < ActiveSupport::TestCase
     end
 
     assert_equal [ :api_error, "bad key" ], [ result.status, result.message ]
-    assert_not DebugLogEntry.where("message LIKE ?", "Connections fetch failed%").exists?, "a rejected key is not a connections failure"
+    assert_equal "Provider::Redbark::AuthenticationError", DebugLogEntry.order(:created_at).last.metadata["error_class"]
   end
 
   test "an account imported in setup keeps its connection's institution" do
@@ -97,6 +97,25 @@ class RedbarkItem::AccountFlowTest < ActiveSupport::TestCase
     end
 
     assert_equal "Bank - Everyday", @item.redbark_accounts.find_by!(redbark_account_id: "acc_named").account.name
+  end
+
+  # A nameless account must reach the kit's blank-name guard, not be linked
+  # under its institution alone.
+  test "an account without a name is not linked, even with an institution" do
+    RedbarkItem.any_instance.expects(:sync_later).never
+    Provider::Redbark.any_instance.stubs(:list_connections).returns([])
+    Provider::Redbark.any_instance.stubs(:list_accounts).returns([
+      { id: "acc_nameless", name: "", institutionName: "Bank", connectionId: "conn_bank", currency: "AUD" }
+    ])
+
+    result = assert_no_difference([ "Account.count", "RedbarkAccount.count" ]) do
+      with_memory_cache { @flow.link_new_accounts!(account_ids: [ "acc_nameless" ], accountable_type: "Depository") }
+    end
+
+    assert_equal [ "acc_nameless" ], result.invalid_account_ids
+    assert_predicate RedbarkAccount.name_for({ name: nil, institutionName: "Bank" }), :blank?
+    assert_equal "Bank - Everyday", RedbarkAccount.name_for({ name: "Everyday", institutionName: "Bank" })
+    assert_equal "Everyday", RedbarkAccount.name_for({ name: "Everyday" })
   end
 
   test "skipping an account in setup remembers it, so it stops awaiting setup" do
