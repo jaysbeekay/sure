@@ -61,6 +61,12 @@ class ProviderItem::AccountFlow
     raise NotImplementedError, "#{name} must define .cache_sensitive_params"
   end
 
+  # The provider account columns setup lets the user set for each account,
+  # saved when the account is linked.
+  def self.setup_extra_fields
+    []
+  end
+
   def self.adapter_class
     "Provider::#{provider_key.camelize}Adapter".constantize
   end
@@ -149,6 +155,7 @@ class ProviderItem::AccountFlow
   rescue NoApiTokenError
     navigation(:new_account, :alert, I18n.t("#{i18n_scope}.link_accounts.no_api_token"))
   rescue provider_error_class => e
+    capture_setup_failure("Account listing failed", e)
     navigation(:new_account, :alert, I18n.t("#{i18n_scope}.link_accounts.api_error", message: e.message))
   rescue StandardError => e
     Rails.logger.error("#{provider_name} account linking failed: #{e.class} - #{e.message}")
@@ -174,6 +181,7 @@ class ProviderItem::AccountFlow
   rescue AccountAlreadyLinkedError
     navigation(:accounts, :alert, I18n.t("#{i18n_scope}.link_existing_account.provider_account_already_linked"))
   rescue provider_error_class => e
+    capture_setup_failure("Account listing failed", e)
     navigation(:accounts, :alert, I18n.t("#{i18n_scope}.link_existing_account.api_error", message: e.message))
   rescue StandardError => e
     Rails.logger.error("#{provider_name} existing account linking failed: #{e.class} - #{e.message}")
@@ -360,9 +368,11 @@ class ProviderItem::AccountFlow
       )
     rescue provider_error_class => e
       Rails.logger.error("#{provider_name} API error in #{log_context}: #{e.message}")
+      capture_setup_failure("Account listing failed", e)
       selection_result(status: :api_error, accountable_type: accountable_type, message: e.message)
     rescue StandardError => e
       Rails.logger.error("Unexpected error in #{log_context}: #{e.class}: #{e.message}")
+      capture_setup_failure("Account listing failed", e)
       selection_result(
         status: :unexpected_error,
         accountable_type: accountable_type,

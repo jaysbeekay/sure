@@ -67,7 +67,7 @@ class LunchflowItemsSetupTest < ActionDispatch::IntegrationTest
     end
 
     assert_redirected_to accounts_path
-    assert_equal I18n.t("lunchflow_items.complete_account_setup.all_skipped"), flash[:alert]
+    assert_equal "All accounts were skipped. No accounts were created.", flash[:notice]
   end
 
   test "a depository with no subtype chosen is created as checking" do
