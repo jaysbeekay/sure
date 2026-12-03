@@ -279,7 +279,7 @@ P41:
       - a sale with no determinable cost basis is excluded and counted
       - a disposal below cost is a loss, reported as a magnitude with a negative net
       - a disposal after an account's cut-off date does not count
-      - the query count does not grow with disposals against holdings with no stored basis
+      - only the pre-sale replay grows with disposals against holdings with no stored basis
   - file: test/controllers/portfolios_controller_test.rb
     class: PortfoliosControllerTest
     tests:
