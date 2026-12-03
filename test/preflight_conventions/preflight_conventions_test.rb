@@ -259,6 +259,39 @@ class PreflightConventionsTest < Minitest::Test
     assert_equal [ 1, 2 ], lines_for(hits, "design-tokens")
   end
 
+  def test_flags_a_hex_box_shadow
+    hits = check({}, "app/views/a/show.html.erb" => %(<div style="box-shadow: 0 1px 2px #1a2b3c">a</div>\n))
+
+    assert_equal [ 1 ], lines_for(hits, "design-tokens")
+  end
+
+  def test_flags_a_hex_in_a_gradient
+    hits = check({}, "app/views/a/show.html.erb" => %(<div style="background-image: linear-gradient(to right, #fff, #000)">a</div>\n))
+
+    assert_equal [ 1 ], lines_for(hits, "design-tokens")
+  end
+
+  def test_flags_a_hex_css_custom_property
+    hits = check({}, "app/views/a/show.html.erb" => %(<div style="--accent: #abcdef">a</div>\n))
+
+    assert_equal [ 1 ], lines_for(hits, "design-tokens")
+  end
+
+  def test_flags_a_hex_theme_color
+    hits = check({}, "app/views/layouts/a.html.erb" => <<~ERB)
+      <meta name="theme-color" content="#fafafa">
+      <meta content="#0a0a0a" name="theme-color">
+    ERB
+
+    assert_equal [ 1, 2 ], lines_for(hits, "design-tokens")
+  end
+
+  def test_leaves_a_hex_content_attribute_outside_theme_color
+    hits = check({}, "app/views/layouts/a.html.erb" => %(<meta name="description" content="#bed">\n))
+
+    assert_empty hits
+  end
+
   def test_leaves_a_hash_inside_a_ruby_percent_string
     hits = check({}, "app/models/foo.rb" => <<~'RUBY')
       LABEL = %q{# jaysbeekay/sure#123}

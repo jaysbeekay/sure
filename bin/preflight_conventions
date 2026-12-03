@@ -46,9 +46,19 @@ module PreflightConventions
   BLACK_WHITE = /\b(?:bg|text|border)-(?:white|black)\b/
   HEX_DIGITS = "(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})"
   # A hex colour only where a colour is set: a Tailwind arbitrary value
-  # (`bg-[#fff]`) or a colour property or attribute (`color: #fff`,
-  # `fill="#fff"`). Anchors, Stimulus actions and HTML entities are not.
-  HEX_COLOUR = /\[\##{HEX_DIGITS}\]|\b(?:color|background(?:-color)?|fill|stroke|border(?:-color)?)\s*[:=]\s*["']?\##{HEX_DIGITS}\b/i
+  # (`bg-[#fff]`), a colour property or attribute (`color: #fff`,
+  # `fill="#fff"`), a box shadow, a gradient, a CSS custom property
+  # (`--accent: #fff`) or a theme-color meta tag. Bare hex elsewhere, such as
+  # anchors, Stimulus actions and HTML entities, is not.
+  HEX_COLOUR = /
+    \[\##{HEX_DIGITS}\] |
+    \b(?:color|background(?:-color)?|fill|stroke|border(?:-color)?)\s*[:=]\s*["']?\##{HEX_DIGITS}\b |
+    \bbox-shadow\s*:[^;"']*\##{HEX_DIGITS}\b |
+    \b(?:repeating-)?(?:linear|radial|conic)-gradient\([^;"']*\##{HEX_DIGITS}\b |
+    --[\w-]+\s*:[^;"']*\##{HEX_DIGITS}\b |
+    \btheme-color\b[^>]*\bcontent\s*=\s*["']?\##{HEX_DIGITS}\b |
+    \bcontent\s*=\s*["']?\##{HEX_DIGITS}\b[^>]*\btheme-color\b
+  /ix
   UI_PATHS = %r{\Aapp/(?:views|components)/.+\.(?:erb|rb)\z}
 
   # Rule 4: new migrations use the current Rails migration version.
