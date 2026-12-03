@@ -54,6 +54,9 @@ en:
       whole_portfolio: Whole portfolio
     data_quality:
       kinds:
+        negative_position:
+          description: These positions went below zero on some day, so a purchase or transfer is probably missing. Add it, or correct the trades that took the position below zero.
+          title: Positions below zero
         missing_cost_basis:
           description: No cost basis is stored or computable for these positions, so their return cannot be shown. Set one from the position.
           title: Missing cost basis
@@ -72,6 +75,7 @@ en:
       unresolved_constituents:
         one: "%{tickers} — listed on more than one exchange"
         other: "%{tickers} — each listed on more than one exchange"
+      below_zero: Below zero from %{date}
       last_priced: Last priced %{date}
       never_priced: Never priced
       read_only: Read-only

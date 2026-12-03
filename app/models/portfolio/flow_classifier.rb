@@ -326,8 +326,7 @@ class Portfolio::FlowClassifier
     # A security moved between accounts has no Transfer row; its other leg is
     # the opposite-quantity Transfer trade on the same security and date in
     # another account. An excluded leg does not count unless include_excluded
-    # says to read it as live. entries.excluded is nullable, and a NULL leg is
-    # live here as it is to #classify, hence IS NOT TRUE rather than = false.
+    # says to read it as live.
     def security_transfer_counterpart_in_scope?(entry, trade)
       counterparts = Entry
         .joins("JOIN trades counterpart_trades ON counterpart_trades.id = entries.entryable_id AND entries.entryable_type = 'Trade'")
@@ -335,7 +334,7 @@ class Portfolio::FlowClassifier
         .where.not(account_id: entry.account_id)
         .where(date: entry.date)
         .where(counterpart_trades: { security_id: trade.security_id, qty: -trade.qty, investment_activity_label: TRANSFER_LABEL })
-      counterparts = counterparts.where("entries.excluded IS NOT TRUE") unless include_excluded
+      counterparts = counterparts.where(excluded: false) unless include_excluded
       counterparts.exists?
     end
 
@@ -392,9 +391,7 @@ class Portfolio::FlowClassifier
     # jit_above_cost; JIT compilation then took longer than the query.
     # Grouped and hash-joined, the cost stays proportional to the rows read.
     #
-    # entries.excluded is nullable, and a NULL leg is live here as it is to
-    # #classify, hence IS NOT TRUE rather than = false. uuid has no MIN or
-    # MAX, so the ids are compared as text.
+    # uuid has no MIN or MAX, so the ids are compared as text.
     def security_transfer_legs_sql
       <<~SQL.squish
         SELECT
@@ -408,7 +405,7 @@ class Portfolio::FlowClassifier
           ON counterpart_trades.id = counterpart_entries.entryable_id
           AND counterpart_entries.entryable_type = 'Trade'
         WHERE #{in_scope_sql('counterpart_entries.account_id', 'counterpart_entries.date')}
-          #{"AND counterpart_entries.excluded IS NOT TRUE" unless include_excluded}
+          #{"AND counterpart_entries.excluded = false" unless include_excluded}
           AND counterpart_trades.investment_activity_label = '#{TRANSFER_LABEL}'
         GROUP BY counterpart_entries.date, counterpart_trades.security_id, counterpart_trades.qty
       SQL
