@@ -242,6 +242,10 @@ en:
     setup_required:
       title: Connect Redbark first
       setup_steps: "Setup Steps:"
+      setup_step_1_html: "Go to <strong>Settings > Providers</strong>"
+      setup_step_2_html: "Find the <strong>Redbark</strong> section"
+      setup_step_3: "Enter your Redbark API key and save it"
+      setup_step_4: "Return here to link your accounts"
       not_configured_title: Redbark isn't connected yet
       not_configured_description: Add your Redbark API key under Provider settings, then come back here to link accounts.
       go_to_provider_settings: Go to provider settings

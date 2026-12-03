@@ -235,7 +235,8 @@ class RedbarkItemsControllerTest < ActionDispatch::IntegrationTest
 
     assert_response :success
     assert_includes response.body, ERB::Util.html_escape(I18n.t("redbark_items.setup_required.not_configured_title"))
-    assert_includes response.body, I18n.t("redbark_items.panel.step_1")
+    assert_includes response.body, "Return here to link your accounts"
+    assert_not_includes response.body, "Enter your API key below", "the modal has no API key field"
   end
 
   test "the card asks for new credentials when the connection needs them" do
