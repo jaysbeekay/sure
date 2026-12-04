@@ -133,12 +133,12 @@ P21:
   - file: test/models/investment_statement_test.rb
     class: InvestmentStatementTest
     tests:
-      - contributions and withdrawals are the cash the trade entry records
+      - buys and sells are the cash the trade entry records
 P22:
   - file: test/models/investment_statement_test.rb
     class: InvestmentStatementTest
     tests:
-      - a stale, zero or foreign-currency price cannot move contributions or withdrawals
+      - a stale, zero or foreign-currency price cannot move buys or sells
 P23:
   - file: test/models/investment_statement_test.rb
     class: InvestmentStatementTest
@@ -165,7 +165,7 @@ P26:
   - file: test/models/investment_statement_test.rb
     class: InvestmentStatementTest
     tests:
-      - totals cache key carries the v5 aggregation version
+      - totals cache key carries the v6 aggregation version
 P27:
   - file: test/models/investment_statement_test.rb
     class: InvestmentStatementTest
@@ -182,7 +182,7 @@ P29:
   - file: test/models/investment_statement_test.rb
     class: InvestmentStatementTest
     tests:
-      - contributions and withdrawals count trades only, not external cash transactions
+      - contributions and withdrawals count external flows, and buys and sells count trades
 P30:
   - file: test/models/investment_statement_test.rb
     class: InvestmentStatementTest
@@ -279,7 +279,7 @@ P41:
       - a sale with no determinable cost basis is excluded and counted
       - a disposal below cost is a loss, reported as a magnitude with a negative net
       - a disposal after an account's cut-off date does not count
-      - the query count does not grow with disposals against holdings with no stored basis
+      - only the pre-sale replay grows with disposals against holdings with no stored basis
   - file: test/controllers/portfolios_controller_test.rb
     class: PortfoliosControllerTest
     tests:

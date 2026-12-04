@@ -14,13 +14,15 @@ class InvestmentStatement
 
   # Get totals for a specific period
   def totals(period: Period.current_month)
-    account_ids = investment_account_ids
+    account_ids = totals_account_ids
 
     result = totals_query(account_ids: account_ids, date_range: period.date_range)
 
     PeriodTotals.new(
       contributions: Money.new(result[:contributions], family.currency),
       withdrawals: Money.new(result[:withdrawals], family.currency),
+      buys: Money.new(result[:buys], family.currency),
+      sells: Money.new(result[:sells], family.currency),
       dividends: Money.new(result[:dividends], family.currency),
       interest: Money.new(result[:interest], family.currency),
       fees: Money.new(result[:fees], family.currency),
@@ -249,51 +251,6 @@ class InvestmentStatement
     end
   end
 
-  # Holdings the user should look at before trusting the figures: no cost
-  # basis anywhere (Holding#avg_cost is nil: nothing stored and nothing the
-  # trades can compute, by the same rules the holdings tab applies), a price
-  # older than STALE_PRICE_AFTER_DAYS or no price at all, or a provider link
-  # that is not healthy. Cash securities are never flagged. The cost bases
-  # come from the batched preload and the price dates from one query, so
-  # the list is bounded regardless of the number of holdings.
-  STALE_PRICE_AFTER_DAYS = 5
-
-  def data_quality_issues(as_of: Date.current)
-    holdings = holdings_with_avg_costs
-    return [] if holdings.empty?
-
-    issues = []
-
-    holdings.each do |holding|
-      next if holding.security.cash?
-
-      # A position whose provider reports fewer units than its trades bought
-      # is unknown for that reason, which says more than that it is missing.
-      if holding.avg_cost.nil?
-        kind = holding.quantity_mismatch? ? :quantity_mismatch : :missing_cost_basis
-        issues << DataQualityIssue.new(kind: kind, holding: holding, security: holding.security, detail: nil)
-      end
-    end
-
-    holdings.map(&:security).uniq.each do |security|
-      next if security.cash?
-
-      latest = latest_price_dates[security.id]
-      if latest.nil? || latest < as_of - STALE_PRICE_AFTER_DAYS
-        issues << DataQualityIssue.new(kind: :stale_price, holding: nil, security: security, detail: latest)
-      end
-
-      status = security.provider_status
-      issues << DataQualityIssue.new(kind: :provider, holding: nil, security: security, detail: status) unless status == :ok
-    end
-
-    issues.concat(ambiguous_constituent_issues)
-
-    issues.sort_by { |issue| [ DATA_QUALITY_KINDS.index(issue.kind), issue.security.ticker.to_s ] }
-  end
-
-  DATA_QUALITY_KINDS = %i[missing_cost_basis quantity_mismatch stale_price provider ambiguous_constituent].freeze
-
   # Funds holding a constituent whose ticker exists on more than one exchange,
   # where the family's own positions do not say which listing is meant (#214).
   #
@@ -312,7 +269,7 @@ class InvestmentStatement
     return [] if ambiguous.empty?
 
     # By SECURITY, not by holding, and `holding: nil` -- the same shape the
-    # `stale_price` and `provider` kinds above already use, and for the same
+    # `stale_price` and `provider` kinds already use, and for the same
     # reason. `current_holdings` returns at least a row per account and
     # security, so a family holding one fund in two accounts got two identical
     # rows naming the same fund and the same tickers. The ambiguity is a
@@ -332,7 +289,8 @@ class InvestmentStatement
         kind: :ambiguous_constituent,
         holding: nil,
         security: security,
-        detail: unresolved.sort
+        detail: unresolved.sort,
+        account: nil
       )
     end
   end
@@ -359,6 +317,15 @@ class InvestmentStatement
   HOLDINGS_SORT_KEYS = %w[value weight return day_change name].freeze
   HOLDINGS_SORT_DIRECTIONS = %w[asc desc].freeze
 
+  # The [sort, dir] #holdings_table_rows actually applies, so a caller can
+  # show the table's headers the order its rows are in.
+  def self.holdings_sort(sort, dir)
+    [
+      HOLDINGS_SORT_KEYS.include?(sort.to_s) ? sort.to_s : "value",
+      HOLDINGS_SORT_DIRECTIONS.include?(dir.to_s) ? dir.to_s : "desc"
+    ]
+  end
+
   def holdings_table_rows(sort: "value", dir: "desc")
     rolled_up = holdings_rolled_up_by_security
     return [] if rolled_up.empty?
@@ -370,6 +337,73 @@ class InvestmentStatement
     end
 
     sort_holdings_table_rows(rows, sort: sort, dir: dir)
+  end
+
+  STALE_PRICE_AFTER_DAYS = 5
+  DATA_QUALITY_KINDS = %i[missing_cost_basis quantity_mismatch stale_price provider negative_position ambiguous_constituent].freeze
+  DataQualityIssue = Data.define(:kind, :holding, :security, :detail, :account)
+
+  # Holdings the user should look at before trusting the figures: no cost
+  # basis anywhere (Holding#avg_cost is nil: nothing stored and nothing the
+  # trades can compute, by the same rules the holdings tab applies), a
+  # provider that is not healthy, or, where the provider is healthy, a last
+  # quote dated more than STALE_PRICE_AFTER_DAYS before as_of or none on or
+  # before it. A quote is a non-zero price row, or the price a provider
+  # wrote on a holding it synced. Cash securities are never flagged. Issues
+  # sort by kind, ticker, security and account, so ties keep their order
+  # between requests. The cost bases come from the batched preload and the
+  # quote dates from two queries, so the list is bounded regardless of the
+  # number of holdings. A position that went below zero on any day
+  # (Account#negative_positions, the account page's warning) is flagged even
+  # once it recovered, read for every investment account at once
+  # (#negative_positions_by_account).
+  # A fund whose constituents name an ambiguous listing is flagged too
+  # (#ambiguous_constituent_issues). `as_of` is the price cut-off only; the
+  # holdings are today's.
+  def data_quality_issues(as_of: Date.current)
+    as_of = as_of.to_date
+    holdings = holdings_with_avg_costs
+
+    issues = []
+
+    negative_positions_by_account.each do |account, positions|
+      positions.each do |position|
+        issues << DataQualityIssue.new(kind: :negative_position, holding: nil, security: position.security, detail: position, account: account)
+      end
+    end
+
+    holdings.each do |holding|
+      next if holding.security.cash?
+
+      # A position whose provider reports fewer units than its trades bought
+      # is unknown for that reason, which says more than that it is missing.
+      if holding.avg_cost.nil?
+        kind = holding.quantity_mismatch? ? :quantity_mismatch : :missing_cost_basis
+        issues << DataQualityIssue.new(kind: kind, holding: holding, security: holding.security, detail: nil, account: holding.account)
+      end
+    end
+
+    holdings.map(&:security).uniq.each do |security|
+      next if security.cash?
+
+      status = security.provider_status
+      if status != :ok
+        issues << DataQualityIssue.new(kind: :provider, holding: nil, security: security, detail: status, account: nil)
+        next
+      end
+
+      latest = latest_quote_dates(as_of)[security.id]
+      if latest.nil? || latest < as_of - STALE_PRICE_AFTER_DAYS
+        issues << DataQualityIssue.new(kind: :stale_price, holding: nil, security: security, detail: latest, account: nil)
+      end
+    end
+
+    issues.concat(ambiguous_constituent_issues)
+
+    issues.sort_by do |issue|
+      [ DATA_QUALITY_KINDS.index(issue.kind), issue.security.ticker.to_s, issue.security.id.to_s, issue.account&.id.to_s,
+        issue.holding&.id.to_s ]
+    end
   end
 
   # Unrealized gains across all holdings, summed in family currency
@@ -650,11 +684,7 @@ class InvestmentStatement
 
   # Investment accounts
   def investment_accounts
-    @investment_accounts ||= begin
-      scope = family.accounts.visible.included_in_reports.where(accountable_type: %w[Investment Crypto])
-      scope = scope.included_in_finances_for(user) if user
-      scope
-    end
+    @investment_accounts ||= report_accounts.where(accountable_type: %w[Investment Crypto])
   end
 
   private
@@ -795,13 +825,13 @@ class InvestmentStatement
       @all_time_totals ||= totals(period: Period.all_time)
     end
 
-    # fees is stated separately from contributions and withdrawals rather than
-    # subtracted out of them. Whether a contribution already contains its fee
-    # is a property of the writer -- Trade::CreateForm and Binance P2P fold it
+    # fees is stated separately from buys and sells rather than subtracted out
+    # of them. Whether a trade already contains its fee is a
+    # property of the writer -- Trade::CreateForm and Binance P2P fold it
     # into entries.amount, Kraken and Binance spot do not -- so the two are not
     # additive for every provider. P21 states this; the reasoning is in
     # InvestmentStatement::Totals.
-    PeriodTotals = Data.define(:contributions, :withdrawals, :dividends, :interest, :fees, :trades_count, :currency) do
+    PeriodTotals = Data.define(:contributions, :withdrawals, :buys, :sells, :dividends, :interest, :fees, :trades_count, :currency) do
       def net_flow
         contributions - withdrawals
       end
@@ -825,15 +855,6 @@ class InvestmentStatement
     CASH_TICKER = "CASH".freeze
 
     AllocationSegment = Data.define(:id, :name, :amount, :weight)
-
-    DataQualityIssue = Data.define(:kind, :holding, :security, :detail)
-
-    def latest_price_dates
-      @latest_price_dates ||= Security::Price
-        .where(security_id: current_holdings.map(&:security_id).uniq)
-        .group(:security_id)
-        .maximum(:date)
-    end
 
     # Each account's holdings plus its cash, by the rule every other grouping
     # files cash by. Not Account#balance: an account below its holdings (margin,
@@ -1423,9 +1444,12 @@ class InvestmentStatement
     # accounts that hold it, in family currency.
     HoldingsTableRow = Data.define(
       :security, :positions, :accounts_count, :qty, :avg_cost, :amount, :weight,
-      :unrealized, :day_change, :missing_cost_basis
+      :unrealized, :day_change, :day_change_positions, :missing_cost_basis
     ) do
       def ticker = security.ticker
+      # The Day change sums only the positions with a previous snapshot, while
+      # the row's value sums them all.
+      def day_change_partial? = day_change.present? && day_change_positions < positions.size
       def name = security.name.presence || ticker
       def amount_money = amount
     end
@@ -1477,13 +1501,13 @@ class InvestmentStatement
         weight: total.zero? ? 0 : (value / total * 100).round(2),
         unrealized: unrealized,
         day_change: day_change,
+        day_change_positions: day_changes.size,
         missing_cost_basis: missing_cost_basis
       )
     end
 
     def sort_holdings_table_rows(rows, sort:, dir:)
-      sort = HOLDINGS_SORT_KEYS.include?(sort.to_s) ? sort.to_s : "value"
-      dir = HOLDINGS_SORT_DIRECTIONS.include?(dir.to_s) ? dir.to_s : "desc"
+      sort, dir = self.class.holdings_sort(sort, dir)
 
       # Rows without the sorted figure go last whichever direction is asked.
       # Ties break by name, then security id, in both directions, so rows with
@@ -1570,6 +1594,62 @@ class InvestmentStatement
         .sort_by { |_, value, _| -value }
     end
 
+    # Latest price date per held security on or before as_of, so a price
+    # recorded after as_of cannot make a past check look fresh.
+    # The last quote on or before `as_of` per held security: a real price row
+    # (not a carried-forward or provisional row, nor a zero placeholder, which
+    # the price importer skips too), or the date of a holding a provider
+    # synced with its own price, whichever is later.
+    # Account#negative_positions for every investment account, in three
+    # queries however many accounts there are, so the portfolio page's query
+    # count does not grow with them. The same rules: unlinked accounts only,
+    # standard securities, rows the provider did not write.
+    def negative_positions_by_account
+      accounts = investment_accounts.where.not(id: Account.linked.select(:id)).to_a
+      return {} if accounts.empty?
+
+      rows = Holding
+        .joins(:security)
+        .merge(Security.standard)
+        .where(account_id: accounts.map(&:id), account_provider_id: nil)
+        .where("holdings.qty < 0")
+        .group(:account_id, :security_id)
+        .pluck(:account_id, :security_id, Arel.sql("MIN(holdings.date)"), Arel.sql("MIN(holdings.qty)"))
+      return {} if rows.empty?
+
+      securities = Security.where(id: rows.map(&:second)).index_by(&:id)
+      accounts_by_id = accounts.index_by(&:id)
+      rows.group_by(&:first).to_h do |account_id, account_rows|
+        positions = account_rows.map { |_, security_id, first_date, lowest_qty| Account::NegativePosition.new(securities[security_id], first_date, lowest_qty) }
+        [ accounts_by_id[account_id], positions ]
+      end
+    end
+
+    def latest_quote_dates(as_of)
+      @latest_quote_dates ||= {}
+      @latest_quote_dates[as_of] ||= read_latest_quote_dates(as_of)
+    end
+
+    def read_latest_quote_dates(as_of)
+      security_ids = current_holdings.map(&:security_id).uniq
+      priced = Security::Price
+        .where(security_id: security_ids)
+        .where(date: ..as_of, carried_forward: false, provisional: false)
+        .where("price > 0")
+        .group(:security_id)
+        .maximum(:date)
+      return priced if current_holdings.none?(&:account_provider_id)
+
+      synced = Holding
+        .where(security_id: security_ids, account_id: current_holdings.map(&:account_id).uniq)
+        .where.not(account_provider_id: nil)
+        .where(date: ..as_of)
+        .where("price > 0")
+        .group(:security_id)
+        .maximum(:date)
+      priced.merge(synced) { |_id, price_date, holding_date| [ price_date, holding_date ].max }
+    end
+
     # The return of a rolled-up row is measured over the holdings of the
     # security whose cost basis is known (Holding#trend is nil otherwise):
     # current value and cost of those holdings only, in family currency. The
@@ -1599,23 +1679,83 @@ class InvestmentStatement
       @investment_account_ids ||= investment_accounts.pluck(:id)
     end
 
+    def report_accounts
+      scope = family.accounts.visible.included_in_reports
+      user ? scope.included_in_finances_for(user) : scope
+    end
+
+    # The accounts #totals reads: the investment accounts, plus the cash
+    # account a broker settles their trades on when it keeps the cash in an
+    # account of its own. Trade Republic does: its Cash account is a
+    # depository account, and each trade's settlement there is linked to the
+    # Portfolio or Crypto account as a confirmed transfer
+    # (TradeRepublicAccount.settlement_account_ids_for). Taken as one scope,
+    # those settlements are internal, like a buy paid from an investment
+    # account's own cash, and money is counted where it enters or leaves the
+    # broker: a transfer between the Cash account and the user's bank. As on
+    # every account the totals read, a cash row counts only when it records
+    # a flow (Totals#recorded_flow_sql), so card payments and other unlinked
+    # rows on the Cash account are neither. Nor is a credit card or loan
+    # payment made from it: Totals is told which accounts settle trades, and
+    # leaves those payments out there (see Totals#recorded_flow_sql). Income
+    # the broker books there (dividends, interest) is read with it. The Cash
+    # account passes the same report and visibility filters as the investment
+    # accounts. A user who does not have it in their finances therefore gets
+    # the investment accounts alone, on which each settlement counts as a
+    # contribution or a withdrawal again.
+    #
+    # Only a provider that books trade settlements this way is followed, not
+    # every account of the same connection: a bank connection with a checking
+    # and a brokerage account would otherwise make every deposit from that
+    # checking account internal, and it would never be counted.
+    def totals_account_ids
+      @totals_account_ids ||= (investment_account_ids + settlement_account_ids).uniq
+    end
+
+    def settlement_account_ids
+      @settlement_account_ids ||= if investment_account_ids.empty?
+        []
+      else
+        report_accounts.where(id: TradeRepublicAccount.settlement_account_ids_for(investment_account_ids)).pluck(:id)
+      end
+    end
+
     def totals_query(account_ids:, date_range:)
       if account_ids.empty?
         return Totals.new(family, account_ids: account_ids, date_range: date_range).call
       end
 
-      account_ids_hash = Digest::MD5.hexdigest(account_ids.sort.join(","))
+      # Which of those accounts settle trades changes what Totals counts
+      # (see Totals#recorded_flow_sql), so it is part of the key too.
+      account_ids_hash = Digest::MD5.hexdigest("#{account_ids.sort.join(",")}|#{settlement_account_ids.sort.join(",")}")
 
       Rails.cache.fetch([
         # Bumped when the aggregation's meaning changes (v2: real income
         # totals; v3: fees, and contributions net of reported fees; v4: a
         # zero-amount Fee-labelled trade counts its fee column; v5: income
-        # summed signed) so a deploy never serves the previous shape from Redis.
-        "investment_statement", "totals_query/v5", ExchangeRate::CONVERSION_CACHE_VERSION, family.id, user&.id, family.currency,
+        # summed signed; v6: contributions and withdrawals are external flows,
+        # with buys and sells beside them) so a deploy never serves the
+        # previous shape from Redis.
+        "investment_statement", "totals_query/v6", ExchangeRate::CONVERSION_CACHE_VERSION, family.id, user&.id, family.currency,
         account_ids_hash, date_range.begin, date_range.end, family.entries_cache_version,
         # A rate stored later can complete totals that left an amount out.
-        ExchangeRate.updated_at_version
-      ]) { Totals.new(family, account_ids: account_ids, date_range: date_range).call }
+        ExchangeRate.updated_at_version,
+        transfers_version(account_ids)
+      ]) { Totals.new(family, account_ids: account_ids, settlement_account_ids: settlement_account_ids, date_range: date_range).call }
+    end
+
+    # Contributions and withdrawals depend on which transactions a confirmed
+    # Transfer links (Portfolio::FlowClassifier), and linking, confirming or
+    # removing a transfer between two existing transactions need not write
+    # to either entry, so entries_cache_version alone would miss it. The
+    # count catches a removal; the timestamp catches a confirmation.
+    def transfers_version(account_ids)
+      leg_ids = Entry.where(account_id: account_ids, entryable_type: "Transaction").select(:entryable_id)
+      count, max_at = Transfer
+        .where(inflow_transaction_id: leg_ids)
+        .or(Transfer.where(outflow_transaction_id: leg_ids))
+        .pick(Arel.sql("count(*)"), Arel.sql("max(transfers.updated_at)"))
+      "#{count}-#{max_at&.to_f}"
     end
 
     def monetizable_currency

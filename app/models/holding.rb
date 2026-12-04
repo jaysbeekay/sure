@@ -51,9 +51,11 @@ class Holding < ApplicationRecord
 
   # The stored per-share cost when it is a real value:
   # - If locked (user-set), trust the value even if 0 (valid for airdrops)
+  # - If worked out from the trades and lots, trust 0 too: a lot the user
+  #   says cost nothing, or a buy at a price of 0
   # - Otherwise require positive since providers sometimes return 0 when unknown
   def known_cost_basis
-    cost_basis if cost_basis.present? && (cost_basis_locked? || cost_basis.positive?)
+    cost_basis if cost_basis.present? && (cost_basis_locked? || cost_basis.positive? || cost_basis_source == "calculated")
   end
 
   # Returns average cost per share, or nil if unknown.
@@ -63,7 +65,7 @@ class Holding < ApplicationRecord
   # basis cannot be determined (no trades and no provider cost_basis).
   def avg_cost
     # Use stored cost_basis if available (eliminates N+1 queries)
-    return Money.new(known_cost_basis, currency) if known_cost_basis
+    return stored_avg_cost if known_cost_basis
 
     # A caller that has many holdings can compute the fallback for all of
     # them in one query and hand each its answer (.preload_avg_costs), so a
@@ -74,134 +76,34 @@ class Holding < ApplicationRecord
     return @preloaded_avg_cost if defined?(@preloaded_avg_cost) && !changed?
 
     # Fallback to calculation for holdings without pre-computed cost_basis
-    calculate_avg_cost
+    replayed_avg_cost
   end
 
-  # The rule Holding#avg_cost applies to a stored basis before it falls
-  # back to trades: locked values are trusted even at zero, unlocked ones
-  # only when positive.
-  def self.stored_cost_basis?(holding)
-    holding.cost_basis.present? && (holding.cost_basis_locked? || holding.cost_basis.positive?)
+  # known_cost_basis as average cost per share, or nil when there is none to
+  # trust. Never queries, so a caller with a better fallback than replaying
+  # through this holding's date (Trade#realized_gain_loss) can skip that replay.
+  def stored_avg_cost
+    Money.new(known_cost_basis, currency) if known_cost_basis
   end
 
-  # The rate a trade carries itself (extra["exchange_rate"], e.g. IBKR's
-  # fx_rate_to_base) comes before the table's, as in the calculators and
-  # Balance::SyncCache. Trade#exchange_rate= stores a number, but a row
-  # written to `extra` directly can hold the same rate as a string, which
-  # Trade's validation and Money#exchange_to both accept -- so a plain decimal
-  # string counts too. Anything else, an exponent or an absurd length
-  # included, is not cast, so it cannot overflow numeric and fail the query.
-  AVG_COST_RATE_SQL = <<~SQL.squish.freeze
-    COALESCE(
-      CASE jsonb_typeof(trades.extra->'exchange_rate')
-        WHEN 'number' THEN (trades.extra->>'exchange_rate')::numeric
-        WHEN 'string' THEN CASE WHEN trades.extra->>'exchange_rate' ~ '^[[:space:]]*[+-]?([0-9]{1,20}([.][0-9]{0,20})?|[.][0-9]{1,20})[[:space:]]*$'
-                                THEN (trades.extra->>'exchange_rate')::numeric END
-      END,
-      exchange_rates.rate
-    )
-  SQL
-
-  # The sums both fallbacks take over a holding's purchases -- #calculate_avg_cost
-  # for one holding, .preload_avg_costs for many -- so the two cannot drift.
-  # They read `trades`, `accounts`, `exchange_rates` (joined on the trade's
-  # date and currency) and `lots` (a costed lot on the trade's entry, if any).
+  # The weighted-average cost of the position immediately before `entry`,
+  # replayed from this security's trades as calculate_avg_cost does, or nil
+  # when it is unknown. Realized gain prices a sale at this figure: average
+  # cost does not move on a sale, but a sale that closes the position leaves
+  # a row with nothing held and no basis, so `avg_cost` has no figure to give.
   #
-  # A purchase costs its price, quantity and fee, converted when it is in
-  # another currency; a trade in the account's own currency converts at 1. A
-  # foreign purchase with no usable rate for its day has a cost nothing here
-  # knows, so the position's is unknown too (rate_missing), as with an
-  # internal movement -- counting it at 1:1 would state a figure that looks
-  # measured and is not. A rate of zero or less converts nothing, so it
-  # counts as missing, as it does in Money#exchange_to.
-  AVG_COST_FOREIGN_SQL = "trades.currency <> accounts.currency".freeze
-  AVG_COST_SUMS_SQL = {
-    total_cost: "SUM(CASE WHEN lots.id IS NOT NULL THEN lots.manual_total_cost ELSE (trades.price * trades.qty + trades.fee) * CASE WHEN #{AVG_COST_FOREIGN_SQL} THEN #{AVG_COST_RATE_SQL} ELSE 1 END END)",
-    total_qty: "SUM(trades.qty)",
-    rate_missing: "BOOL_OR(lots.id IS NULL AND #{AVG_COST_FOREIGN_SQL} AND (#{AVG_COST_RATE_SQL} IS NULL OR #{AVG_COST_RATE_SQL} <= 0))"
-  }.freeze
-
-  # One query for the fallback Holding#calculate_avg_cost would run per
-  # holding: the weighted average of buy trades on or before the holding's
-  # date, fees included, converted to the account currency at each trade's
-  # rate, unknown (nil) when any of those trades is an internal movement,
-  # when a foreign one has no usable rate, or when there are none. A
-  # trade whose lot the user has costed counts at that cost, and a clamped
-  # position is unknown, as in #calculate_avg_cost. A holding in an account
-  # that sells by fifo reads its open lots instead (.fifo_avg_costs), in a
-  # few more queries for all of them together.
-  # The sums are AVG_COST_SUMS_SQL, the ones #calculate_avg_cost takes; the
-  # parity tests in HoldingTest and InvestmentStatementTest hold the rest
-  # together. Nothing extra is read unless a holding is in a fifo account.
-  # Holdings with unsaved changes, unsaved ones included, are skipped: the
-  # query reads the stored row, which is not what they hold.
-  def self.preload_avg_costs(holdings)
-    pending = holdings.reject { |holding| stored_cost_basis?(holding) || holding.changed? }
-    return if pending.empty?
-
-    internal_movement = ActiveRecord::Base.sanitize_sql_array([
-      "trades.investment_activity_label IN (?)", Trade::INTERNAL_MOVEMENT_LABELS
-    ])
-    columns = {
-      "holding_id" => "cur.id",
-      "has_internal_movement" => "BOOL_OR(#{internal_movement} AND lots.id IS NULL)",
-      "total_cost" => AVG_COST_SUMS_SQL[:total_cost],
-      "total_qty" => AVG_COST_SUMS_SQL[:total_qty],
-      "rate_missing" => AVG_COST_SUMS_SQL[:rate_missing],
-      "clamped" => <<~SQL.squish,
-        BOOL_OR(EXISTS (
-          SELECT 1 FROM holding_lots clamped_lots
-          WHERE clamped_lots.account_id = cur.account_id
-            AND clamped_lots.security_id = cur.security_id
-            AND clamped_lots.clamped
-        ))
-      SQL
-      "fifo" => "BOOL_OR(accounts.cost_basis_method = 'fifo')"
-    }
-    rows = Holding.from("holdings cur")
-      .joins(<<~SQL.squish)
-        JOIN accounts ON accounts.id = cur.account_id
-        JOIN entries ON entries.account_id = cur.account_id
-          AND entries.entryable_type = 'Trade'
-          AND entries.date <= cur.date
-        JOIN trades ON trades.id = entries.entryable_id
-          AND trades.security_id = cur.security_id
-          AND trades.qty > 0
-        LEFT JOIN exchange_rates ON (
-          exchange_rates.date = entries.date
-          AND exchange_rates.from_currency = trades.currency
-          AND exchange_rates.to_currency = accounts.currency
-        )
-        LEFT JOIN holding_lots lots ON lots.account_id = cur.account_id
-          AND lots.source_entry_id = entries.id
-          AND lots.manual_total_cost IS NOT NULL
-      SQL
-      .where("cur.id IN (?)", pending.map(&:id))
-      .group("cur.id")
-      .pluck(*columns.values.map { |sql| Arel.sql(sql) })
-      .map { |values| columns.keys.zip(values).to_h }
-      .index_by { |row| row["holding_id"] }
-
-    # A holding with no buy trades has no row; its answer is nil either way.
-    lot_costs = fifo_avg_costs(pending.select { |holding| rows[holding.id]&.fetch("fifo") })
-
-    pending.each do |holding|
-      row = rows[holding.id]
-      total_qty = row && row["total_qty"]&.to_d
-      value = if row.present? && row["clamped"]
-        nil
-      elsif lot_costs.key?(holding.id)
-        lot_costs[holding.id]
-      elsif row.nil? || row["has_internal_movement"] || row["rate_missing"] || total_qty.nil? || total_qty <= 0
-        nil
-      else
-        Money.new(row["total_cost"].to_d / total_qty, holding.currency)
-      end
-      holding.preload_avg_cost(value, quantity_mismatch: row.present? && row["clamped"])
-    end
+  # Trades count when they sort strictly before `entry` in Entry.chronological
+  # order, so a buy earlier the same day counts and the sale itself does not.
+  # A split with an ex-date on or before the sale's date counts, since a split
+  # applies at the open of its ex-date. Units a sale sells beyond the position
+  # are priced at the acquisitions that cover them (.shortfall_cover_cost),
+  # and the figure is the cost per unit across the whole sale.
+  def avg_cost_before(entry)
+    calculate_avg_cost(through: entry.date, before: entry)
   end
 
-  # The fallback for holdings in accounts that sell by fifo, by holding id.
+  # The avg-cost fallback for holdings in accounts that sell by fifo, by
+  # holding id.
   # What a fifo position holds is its open lots, not a share of every
   # purchase, so the figure is their mean, as Holding::LotBook#average_cost
   # gives it; the opening lot stays out, as it does there. The stored lots
@@ -243,7 +145,152 @@ class Holding < ApplicationRecord
       [ holding.id, (lots.fetch(key, []) if readable.include?(key) && latest[key] == holding.date) ]
     end
   end
-  private_class_method :stored_cost_basis?
+
+  # #calculate_avg_cost for every holding given: the same trades, read through
+  # the same SQL (.avg_cost_row_sql), replayed by the same code
+  # (.replay_avg_cost), with the same lot rules (a clamped position has no
+  # cost; a fifo one reads its open lots, all of them together through
+  # .fifo_avg_costs), so the batch cannot answer differently from the
+  # holding on its own. The trades of every holding come back in one query and
+  # the splits in another, however many holdings there are. Holdings with a
+  # stored cost basis are skipped, since #avg_cost never reaches the fallback
+  # for them. So are holdings with unsaved changes, unsaved ones included: the
+  # query reads the stored row, which is not what they hold.
+  def self.preload_avg_costs(holdings)
+    pending = holdings.reject { |holding| holding.known_cost_basis || holding.changed? }
+    return if pending.empty?
+
+    unit_cost, internal_movement = avg_cost_row_sql(holding_currency: "cur.currency", account_currency: "accounts.currency")
+    lot_joins = avg_cost_lot_joins_sql(holding_currency: "cur.currency", account_currency: "accounts.currency", holding_date: "cur.date")
+    rows = Holding.from("holdings cur")
+      .joins(<<~SQL.squish)
+        JOIN accounts ON accounts.id = cur.account_id
+        JOIN entries ON entries.account_id = cur.account_id
+          AND entries.entryable_type = 'Trade'
+          AND entries.date <= cur.date
+        JOIN trades ON trades.id = entries.entryable_id AND trades.security_id = cur.security_id
+        LEFT JOIN exchange_rates ON (
+          exchange_rates.date = entries.date AND
+          exchange_rates.from_currency = trades.currency AND
+          exchange_rates.to_currency = cur.currency
+        )
+      SQL
+      .joins(lot_joins)
+      .where("cur.id IN (?)", pending.map(&:id))
+      .reorder(Arel.sql("cur.id, #{AVG_COST_REPLAY_ORDER}"))
+      .pluck(Arel.sql("cur.id"), Arel.sql("entries.date"), Arel.sql("trades.qty"), Arel.sql(unit_cost), Arel.sql(internal_movement),
+             Arel.sql("accounts.cost_basis_method = 'fifo'"), Arel.sql(<<~SQL.squish))
+               EXISTS (
+                 SELECT 1 FROM holding_lots clamped_lots
+                 WHERE clamped_lots.account_id = cur.account_id
+                   AND clamped_lots.security_id = cur.security_id
+                   AND clamped_lots.clamped
+               )
+             SQL
+      .group_by(&:first)
+
+    # A holding with no trades has nothing to replay, so its splits are not read.
+    traded = pending.select { |holding| rows.key?(holding.id) }
+    splits = traded.empty? ? {} : Security::Split.where(security_id: traded.map(&:security_id).uniq, ex_date: ..traded.map(&:date).max)
+      .order(:ex_date).to_a.group_by(&:security_id)
+
+    # The account decides fifo. A holding with no row (no buy dated on or
+    # before it, as with a provider row that predates its trade) still reads
+    # its lots, so its account is looked up; nothing extra runs otherwise.
+    unrowed = pending.reject { |holding| rows.key?(holding.id) }
+    fifo_account_ids = unrowed.any? ? Account.where(id: unrowed.map(&:account_id).uniq, cost_basis_method: "fifo").pluck(:id).to_set : Set.new
+    lot_costs = fifo_avg_costs(pending.select { |holding| rows.key?(holding.id) ? rows[holding.id].first[5] : fifo_account_ids.include?(holding.account_id) })
+
+    pending.each do |holding|
+      holding_rows = rows.fetch(holding.id, [])
+      clamped = holding_rows.first&.last
+      value = if clamped
+        nil
+      elsif lot_costs.key?(holding.id)
+        lot_costs[holding.id]
+      else
+        trade_rows = holding_rows.map { |row| row[1..4] + [ true ] }
+        replay_avg_cost(trade_rows, splits.fetch(holding.security_id, []).select { |split| split.ex_date <= holding.date },
+                        qty: holding.qty, date: holding.date, through: holding.date, currency: holding.currency)
+      end
+      holding.preload_avg_cost(value, quantity_mismatch: clamped || false)
+    end
+  end
+
+  # The order the calculators replay trades in (Holding::PortfolioCache#trades):
+  # by date, then as entered, and a buy before a sale entered with it, as an
+  # import stamps a day's trades with one created_at; then by id.
+  AVG_COST_REPLAY_ORDER = "entries.date ASC, entries.created_at ASC, (trades.qty < 0) ASC, entries.id ASC".freeze
+
+  # The per-trade columns the replay reads, as SQL over `trades`, `entries` and
+  # an `exchange_rates` row joined for the trade's day into the holding's
+  # currency: the unit cost in the holding's currency, fee included on a
+  # purchase (Holding::TradeCalculatorHelpers#effective_trade_price), or NULL
+  # when a foreign trade has no usable rate; and whether it is an internal
+  # movement. `holding_currency` and `account_currency` are SQL expressions.
+  # The query also joins .avg_cost_lot_joins_sql: a trade whose lot the user
+  # has costed counts at that cost, a transfer in included, so it is no
+  # internal movement here.
+  #
+  # The rate a trade carries itself (extra["exchange_rate"], e.g. IBKR's
+  # fx_rate_to_base) comes before the table's, as in the calculators and
+  # Balance::SyncCache, but it is into the account's currency, so it only
+  # applies to a holding in that currency; one a provider holds in another
+  # currency converts at the table's rate alone. A rate written to `extra`
+  # directly can be a plain decimal string, which Trade's validation and
+  # Money#exchange_to both accept, so that counts too; anything else, an
+  # exponent or an absurd length included, is not cast. A number is held to 20
+  # integer digits by size, so multiplying it by the price cannot overflow the
+  # query. A rate of zero or less converts nothing, so it counts as missing.
+  def self.avg_cost_row_sql(holding_currency:, account_currency:)
+    own_rate = <<~SQL.squish
+      CASE jsonb_typeof(trades.extra->'exchange_rate')
+        WHEN 'number' THEN CASE WHEN abs((trades.extra->>'exchange_rate')::numeric) < 1e20
+                                THEN (trades.extra->>'exchange_rate')::numeric END
+        WHEN 'string' THEN CASE WHEN trades.extra->>'exchange_rate' ~ '^[[:space:]]*[+-]?([0-9]{1,20}([.][0-9]{0,20})?|[.][0-9]{1,20})[[:space:]]*$'
+                                THEN (trades.extra->>'exchange_rate')::numeric END
+      END
+    SQL
+    rate = "CASE WHEN #{holding_currency} = #{account_currency} THEN COALESCE(#{own_rate}, exchange_rates.rate) ELSE exchange_rates.rate END"
+    factor = "CASE WHEN trades.currency <> #{holding_currency} THEN CASE WHEN #{rate} > 0 THEN #{rate} END ELSE 1 END"
+    lot_factor = "CASE WHEN #{holding_currency} = #{account_currency} THEN 1 WHEN lot_rates.rate > 0 THEN lot_rates.rate END"
+    unit_cost = <<~SQL.squish
+      CASE
+        WHEN lots.id IS NOT NULL THEN lots.manual_total_cost / trades.qty * #{lot_factor}
+        WHEN trades.qty > 0 THEN (trades.price + COALESCE(trades.fee, 0) / trades.qty) * #{factor}
+      END
+    SQL
+    internal_movement = sanitize_sql_array([ "COALESCE(trades.investment_activity_label IN (?), FALSE) AND lots.id IS NULL", Trade::INTERNAL_MOVEMENT_LABELS ])
+
+    [ unit_cost, internal_movement ]
+  end
+
+  # The joins .avg_cost_row_sql reads a costed lot through: `lots`, the lot an
+  # acquisition opened when the user has set what it cost, and `lot_rates`,
+  # the rate on the acquisition's day from the account's currency, which the
+  # cost is in, into the holding's. A cost basis is what was paid then, so a
+  # lot in a holding of another currency converts at that day's rate, and is
+  # unknown without one. A cost set on a lot that a split has restated since
+  # its acquisition is not used. All three arguments are SQL expressions.
+  def self.avg_cost_lot_joins_sql(holding_currency:, account_currency:, holding_date:)
+    <<~SQL.squish
+      LEFT JOIN holding_lots lots ON lots.account_id = entries.account_id
+        AND lots.source_entry_id = entries.id
+        AND lots.manual_total_cost IS NOT NULL
+        AND trades.qty > 0
+        AND NOT EXISTS (
+          SELECT 1 FROM security_splits lot_splits
+          WHERE lot_splits.security_id = trades.security_id
+            AND lot_splits.ex_date > entries.date
+            AND lot_splits.ex_date <= #{holding_date}
+        )
+      LEFT JOIN exchange_rates lot_rates ON (
+        lot_rates.date = entries.date AND
+        lot_rates.from_currency = #{account_currency} AND
+        lot_rates.to_currency = #{holding_currency}
+      )
+    SQL
+  end
 
   # Whether the batched preload found the provider holding fewer units than
   # the trades bought; false where it did not look (a stored basis), and for
@@ -260,9 +307,8 @@ class Holding < ApplicationRecord
   end
 
   # A reload replaces the attributes, so an answer computed from the old ones
-  # must go with them -- including #trend, which is derived from avg_cost.
-  # Without this a caller that preloads, reloads and reads would get the
-  # pre-reload cost basis back.
+  # must go with them -- including #trend, which is derived from avg_cost,
+  # and #day_change, which is derived from amount and date.
   def reload(*)
     forget_derived_answers
     super
@@ -326,13 +372,23 @@ class Holding < ApplicationRecord
   end
 
   # The position's open lots, the opening lot first and then by acquisition.
-  # None where the stored lots do not add up to the position, since they are
-  # then not the position's to show (HoldingLot.in_partition).
+  # The stored lots are the position as it stands, so only its latest row
+  # shows them, and only while they add up to it (HoldingLot.in_partition).
   def open_lots
+    return HoldingLot.none unless date == account.holdings.where(security_id: security_id).maximum(:date)
     return HoldingLot.none unless HoldingLot.in_partition([ account_id ], [ security_id ]).include?([ account_id, security_id ])
 
     HoldingLot.where(account_id: account_id, security_id: security_id).where("qty > 0")
       .order(Arel.sql("acquired_on ASC NULLS FIRST"), :created_at)
+  end
+
+  # Whether the provider supplies the position's cost: its latest row, the one
+  # its lots describe, holds a provider's figure. Restatement leaves a
+  # provider's rows alone, so a lot cost set under it would change nothing the
+  # position shows.
+  def provider_cost_position?
+    latest = account.holdings.where(security_id: security_id).order(date: :desc, id: :asc).first
+    latest.present? && latest.cost_basis_source == "provider" && latest.known_cost_basis.present?
   end
 
   # Set cost_basis from user input (locks the value)
@@ -515,8 +571,125 @@ class Holding < ApplicationRecord
     I18n.t("holdings.cost_basis_sources.#{cost_basis_source}")
   end
 
+  # The replay #calculate_avg_cost and .preload_avg_costs share: walks `rows`
+  # ([date, qty, unit cost, internal movement?, replayed?], oldest first in
+  # AVG_COST_REPLAY_ORDER) and `splits` (ex-date order) as the calculators do,
+  # starting from the position the rows do not explain, and returns the
+  # average cost in `currency`, or nil when it is unknown. With `sale_qty`,
+  # the units sold by the first row not replayed, the figure is that sale's
+  # cost per unit: the average for the units held and the covering
+  # acquisitions' cost for the rest.
+  def self.replay_avg_cost(rows, all_splits, qty:, date:, through:, currency:, sale_qty: nil)
+    book = Holding::LotBook.new
+    transferred = false
+    position = opening_position(rows, all_splits, qty: qty, date: date)
+    # The opening position and each transfer in are lots of unknown cost, as
+    # the calculators book them, so a sale from them relieves units the book
+    # holds rather than leaving a shortfall the next buy would fill.
+    book.add_unknown(position)
+    splits, later_splits = all_splits.partition { |split| split.ex_date <= through }
+
+    apply_splits = lambda do |up_to|
+      while splits.any? && splits.first.ex_date <= up_to
+        ratio = splits.shift.ratio
+        book.split(ratio)
+        position = Security::Split.scale(position, ratio)
+      end
+    end
+
+    rows.each do |trade_date, trade_qty, unit_cost, internal_movement, replayed|
+      break unless replayed
+
+      apply_splits.call(trade_date)
+      previous_position = position
+
+      # Units moved in were acquired at a price nothing here knows -- a coin
+      # bought at 30k and moved in at 60k would report no gain -- so they
+      # make the whole position's cost unknown. Units moved out are relieved
+      # at the running average, like a sell.
+      if internal_movement && trade_qty.positive?
+        transferred = true
+        book.add_unknown(trade_qty)
+      else
+        book.apply(unit_cost, trade_qty)
+      end
+
+      position += trade_qty
+      # Only a genuine downward crossing through zero clears the mark, as in
+      # the calculators: a position that was never positive held no units.
+      transferred = false if previous_position.positive? && position <= 0
+    end
+    apply_splits.call(through)
+
+    average = book.average_cost unless transferred
+    held = [ sale_qty, book.open_qty ].min if sale_qty
+    if held && held < sale_qty
+      return nil if held.positive? && average.nil?
+
+      cover = shortfall_cover_cost(rows.drop_while { |row| row[4] }.drop(1), later_splits,
+                                   ahead: book.shortfall, short: sale_qty - held)
+      return nil unless cover
+
+      average = ((average || 0) * held + cover) / sale_qty
+    end
+    return nil unless average
+
+    # Rounded to the scale `cost_basis` is stored at, so the figure is the one
+    # the next materialization writes, not one a per-unit fee leaves at
+    # 214.99999... when the stored basis reads 215. A cost too small for that
+    # scale keeps its precision rather than rounding to a free position.
+    rounded = average.round(columns_hash["cost_basis"].scale)
+    Money.new(rounded.zero? && !average.zero? ? average : rounded, currency)
+  end
+
+  # What `short` units sold beyond the position cost, priced as
+  # Holding::LotBook prices a fifo sale's shortfall (#add_lot and #cover): the
+  # acquisitions in `rows`, those after the sale, fill the oldest shortfall
+  # first, `ahead` being what earlier sales left uncovered, each at its own
+  # cost. nil when an acquisition that covers it has no known cost (a transfer
+  # in, a buy with no rate), when a split comes first (#split: a cover after
+  # it is in other shares), or when the rows never cover it all.
+  def self.shortfall_cover_cost(rows, splits, ahead:, short:)
+    cost = BigDecimal("0")
+    rows.each do |trade_date, trade_qty, unit_cost, internal_movement|
+      return nil if splits.any? { |split| split.ex_date <= trade_date }
+      next unless trade_qty.positive?
+
+      ahead_filled = [ trade_qty, ahead ].min
+      ahead -= ahead_filled
+      filled = [ trade_qty - ahead_filled, short ].min
+      next unless filled.positive?
+      return nil if internal_movement || unit_cost.nil?
+
+      cost += filled * unit_cost
+      short -= filled
+      return cost if short.zero?
+    end
+    nil
+  end
+
+  # The position held before the first of `rows`: this holding's quantity
+  # with every trade and split up to its date undone, latest first. A split
+  # applies at the open of its ex-date, so it is undone after that day's
+  # trades.
+  def self.opening_position(rows, splits, qty:, date:)
+    position = qty.to_d
+    pending = splits.select { |split| split.ex_date <= date }
+
+    rows.reverse_each do |trade_date, trade_qty|
+      next if trade_date > date
+
+      position = Security::Split.unscale(position, pending.pop.ratio) while pending.any? && pending.last.ex_date > trade_date
+      position -= trade_qty
+    end
+    pending.reverse_each { |split| position = Security::Split.unscale(position, split.ratio) }
+
+    position
+  end
+
   private
     def forget_derived_answers
+      remove_instance_variable(:@replayed_avg_cost) if defined?(@replayed_avg_cost)
       remove_instance_variable(:@preloaded_avg_cost) if defined?(@preloaded_avg_cost)
       remove_instance_variable(:@quantity_mismatch) if defined?(@quantity_mismatch)
       remove_instance_variable(:@trend) if defined?(@trend)
@@ -543,64 +716,90 @@ class Holding < ApplicationRecord
         previous: start_amount
     end
 
-    # Calculates weighted average cost from buy trades.
-    # Returns nil if no trades exist (cost basis is unknown).
-    def calculate_avg_cost
-      # Fewer units than the trades bought (see Holding::ReverseCalculator), so
-      # no figure drawn from those trades is the position's.
-      return nil if HoldingLot.where(account_id: account_id, security_id: security_id, clamped: true).exists?
-      return self.class.fifo_avg_costs([ self ])[id] if account.cost_basis_fifo?
+    # calculate_avg_cost through this holding's date, once per instance, nil
+    # included: a page asks a holding for its average cost several times, and
+    # each answer would replay the whole history. Only this default cut-off is
+    # kept; avg_cost_before replays to its own.
+    def replayed_avg_cost
+      return @replayed_avg_cost if defined?(@replayed_avg_cost)
 
-      trades = account.trades
+      @replayed_avg_cost = calculate_avg_cost
+    end
+
+    # The weighted-average cost of the position on this holding's date, worked
+    # out from the trades the way the holding calculators work it out
+    # (Holding::ForwardCalculator#apply_trades), so a holding with no stored
+    # basis shows the figure the next materialization would store: sells are
+    # relieved at the running average, a split rescales the position at the
+    # open of its ex-date, and a transfer in makes the cost unknown until the
+    # position is closed. Returns nil when the cost is unknown.
+    #
+    # `through` is the last day replayed, the holding's own date by default.
+    # `before`, an entry on that day, stops the replay just short of it
+    # (avg_cost_before).
+    #
+    # The replay starts from the position the trades do not explain, as
+    # Holding::ReverseCalculator#precompute_cost_basis seeds it from the
+    # provider's snapshot: a reverse-synced account can hold shares from
+    # before its first imported trade, and a sale that empties the imported
+    # trades then leaves those still held, so a transfer among them stays
+    # unknown. This holding's quantity, walked back through the trades and
+    # splits up to its date, is that opening position; for a forward-synced
+    # or manual account it is zero.
+    #
+    # Two lot rules come first. A clamped position holds fewer units than the
+    # trades bought (see Holding::ReverseCalculator), so no figure drawn from
+    # those trades is its cost. A fifo position holds its open lots
+    # (.fifo_avg_costs), which are the position as it stands, so they say
+    # nothing about the cost just before an earlier sale, and the trades'
+    # pooled average is the average method's figure, not fifo's.
+    def calculate_avg_cost(through: date, before: nil)
+      return nil if HoldingLot.where(account_id: account_id, security_id: security_id, clamped: true).exists?
+      return before ? nil : self.class.fifo_avg_costs([ self ])[id] if account.cost_basis_fifo?
+
+      splits = Security::Split.where(security_id: security_id).order(:ex_date)
+      splits = splits.where(ex_date: ..[ through, date ].max) unless before
+      sale_qty = -before.entryable.qty if before && before.entryable.try(:qty).to_d.negative?
+      self.class.replay_avg_cost(avg_cost_trade_rows(through: through, before: before), splits.to_a,
+                                 qty: qty, date: date, through: through, currency: currency, sale_qty: sale_qty)
+    end
+
+    # This security's trades up to this holding's date and up to the replay's
+    # cutoff -- `through`, or strictly before the entry `before` in the same
+    # order -- oldest first in AVG_COST_REPLAY_ORDER, as
+    # [date, qty, unit cost, internal movement?, replayed?] (see
+    # .avg_cost_row_sql). Both sets are a prefix of that order, so the replayed
+    # rows lead and one query serves the walk back to the opening position and
+    # the replay. With `before`, the trades after it come too, since what
+    # covers a sale beyond the position comes later.
+    def avg_cost_trade_rows(through:, before:)
+      quoted = { holding_currency: self.class.connection.quote(currency), account_currency: self.class.connection.quote(account.currency) }
+      unit_cost, internal_movement = self.class.avg_cost_row_sql(**quoted)
+      lot_joins = self.class.avg_cost_lot_joins_sql(**quoted, holding_date: self.class.connection.quote(date))
+
+      cutoff = ActiveRecord::Base.sanitize_sql_array(
+        if before
+          # A row comparison, so it sorts exactly as AVG_COST_REPLAY_ORDER does.
+          [ "(entries.date, entries.created_at, (trades.qty < 0), entries.id) < (?, ?, ?, ?)",
+            before.date, before.created_at, before.entryable.try(:qty).to_d.negative?, before.id ]
+        else
+          [ "entries.date <= ?", through ]
+        end
+      )
+
+      account.trades
         .with_entry
-        .joins("INNER JOIN accounts ON accounts.id = entries.account_id")
         .joins(ActiveRecord::Base.sanitize_sql_array([
           "LEFT JOIN exchange_rates ON (
             exchange_rates.date = entries.date AND
             exchange_rates.from_currency = trades.currency AND
             exchange_rates.to_currency = ?
-          )", account.currency
+          )", currency
         ]))
-        .where(security_id: security.id)
-        .where("trades.qty > 0 AND entries.date <= ?", date)
-
-      # A trade whose lot the user has costed counts at that cost, a
-      # transfer-in included. The cost is already in the account's currency.
-      trades = trades.joins(<<~SQL.squish)
-        LEFT JOIN holding_lots lots ON lots.account_id = entries.account_id
-          AND lots.source_entry_id = entries.id
-          AND lots.manual_total_cost IS NOT NULL
-      SQL
-
-      # An internal movement is not a purchase: securities moved in from elsewhere were
-      # acquired at a price nothing here knows, so treating the day they
-      # arrived as their cost states a number that looks authoritative and is
-      # wrong — a coin bought at 30k and moved in at 60k would report no gain.
-      #
-      # One internal movement makes the whole position unknown, rather than just its own
-      # row. Averaging the purchases alone and applying that to every unit is
-      # the same fabrication in a quieter form: buy one at 30k, receive one, and
-      # the position would report 30k a unit for two units it did not cost that.
-      return nil if trades.where(investment_activity_label: Trade::INTERNAL_MOVEMENT_LABELS, lots: { id: nil }).exists?
-
-      # IS DISTINCT FROM, because `!=` is NULL for an unlabelled row and would
-      # drop the ordinary purchases that carry no label at all.
-      trades = trades.where(
-        "trades.investment_activity_label NOT IN (?) OR trades.investment_activity_label IS NULL OR lots.id IS NOT NULL",
-        Trade::INTERNAL_MOVEMENT_LABELS
-      )
-
-      # The missing-rate check rides on the totals query rather than another
-      # round trip. The sums are the ones Holding.preload_avg_costs runs.
-      total_cost, total_qty, rate_missing = trades.pick(
-        *AVG_COST_SUMS_SQL.values_at(:total_cost, :total_qty, :rate_missing).map { |sql| Arel.sql(sql) }
-      )
-      return nil if rate_missing
-
-      # Return nil when no trades exist - cost basis is genuinely unknown
-      # Previously this fell back to current market price, which was misleading
-      return nil unless total_qty && total_qty > 0
-
-      Money.new(total_cost / total_qty, currency)
+        .joins(lot_joins)
+        .where(security_id: security_id)
+        .then { |trades| before ? trades : trades.where("(#{cutoff}) OR entries.date <= ?", date) }
+        .reorder(Arel.sql(AVG_COST_REPLAY_ORDER))
+        .pluck(Arel.sql("entries.date"), Arel.sql("trades.qty"), Arel.sql(unit_cost), Arel.sql(internal_movement), Arel.sql("COALESCE(#{cutoff}, FALSE)"))
     end
 end

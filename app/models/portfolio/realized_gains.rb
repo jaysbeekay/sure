@@ -250,7 +250,8 @@ class Portfolio::RealizedGains
     # into #calculate_avg_cost, which asks three more questions per holding.
     # Measured over distinct securities that is 9 queries for 2 disposals and
     # 21 for 6. Holding.preload_avg_costs answers all of them in the one
-    # grouped query P40 was written for, so the count stays flat.
+    # grouped query P40 was written for. A disposal whose holding stores no
+    # basis still replays the trades before the sale (Trade#snapshot_cost).
     #
     # Scoped to the securities actually sold: loading every daily snapshot of
     # every security the account has ever held, to read the few that were
