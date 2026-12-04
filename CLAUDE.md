@@ -207,10 +207,11 @@ goes straight to `main`, without an issue or a draft PR.
 
 ### Fix discipline
 
-Before writing or reviewing a fix, read `docs/agents/fix-discipline.md`. It covers four rules, each with the defects that produced it:
+Before writing or reviewing a fix, read `docs/agents/fix-discipline.md`. It covers five rules, each with the defects that produced it:
 
 - **Blast radius:** write one sentence before changing code. Who else hits this line, and what do they pass?
 - **Siblings:** what else reads what you just changed the reading of? Grep, and list every remaining use.
+- **Guards and bounds:** a guard before a validation applies its whole condition; a changed bound is tested on both sides.
 - **Assert the delta:** measure before against after; a presence assertion passes when something else put the thing there.
 - **Injected reference dates:** anything under `app/models/loan/` takes its "today" as an argument.
 

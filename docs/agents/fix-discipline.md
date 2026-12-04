@@ -69,6 +69,24 @@ both were one grep away:
   lives wherever the pattern does. Shipping the narrow fix means the next review
   finds the siblings, at the cost of a full cycle each time.
 
+## Guards and bounds: the whole condition, both sides
+
+A guard that runs before a validation must apply the validation's whole
+condition: its type check, its range and its rounding. A guard that checks
+only the case reported lets the next case through, and the validation never
+sees it. A changed bound gets a test on each side of it: early and late,
+below and above, at the edge and one step past.
+
+On the upstream credit-card stack (2026-12-04) this cost three review rounds:
+
+- A step-up rate promoted to the APR before validation was guarded against a
+  non-number ("bad" cast to 0) but not against "-5", which the step-up field
+  refuses and the APR accepts.
+- A statement window's lower bound was moved for an uploaded statement that
+  closed early, and that widened it for one that closed late.
+- The importer's column-bound check covered the limit fields, while the intro
+  and minimum fields kept the same gap.
+
 ## Assert the delta, not the presence
 
 **A test that asserts a thing EXISTS passes when something else put it there.**
