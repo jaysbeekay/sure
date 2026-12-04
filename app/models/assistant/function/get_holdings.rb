@@ -107,6 +107,7 @@ class Assistant::Function::GetHoldings < Assistant::Function
 
     total_value = family_amounts.values.sum
 
+    Holding.preload_avg_costs(paginated_holdings)
     open_lots = Holding.open_lots_for(paginated_holdings)
 
     normalized_holdings = paginated_holdings.map do |holding|

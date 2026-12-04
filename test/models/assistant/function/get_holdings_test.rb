@@ -203,6 +203,23 @@ class Assistant::Function::GetHoldingsTest < ActiveSupport::TestCase
     assert_nil row[:lots]
   end
 
+  # Positions with no stored cost basis fall back to replaying their trades;
+  # the tool batches that replay, so more positions do not mean more queries.
+  test "get_holdings reads every position's trades for average cost in one batch" do
+    trade_queries = [ 2, 4 ].map do |count|
+      count.times do |i|
+        security = Security.create!(ticker: "NQ#{count}#{i}", name: "NQ#{count}#{i}")
+        create_trade(security, account: @account, qty: 1, price: 10, date: 1.day.ago.to_date)
+        @account.holdings.create!(security: security, date: Date.current, qty: 1, price: 10, amount: 10, currency: "USD")
+      end
+
+      queries = capture_sql_queries { @fn.call("page" => 1) }
+      queries.count { |sql| sql.include?('FROM "trades"') || sql.include?("JOIN trades") }
+    end
+
+    assert_equal trade_queries.first, trade_queries.last, "trade queries grew with the number of positions: #{trade_queries.inspect}"
+  end
+
   private
 
     # An investment account linked to a provider; any provider works, it
