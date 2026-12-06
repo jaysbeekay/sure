@@ -18,12 +18,16 @@ class DataCleanerJob < ApplicationJob
       Rails.logger.info("DataCleanerJob: Ended #{ended_count} abandoned AI generation runs") if ended_count > 0
     end
 
-    # Nothing reads a suggestion once its dialog is closed; the row is only the
-    # job's hand-off to the browser, so a week is plenty.
+    # Nothing reads a suggestion once its dialog or review is closed; the row is
+    # only the job's hand-off to the browser, so a week is plenty.
     def clean_old_ai_suggestions
       deleted_count = RecurringTransaction::Suggestion.where(created_at: ...7.days.ago).delete_all
 
       Rails.logger.info("DataCleanerJob: Deleted #{deleted_count} old AI bill suggestions") if deleted_count > 0
+
+      deleted_count = Family::CategorySuggestionRequest.where(created_at: ...7.days.ago).delete_all
+
+      Rails.logger.info("DataCleanerJob: Deleted #{deleted_count} old AI category suggestion requests") if deleted_count > 0
     end
 
     def clean_old_merchant_associations
