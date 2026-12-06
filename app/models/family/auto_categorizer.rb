@@ -136,7 +136,7 @@ class Family::AutoCategorizer
     transactions = scope_for(ids).preload(:merchant, :entry).in_order_of(:id, ids).to_a
     generation = Ai::Generations::CategorizeTransactions.new(transactions: transactions_input(transactions), categories: categories_input, family:)
     # Deliberately synchronous: the review waits on this call until it is rebuilt as a job.
-    result = Ai::Capsule.outside { generation.call(shadow: false) }
+    result = Ai::Capsule.outside { generation.call(shadow: false) } # rubocop:disable Sure/AiOutsideCapsule
     raise Error, "AI categorization is unavailable: #{result.availability.reason}" if result.unavailable?
 
     unless result.success?
