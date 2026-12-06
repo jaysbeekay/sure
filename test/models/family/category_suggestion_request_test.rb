@@ -282,8 +282,14 @@ class Family::CategorySuggestionRequestTest < ActiveSupport::TestCase
     # One step of the run: only the jobs queued now, not the step each one queues.
     def perform_generation_step = perform_enqueued_jobs(only: Ai::GenerationJob)
 
-    def perform_generation_steps
-      perform_generation_step while enqueued_jobs.any? { _1[:job] == Ai::GenerationJob }
+    # Bounded, so a run that keeps asking fails the test instead of hanging it.
+    def perform_generation_steps(limit: 10)
+      limit.times do
+        return unless enqueued_jobs.any? { _1[:job] == Ai::GenerationJob }
+
+        perform_generation_step
+      end
+      flunk "the run was still asking after #{limit} steps"
     end
 
     def stub_answers(*answers)
