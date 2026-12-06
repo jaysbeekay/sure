@@ -69,7 +69,8 @@ class Family::CategorySuggestionRequest < ApplicationRecord
   # pending until the run ends (ai_finished).
   def apply_ai(result)
     answered = categorizer.suggested_pairs(result)
-    asked = @generation.items.map { _1[:id] } - result.remaining_ids
+    # Sent and answered or left blank: a slice no model could take (`skipped`) was never asked.
+    asked = @generation.items.map { _1[:id] } - result.remaining_ids - result.skipped.map { _1[:id] }
     stored = with_lock do
       pending? && update!(pairs: Array(pairs) + answered, asked_transaction_ids: Array(asked_transaction_ids) + asked)
     end
@@ -82,6 +83,9 @@ class Family::CategorySuggestionRequest < ApplicationRecord
     with_lock { update!(pairs: Array(pairs), status: :complete) if pending? }
   end
 
+  # A step that fails after earlier steps stored answers completes the request with them: the
+  # transactions it never asked about stay counted as remaining. Only a request with nothing
+  # stored is failed.
   def ai_failed(error)
     return if error.is_a?(Ai::Error::Cancelled)
 
@@ -95,7 +99,11 @@ class Family::CategorySuggestionRequest < ApplicationRecord
                   suggestion_request_id: id }
     )
 
-    with_lock { update!(status: :failed, error: code) if pending? }
+    with_lock do
+      next unless pending?
+
+      pairs.present? ? update!(status: :complete) : update!(status: :failed, error: code)
+    end
   end
 
   # Asks the database, not this object, so a request already sent sees a Stop made meanwhile.
@@ -138,9 +146,12 @@ class Family::CategorySuggestionRequest < ApplicationRecord
       @categorizer ||= Family::AutoCategorizer.new(family, transaction_ids: transaction_ids_to_ask)
     end
 
+    # A later step's ids come from the job's arguments: re-checked against this person's backlog,
+    # so an account they can no longer annotate is not sent.
     def transaction_ids_to_ask
-      return @left_to_ask if @left_to_ask.present?
+      review = Family::CategorySuggestionReview.new(family, user:)
+      return @left_to_ask & review.backlog_transaction_ids_among(@left_to_ask) if @left_to_ask.present?
 
-      Family::CategorySuggestionReview.new(family, user:).next_batch_transaction_ids
+      review.next_batch_transaction_ids
     end
 end

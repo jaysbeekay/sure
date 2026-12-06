@@ -232,6 +232,78 @@ class Family::CategorySuggestionRequestTest < ActiveSupport::TestCase
     assert_not Ai::GenerationRun.exists?(family: @family)
   end
 
+  test "a later step never sends a transaction on an account the person can no longer annotate" do
+    member = users(:family_member)
+    use_ai_model_settings(batch_size: 10)
+    other = @family.accounts.create!(name: "Shared later", balance: 0, currency: "USD", accountable: Depository.new)
+    share = AccountShare.create!(account: other, user: member, permission: "full_control", include_in_finances: true)
+    kept = Array.new(15) { |i| create_transaction(account: @account, name: "Kept #{i}").transaction.id }
+    lost = Array.new(10) { |i| create_transaction(account: other, name: "Lost #{i}").transaction.id }
+    requests = answer_everything
+    request = Family::CategorySuggestionRequest.find_or_start!(family: @family, user: member)
+
+    perform_generation_step
+    first_step = sent_ids(requests)
+    assert (lost - first_step).any?, "some of the account's transactions are left for a later step"
+    share.update!(permission: "read_only")
+    perform_generation_steps
+
+    later_steps = sent_ids(requests) - first_step
+    assert_empty later_steps & lost, "the downgraded account's transactions are never sent after the downgrade"
+    assert_equal (kept - first_step).sort, later_steps.sort
+    assert request.reload.complete?
+  end
+
+  test "a later step that fails keeps the answer the earlier steps stored" do
+    use_ai_model_settings(batch_size: 10)
+    create_backlog(25)
+    first_step = nil
+    stub_ai(:categorize) do |r|
+      raise Ai::Error::Refused, "provider refused" if first_step
+
+      first_step = ids_in(r)
+
+      { categorizations: ids_in(r).map { { transaction_id: _1, category_name: @category.name } } }
+    end
+    request = start
+
+    perform_generation_steps
+
+    assert request.reload.complete?, "a partial answer is shown, not hidden behind a failure"
+    assert_equal 10, first_step.size
+    assert_equal first_step.sort, request.pairs.map(&:first).sort
+    assert_nil request.error
+    assert_equal 15, Family::CategorySuggestionReview.new(@family, user: @user).batch(request).remaining
+  end
+
+  test "a first step that fails is failed, with nothing stored" do
+    create_backlog(3)
+    stub_ai(:categorize, raises: Ai::Error::Refused.new("provider refused"))
+    request = start
+
+    perform_generation_steps
+
+    assert request.reload.failed?
+    assert_equal "generation_failed", request.error
+    assert_nil request.pairs
+  end
+
+  test "a transaction the model could not be asked about stays counted as remaining" do
+    asked, too_long = create_backlog(2)
+    stub_ai(:categorize) do |r|
+      raise Ai::Error::ContextTooLong, "too long" if ids_in(r).include?(too_long.id)
+
+      { categorizations: ids_in(r).map { { transaction_id: _1, category_name: @category.name } } }
+    end
+    request = start
+
+    perform_generation_steps
+
+    assert request.reload.complete?
+    assert_equal [ asked.id ], request.asked_transaction_ids
+    assert_equal 1, Family::CategorySuggestionReview.new(@family, user: @user).batch(request).remaining
+  end
+
   test "a review run is shadow-sampled like any categorize run" do
     @family.update!(categorization_shadow_rate: 1.0)
     txn = create_transaction(account: @account, name: "Coffee").transaction
@@ -302,6 +374,11 @@ class Family::CategorySuggestionRequestTest < ActiveSupport::TestCase
     end
 
     def sent_ids(requests) = requests.flat_map { ids_in(_1) }
+
+    # Answers every transaction a request carries with the test category.
+    def answer_everything
+      stub_ai(:categorize) { |r| { categorizations: ids_in(r).map { { transaction_id: _1, category_name: @category.name } } } }
+    end
 
     def ids_in(request)
       request.schema.dig(:properties, :categorizations, :items, :properties, :transaction_id, :enum)

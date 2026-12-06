@@ -55,6 +55,11 @@ class Family::CategorySuggestionReview
     Batch.new(pairs: shown, remaining: [ backlog_count - asked, 0 ].max)
   end
 
+  # Those of `transaction_ids` still in the backlog.
+  def backlog_transaction_ids_among(transaction_ids)
+    backlog_entries.where(entries: { entryable_id: transaction_ids }).distinct.pluck("entries.entryable_id")
+  end
+
   # Newest first, with the id as a tie-break so a batch is stable.
   def next_batch_transaction_ids
     backlog_entries
@@ -106,10 +111,6 @@ class Family::CategorySuggestionReview
             .excluding_split_parents
             .uncategorized_transactions
             .merge(Transaction.enrichable(:category_id))
-    end
-
-    def backlog_transaction_ids_among(transaction_ids)
-      backlog_entries.where(entries: { entryable_id: transaction_ids }).distinct.pluck("entries.entryable_id")
     end
 
     def verifier
