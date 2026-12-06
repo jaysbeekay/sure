@@ -25,8 +25,7 @@ class DataCleanerJob < ApplicationJob
 
       Rails.logger.info("DataCleanerJob: Deleted #{deleted_count} old AI bill suggestions") if deleted_count > 0
 
-      # A pending request waits on its run, whose sweep fails it first.
-      deleted_count = Family::CategorySuggestionRequest.where.not(status: :pending).where(created_at: ...7.days.ago).delete_all
+      deleted_count = Family::CategorySuggestionRequest.where(created_at: ...7.days.ago).delete_all
 
       Rails.logger.info("DataCleanerJob: Deleted #{deleted_count} old AI category suggestion requests") if deleted_count > 0
     end
