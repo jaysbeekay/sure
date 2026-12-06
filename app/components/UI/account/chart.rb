@@ -1,4 +1,6 @@
 class UI::Account::Chart < ApplicationComponent
+  include UI::Account::HiddenParamFields
+
   attr_reader :account, :loan_chart
 
   # `loan_chart` is a Loan::PayoffChart payload, built by the controller for a
@@ -108,7 +110,7 @@ class UI::Account::Chart < ApplicationComponent
   def period
     @effective_period ||= begin
       p = @period || Period.last_30_days
-      acc_start = account.history_start_date
+      acc_start = account.history_start_date if p.key == "all_time"
       # `acc_start <= p.end_date` is not belt and braces. `Period#initialize`
       # calls `validate!`, which RAISES on a start after its end, so an account
       # whose history begins in the future -- a scheduled opening anchor, a
@@ -119,7 +121,7 @@ class UI::Account::Chart < ApplicationComponent
       # eight tests on `chart_period` kept passing because this component had
       # stopped calling it. Expressed against the period's own end rather than
       # against today, since that is the bound the validation actually checks.
-      if p.key == "all_time" && acc_start.present? && acc_start > p.start_date && acc_start <= p.end_date
+      if acc_start.present? && acc_start > p.start_date && acc_start <= p.end_date
         Period.new(key: "all_time", start_date: acc_start, end_date: p.end_date)
       else
         p
@@ -354,17 +356,6 @@ class UI::Account::Chart < ApplicationComponent
       @activity_filters.reject do |key, value|
         (key == "start_date" && value == period.start_date.iso8601) ||
           (key == "end_date" && value == period.end_date.iso8601)
-      end
-    end
-
-    def flatten_params(value, prefix = nil)
-      case value
-      when Hash
-        value.flat_map { |key, nested| flatten_params(nested, prefix ? "#{prefix}[#{key}]" : key.to_s) }
-      when Array
-        value.flat_map { |nested| flatten_params(nested, "#{prefix}[]") }
-      else
-        [ [ prefix, value.to_s ] ]
       end
     end
 
