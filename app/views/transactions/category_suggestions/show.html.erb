@@ -1,0 +1,24 @@
+<div class="space-y-4 pb-6 lg:pb-12">
+  <%= render "transactions/category_suggestions/header" %>
+
+  <%= turbo_frame_tag "category_suggestions" do %>
+    <%= turbo_frame_tag @suggestion_request, target: "_top" do %>
+      <% if @suggestion_request.pending? %>
+        <%= render "transactions/category_suggestions/waiting", suggestion_request: @suggestion_request %>
+      <% elsif @batch&.pairs.present? %>
+        <%= render "transactions/category_suggestions/suggestions", batch: @batch, review: @review %>
+      <% else %>
+        <% if @suggestion_request.failed? %>
+          <%= render DS::Alert.new(message: @failure_message, variant: :error, live: :alert) %>
+        <% elsif @suggestion_request.cancelled? %>
+          <%= render DS::Alert.new(message: t("transactions.category_suggestions.show.stopped"), variant: :info, live: :polite) %>
+        <% elsif @backlog_count.positive? %>
+          <%= render DS::Alert.new(message: t("transactions.category_suggestions.suggestions.none"), variant: :info, live: :polite) %>
+        <% end %>
+        <%= render "transactions/category_suggestions/overview",
+              provider_configured: @provider_configured, backlog_count: @backlog_count, batch_size: @batch_size,
+              selected_model: @selected_model, estimated_cost: @estimated_cost %>
+      <% end %>
+    <% end %>
+  <% end %>
+</div>

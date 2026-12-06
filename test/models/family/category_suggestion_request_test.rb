@@ -1,0 +1,242 @@
+require "test_helper"
+
+class Family::CategorySuggestionRequestTest < ActiveSupport::TestCase
+  include EntriesTestHelper, ActiveJob::TestHelper
+
+  setup do
+    @user = users(:family_admin)
+    @family = @user.family
+    @family.accounts.each { |a| a.entries.delete_all }
+    @account = accounts(:depository)
+    @category = categories(:food_and_drink)
+    use_ai_routes
+    # The host's CATEGORIZATION_CONFIDENCE_THRESHOLD would override each test's family threshold.
+    @confidence_threshold = ENV.delete("CATEGORIZATION_CONFIDENCE_THRESHOLD")
+  end
+
+  teardown do
+    ENV["CATEGORIZATION_CONFIDENCE_THRESHOLD"] = @confidence_threshold if @confidence_threshold
+  end
+
+  test "the job stores the answer as id pairs and writes nothing to the transactions" do
+    one = create_transaction(account: @account, name: "Starbucks").transaction
+    two = create_transaction(account: @account, name: "Shell").transaction
+    stub_answers({ transaction_id: one.id, category_name: @category.name }, { transaction_id: two.id, category_name: nil })
+    request = start
+
+    assert_no_difference "DataEnrichment.count" do
+      perform_enqueued_jobs(only: Ai::GenerationJob)
+    end
+
+    assert request.reload.complete?
+    assert_equal [ [ one.id, @category.id ] ], request.pairs
+    assert_nil one.reload.category_id
+    assert_not one.locked?(:category_id)
+  end
+
+  test "the job asks about the 25 newest of the requester's backlog" do
+    backlog = Array.new(26) { |i| create_transaction(account: @account, name: "Backlog #{i}", date: i.days.ago.to_date).transaction }
+    requests = answer_nothing
+
+    start
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert_equal backlog.first(25).map(&:id).sort, sent_ids(requests).sort, "the oldest (26th) waits for the next run"
+  end
+
+  test "answers naming an unknown category, no category or a transaction not sent are dropped" do
+    one = create_transaction(account: @account, name: "One").transaction
+    two = create_transaction(account: @account, name: "Two").transaction
+    unsent = create_transaction(account: accounts(:credit_card), name: "Not sent", category: @category).transaction
+    stub_answers({ transaction_id: one.id, category_name: "Invented by the model" },
+                 { transaction_id: two.id, category_name: @category.name },
+                 { transaction_id: unsent.id, category_name: @category.name })
+    request = start
+
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert_equal [ [ two.id, @category.id ] ], request.reload.pairs
+  end
+
+  test "the batch is read from the requester's own backlog when the job runs" do
+    member = users(:family_member)
+    readable_only = create_transaction(account: accounts(:credit_card), name: "Read-only share").transaction
+    annotatable = create_transaction(account: @account, name: "Full-control share").transaction
+    requests = answer_nothing
+
+    Family::CategorySuggestionRequest.find_or_start!(family: @family, user: member)
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert_includes sent_ids(requests), annotatable.id
+    assert_not_includes sent_ids(requests), readable_only.id
+  end
+
+  test "each person has their own pending request, and a second start reuses it" do
+    create_transaction(account: @account, name: "Coffee")
+    mine = start
+
+    assert_no_enqueued_jobs(only: Ai::GenerationJob) do
+      assert_equal mine, start
+    end
+    theirs = Family::CategorySuggestionRequest.find_or_start!(family: @family, user: users(:family_member))
+
+    assert_not_equal mine, theirs
+    assert_equal 2, Family::CategorySuggestionRequest.pending.count
+  end
+
+  test "only one pending request exists per person" do
+    Family::CategorySuggestionRequest.create!(family: @family, user: @user)
+
+    assert_raises(ActiveRecord::RecordNotUnique) do
+      Family::CategorySuggestionRequest.create!(family: @family, user: @user)
+    end
+  end
+
+  test "a start that loses the insert race reuses the winner's request" do
+    winner = Family::CategorySuggestionRequest.create!(family: @family, user: @user)
+    Family::CategorySuggestionRequest.stubs(:find_or_create_by!).raises(ActiveRecord::RecordNotUnique)
+
+    assert_no_enqueued_jobs(only: Ai::GenerationJob) do
+      assert_equal winner, start
+    end
+  end
+
+  test "the job rechecks consent and fails with the router's reason without asking the model" do
+    create_transaction(account: @account, name: "Coffee")
+    requests = answer_nothing
+    request = start
+    @family.users.update_all(ai_enabled: false)
+
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert_empty requests
+    assert request.reload.failed?
+    assert_equal "no_family_consent", request.error
+  end
+
+  test "a provider failure stores a fixed code and logs the scrubbed detail" do
+    create_transaction(account: @account, name: "Coffee")
+    stub_ai(:categorize, raises: Ai::Error::Refused.new("upstream said sk-abcdefghijklmnopqrstuvwxyz123456"))
+    request = start
+
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert request.reload.failed?
+    assert_equal "generation_failed", request.error
+    entry = DebugLogEntry.where(category: "category_suggestions", message: "AI category suggestion failed").sole
+    assert_equal request.id, entry.metadata["suggestion_request_id"]
+    assert_no_match(/abcdefghijklmnop/, entry.metadata["error_message"])
+  end
+
+  test "a request stopped before its job runs never asks the model or stores an answer" do
+    create_transaction(account: @account, name: "Coffee")
+    requests = answer_nothing
+    request = start
+
+    assert request.cancel!
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert_empty requests
+    assert request.reload.cancelled?
+    assert_nil request.pairs
+    assert_not Ai::GenerationRun.exists?(family: @family)
+  end
+
+  test "an answer that arrives after Stop is not stored" do
+    txn = create_transaction(account: @account, name: "Coffee").transaction
+    request = start
+    stub_ai(:categorize) do
+      request.cancel!
+      { categorizations: [ { transaction_id: txn.id, category_name: @category.name } ] }
+    end
+
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert request.reload.cancelled?
+    assert_nil request.pairs
+  end
+
+  test "a backlog emptied before the job runs completes with no pairs" do
+    txn = create_transaction(account: @account, name: "Coffee").transaction
+    requests = answer_nothing
+    request = start
+    txn.update!(category: @category)
+
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert_empty requests
+    assert request.reload.complete?
+    assert_equal [], request.pairs
+  end
+
+  test "on a calibrated route the family's threshold withholds 0.49 and shows 0.50" do
+    @family.update!(categorization_confidence_threshold: 0.5)
+    below = create_transaction(account: @account, name: "Below").transaction
+    at = create_transaction(account: @account, name: "At").transaction
+    use_ai_routes(categorize: %w[jev/jev-latest])
+    stub_ai(:categorize) { { below.id => { category: [ @category.name, 0.49 ] }, at.id => { category: [ @category.name, 0.50 ] } } }
+    request = start
+
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert_equal [ [ at.id, @category.id ] ], request.reload.pairs
+  end
+
+  test "a review run is shadow-sampled like any categorize run" do
+    @family.update!(categorization_shadow_rate: 1.0)
+    txn = create_transaction(account: @account, name: "Coffee").transaction
+    stub_answers({ transaction_id: txn.id, category_name: @category.name })
+    start
+
+    assert_enqueued_jobs 1, only: Ai::ShadowJob do
+      perform_enqueued_jobs(only: Ai::GenerationJob)
+    end
+  end
+
+  test "a categorize run without a request id still reaches the write path" do
+    txn = create_transaction(account: @account, name: "Coffee").transaction
+    stub_answers({ transaction_id: txn.id, category_name: @category.name })
+
+    @family.auto_categorize_transactions_later(Transaction.where(id: txn.id))
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert_equal @category.id, txn.reload.category_id
+    assert txn.locked?(:category_id)
+    assert_equal 0, Family::CategorySuggestionRequest.count
+  end
+
+  test "the answer is broadcast as a frame pointing at the stored result, after commit" do
+    create_transaction(account: @account, name: "Coffee")
+    answer_nothing
+    request = start
+    html = nil
+    Turbo::StreamsChannel.expects(:broadcast_replace_to).with do |*args|
+      options = args.last
+      html = options[:html]
+      args.first == request && options[:target] == ActionView::RecordIdentifier.dom_id(request)
+    end
+
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert request.reload.complete?
+    assert_includes html, %(src="#{request.location}")
+  end
+
+  private
+    def start = Family::CategorySuggestionRequest.find_or_start!(family: @family, user: @user)
+
+    def stub_answers(*answers)
+      stub_ai(:categorize, returns: { categorizations: answers })
+    end
+
+    # Answers every transaction a request carries with no category.
+    def answer_nothing
+      stub_ai(:categorize) { |request| { categorizations: ids_in(request).map { { transaction_id: _1, category_name: nil } } } }
+    end
+
+    def sent_ids(requests) = requests.flat_map { ids_in(_1) }
+
+    def ids_in(request)
+      request.schema.dig(:properties, :categorizations, :items, :properties, :transaction_id, :enum)
+    end
+end

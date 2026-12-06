@@ -640,7 +640,7 @@ Rails.application.routes.draw do
     resource :bulk_deletion, only: :create
     resource :merchant_filter, only: :show
     resource :bulk_update, only: %i[new create]
-    resources :category_suggestions, only: %i[index create] do
+    resources :category_suggestions, only: %i[index create show destroy] do
       post :accept, on: :collection
     end
     resource :categorize, only: %i[show create] do

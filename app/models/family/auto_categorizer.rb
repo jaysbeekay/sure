@@ -17,6 +17,14 @@ class Family::AutoCategorizer
   # transactions, so a review batch is capped here rather than at the provider.
   SUGGEST_LIMIT = 25
 
+  # A review run (Family::CategorySuggestionRequest#start_run) carries its request's id and is
+  # answered by the request; every other run is this class's.
+  def self.from_ai_job(window:, family_id:, suggestion_request_id: nil, **args)
+    return Family::CategorySuggestionRequest.from_ai_job(window:, family_id:, id: suggestion_request_id) if suggestion_request_id
+
+    super(window:, family_id:, **args)
+  end
+
   def ai_generation
     ids = matching_transaction_ids
     @cached_ids = cached_transaction_ids
@@ -110,55 +118,42 @@ class Family::AutoCategorizer
     )
   end
 
-  # Asks the model what it would categorize these transactions as, and
-  # returns `[transaction, category]` pairs WITHOUT applying them: nothing is
-  # enriched, locked, saved or shadow-compared. The caller shows them for review
-  # and applies the ones the person accepts.
-  #
-  # Selects with the same `scope_for` as the write path, so a transaction it
-  # would not touch (already categorised, category locked, another family's) is
-  # not offered either. An answer is dropped when it names a category the family
-  # does not have, names none, is for a transaction that was not sent, or is
-  # withheld for low confidence, exactly as the write path would skip it.
-  def suggest
+  # The review's generation (Family::CategorySuggestionRequest): these transactions, filtered as
+  # the write path filters them, so a transaction it would not touch (already categorised, category
+  # locked, another family's) is not offered either. Nil when none is left.
+  def suggestion_generation
     if transaction_ids.uniq.size > SUGGEST_LIMIT
       raise Error, "Too many transactions to suggest categories for. Max is #{SUGGEST_LIMIT} per request."
     end
 
     ids = scope_for(transaction_ids).pluck(:id)
-    return [] if ids.empty?
+    return if ids.empty?
 
     if categories_input.empty?
       log_no_categories
       raise Error, "No categories available for auto-categorization"
     end
 
-    transactions = scope_for(ids).preload(:merchant, :entry).in_order_of(:id, ids).to_a
-    generation = Ai::Generations::CategorizeTransactions.new(transactions: transactions_input(transactions), categories: categories_input, family:)
-    # Deliberately synchronous: the review waits on this call until it is rebuilt as a job.
-    result = Ai::Capsule.outside { generation.call(shadow: false) } # rubocop:disable Sure/AiOutsideCapsule
-    raise Error, "AI categorization is unavailable: #{result.availability.reason}" if result.unavailable?
+    transactions = scope_for(ids).preload(:merchant, :entry).in_order_of(:id, ids)
+    Ai::Generations::CategorizeTransactions.new(transactions: transactions_input(transactions), categories: categories_input, family:)
+  end
 
-    unless result.success?
-      DebugLogEntry.capture(
-        category: "auto_categorization", level: "error", message: "AI category suggestion failed",
-        source: self.class.name, family:,
-        metadata: { requested_transaction_ids: transaction_ids, error_class: result.error.class.name,
-                    error_message: result.error.message.truncate(500) }
-      )
-      raise Error, "Failed to suggest categories: #{result.error.message}"
-    end
-
+  # The review's answer as [transaction_id, category_id] pairs, WITHOUT applying them: nothing is
+  # enriched or locked. An answer is dropped when it names a category the family does not have,
+  # names none, is for a transaction that was not sent or no longer qualifies, or is withheld for
+  # low confidence, exactly as the write path would skip it.
+  def suggested_pairs(result)
     decisions = result.value[:categorizations]
-    categories_by_id = family.categories.index_by(&:id)
+    eligible = scope_for(decided(decisions.map { _1[:transaction_id] })).pluck(:id)
 
-    transactions.filter_map do |transaction|
-      decision = decisions.find { _1[:transaction_id] == transaction.id }
+    transaction_ids.filter_map do |transaction_id|
+      next unless eligible.include?(transaction_id)
+
+      decision = decisions.find { _1[:transaction_id] == transaction_id }
       category_id = categories_input.find { |c| c[:name] == decision&.dig(:category_name) }&.dig(:id)
+      next if category_id.blank? || withhold?(decision, result.route_for(transaction_id))
 
-      next if category_id.blank? || withhold?(decision, result.route_for(transaction.id))
-
-      [ transaction, categories_by_id.fetch(category_id) ]
+      [ transaction_id, category_id ]
     end
   end
 

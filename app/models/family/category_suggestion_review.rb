@@ -1,8 +1,9 @@
 # Review flow for AI category suggestions over the uncategorised backlog.
 #
-# Suggesting and accepting are separate steps with nothing persisted between
-# them: #suggest asks the provider for one bounded batch and writes nothing,
-# and #accept applies only the rows a person posts back. Both work on the same
+# Suggesting and accepting are separate steps: #suggest starts a job that asks
+# the model about one bounded batch and stores its answer on a
+# Family::CategorySuggestionRequest without applying it, and #accept applies
+# only the rows a person posts back. Both work on the same
 # backlog, so a row that stops qualifying between the two (categorised by
 # hand, locked, moved out of reach) is skipped rather than overwritten.
 class Family::CategorySuggestionReview
@@ -31,12 +32,35 @@ class Family::CategorySuggestionReview
     backlog_entries.count("entries.id")
   end
 
+  # Starts this person's request, or reuses the one still pending; nil when there is nothing to
+  # suggest for. The job reads the batch (#next_batch_transaction_ids) when it runs.
   def suggest
-    ids = next_batch_transaction_ids
-    return Batch.new(pairs: [], remaining: 0) if ids.empty?
+    return if backlog_count.zero?
 
-    pairs = Family::AutoCategorizer.new(family, transaction_ids: ids).suggest
-    Batch.new(pairs: pairs, remaining: [ backlog_count - ids.size, 0 ].max)
+    Family::CategorySuggestionRequest.find_or_start!(family:, user:)
+  end
+
+  # A request's stored answer as this person may see it now: only pairs whose transaction is
+  # still in their backlog and whose category is still the family's.
+  def batch(request)
+    pairs = Array(request.pairs)
+    transactions = Transaction.where(id: backlog_transaction_ids_among(pairs.map(&:first))).preload(:entry).index_by(&:id)
+    categories = family.categories.where(id: pairs.map(&:last)).index_by(&:id)
+    shown = pairs.filter_map do |transaction_id, category_id|
+      transaction, category = transactions[transaction_id], categories[category_id]
+      [ transaction, category ] if transaction && category
+    end
+
+    Batch.new(pairs: shown, remaining: [ backlog_count - Family::AutoCategorizer::SUGGEST_LIMIT, 0 ].max)
+  end
+
+  # Newest first, with the id as a tie-break so a batch is stable.
+  def next_batch_transaction_ids
+    backlog_entries
+      .order("entries.date DESC", "entries.id")
+      .limit(Family::AutoCategorizer::SUGGEST_LIMIT)
+      .pluck("entries.entryable_id", "entries.date", "entries.id")
+      .map(&:first)
   end
 
   # The proof that `suggest` offered this category for this transaction to this
@@ -81,15 +105,6 @@ class Family::CategorySuggestionReview
             .excluding_split_parents
             .uncategorized_transactions
             .merge(Transaction.enrichable(:category_id))
-    end
-
-    # Newest first, with the id as a tie-break so a batch is stable.
-    def next_batch_transaction_ids
-      backlog_entries
-        .order("entries.date DESC", "entries.id")
-        .limit(Family::AutoCategorizer::SUGGEST_LIMIT)
-        .pluck("entries.entryable_id", "entries.date", "entries.id")
-        .map(&:first)
     end
 
     def backlog_transaction_ids_among(transaction_ids)
