@@ -30,12 +30,15 @@ class DataCleanerJobTest < ActiveSupport::TestCase
     old = Family::CategorySuggestionRequest.create!(family:, user: users(:family_admin), status: :complete, created_at: 8.days.ago)
     recent = Family::CategorySuggestionRequest.create!(family:, user: users(:family_admin), status: :complete, created_at: 6.days.ago)
     recent_pending = Family::CategorySuggestionRequest.create!(family:, user: users(:family_member), created_at: 1.hour.ago)
+    # Still waiting on its run: the run's sweep fails it first, and the row is deleted a later week.
+    old_pending = Family::CategorySuggestionRequest.create!(family:, user: users(:family_admin), created_at: 8.days.ago)
 
     DataCleanerJob.perform_now
 
     assert_not Family::CategorySuggestionRequest.exists?(old.id)
     assert Family::CategorySuggestionRequest.exists?(recent.id)
     assert Family::CategorySuggestionRequest.exists?(recent_pending.id)
+    assert Family::CategorySuggestionRequest.exists?(old_pending.id)
   end
 
   test "deletes bill suggestions older than a week and keeps recent ones" do
