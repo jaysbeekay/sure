@@ -97,9 +97,11 @@ class RetirementPlan < ApplicationRecord
   # The year-by-year projection for a traditional plan, retiring in the year of
   # the plan's date (or `retirement_year`, when given). Nil until the plan has
   # a birth year and a retirement date: without them there is no end age and
-  # no retirement to plan to.
+  # no retirement to plan to. Nil too when retirement falls after the end age,
+  # since there is then no retirement inside the plan to fund.
   def simulation(as_of:, retirement_year: retirement_date&.year)
-    return nil if birth_year.nil? || retirement_year.nil?
+    return nil if retirement_year.nil? || !plannable?(as_of)
+    return nil if retirement_year > birth_year + end_age
 
     RetirementPlan::Simulation.new(**simulation_inputs(as_of:), retirement_year: retirement_year)
   end
@@ -116,12 +118,13 @@ class RetirementPlan < ApplicationRecord
       rows: simulation.rows, current_assets: funding_total(as_of),
       fi_number: projection(as_of: as_of).fi_number,
       expected_annual_return: expected_annual_return, inflation_rate: inflation_rate,
-      retirement_year: retirement_date&.year, first_year: as_of.year, birth_year: birth_year
+      retirement_year: retirement_date&.year, path_retirement_year: simulation.retirement_year,
+      first_year: as_of.year, birth_year: birth_year
     ).all
   end
 
   def solve(as_of:)
-    return nil if birth_year.nil?
+    return nil unless plannable?(as_of)
 
     RetirementPlan::Solver.new(**simulation_inputs(as_of:)).call
   end
@@ -131,7 +134,7 @@ class RetirementPlan < ApplicationRecord
   MONTE_CARLO_PATHS = 5_000
   # Bumped whenever the engine's arithmetic changes, so cached results from
   # the old engine are never shown.
-  MONTE_CARLO_ENGINE_VERSION = 1
+  MONTE_CARLO_ENGINE_VERSION = 2
 
   # Fixed by the plan, so a plan always draws the same paths: the same inputs
   # give the same answer on every visit.
@@ -140,10 +143,14 @@ class RetirementPlan < ApplicationRecord
   end
 
   # The run for this plan: retiring on its date, or in FIRE mode in the
-  # expected-returns year. Nil while the plan cannot be simulated.
+  # expected-returns year. Nil while the plan cannot be simulated, on the
+  # same terms as #simulation: unsaved (the seed is the plan's id), no years
+  # to plan, no retirement date, or retirement after the end age.
   def monte_carlo(as_of:)
+    return nil if new_record? || !plannable?(as_of)
+
     year = monte_carlo_retirement_year(as_of)
-    return nil if year.nil? || new_record?
+    return nil if year.nil? || year > birth_year + end_age
 
     projection = projection(as_of: as_of)
     RetirementPlan::MonteCarlo.new(
@@ -221,10 +228,11 @@ class RetirementPlan < ApplicationRecord
     key.delete_prefix("retirement_plan/monte_carlo/")
   end
 
-  # The accounts a user may fund the plan from: those they count in their own
-  # finances, as 8.1's default uses.
+  # The accounts a user may fund the plan from: the ones 8.1's default draws
+  # on. Anything else, a property say, has no balance the funding total
+  # counts, so linking it would leave the plan with nothing.
   def eligible_funding_accounts
-    finance_accounts
+    finance_accounts.where(accountable_type: LIQUID_AND_INVESTMENT_TYPES)
   end
 
   # Seeds the plan's streams from the user's spending and loans, once. Called
@@ -258,8 +266,15 @@ class RetirementPlan < ApplicationRecord
 
     AssetTotal = Data.define(:total, :unconverted_count)
 
+    # A plan runs from the reference year to the end-age year. With the owner
+    # born after the reference year, or the end age already past, there are
+    # no years to plan: an empty table would read as a plan that lasts.
+    def plannable?(as_of)
+      birth_year.present? && birth_year <= as_of.year && birth_year + end_age >= as_of.year
+    end
+
+    # Called only for a plannable plan, so `solve` always answers.
     def monte_carlo_retirement_year(as_of)
-      return nil if birth_year.nil?
       return retirement_date&.year unless mode == "fire"
 
       solve(as_of: as_of).retirement_year || (birth_year + end_age)
@@ -278,11 +293,15 @@ class RetirementPlan < ApplicationRecord
       }
     end
 
-    # Linked accounts when the user has picked any, otherwise 8.1's default.
+    # Linked accounts when any the user picked can still fund the plan,
+    # otherwise 8.1's default. A deleted account takes its link with it; one
+    # hidden, excluded from reports or no longer shared keeps its link but
+    # leaves the eligible set, and falls back the same way rather than
+    # funding the plan with nothing.
     def funding_total(as_of)
-      return assets_as_of(as_of).total if funding_links.empty?
+      linked = eligible_funding_accounts.where(id: funding_links.select(:account_id))
+      return assets_as_of(as_of).total unless linked.exists?
 
-      linked = finance_accounts.where(id: funding_links.select(:account_id))
       asset_total(as_of, linked).total
     end
 
