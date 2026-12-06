@@ -27,12 +27,19 @@ class Family::CategorySuggestionRequest < ApplicationRecord
     find_by!(family:, user:, status: :pending)
   end
 
-  # The run holds just this request. Reading it moves the window's cursor past it, so the job ends
-  # the run after this step instead of asking again.
+  # The run holds just this request; reading it moves the window's cursor past it. A model that
+  # takes fewer transactions per call than the batch leaves the rest to the next step, which the
+  # window hands back as its pending ids: that step asks about those alone.
   def self.from_ai_job(window:, family_id:, id:)
-    window.take_matching { |ids| where(id: ids, family_id:).pending.pluck(:id) }
-    find_by!(id:, family_id:)
+    read = []
+    window.take_matching do |ids|
+      read.concat(ids)
+      where(id: ids, family_id:).pending.pluck(:id)
+    end
+    find_by!(id:, family_id:).tap { _1.left_to_ask = read - [ id ] }
   end
+
+  attr_writer :left_to_ask
 
   # Its own savepoint, so a run that can't be written leaves the new row to be marked failed.
   def start_run
@@ -46,31 +53,33 @@ class Family::CategorySuggestionRequest < ApplicationRecord
 
   # The requester protocol. The job rechecks consent here: AI may have been switched off between
   # the click and the worker picking the job up. The batch is read now, from this person's
-  # backlog, so a transaction categorised or put out of their reach meanwhile isn't sent.
+  # backlog, so a transaction categorised or put out of their reach meanwhile isn't sent. A later
+  # step sends only what the earlier ones left, still filtered as the write path filters.
   def ai_generation
     return unless pending?
 
     availability = Ai.availability(:categorize, family:)
     raise Ai::Error::Unavailable.new(availability.reason) unless availability.available?
 
-    categorizer.suggestion_generation
+    @generation = categorizer.suggestion_generation
   end
 
-  # Under the row lock, so a Stop that lands while the answer is in flight wins: a cancelled
-  # request keeps its status and never stores an answer.
+  # Adds this step's answers under the row lock, so a Stop that lands while the answer is in
+  # flight wins: a cancelled request keeps its status and stores nothing. The request stays
+  # pending until the run ends (ai_finished).
   def apply_ai(result)
     answered = categorizer.suggested_pairs(result)
-    stored = with_lock { pending? && update!(pairs: answered, status: :complete, error: nil) }
+    asked = @generation.items.map { _1[:id] } - result.remaining_ids
+    stored = with_lock do
+      pending? && update!(pairs: Array(pairs) + answered, asked_transaction_ids: Array(asked_transaction_ids) + asked)
+    end
     stored ? answered.size : 0
   end
 
-  # The run ended without an answer to store: the backlog emptied before the job read it. Skips
-  # the lock once apply_ai has stored an answer: its reload would forget the status change the
-  # commit's broadcast reads.
+  # The run's last step: the answers gathered so far are the request's answer, none when the
+  # backlog emptied before the job read it.
   def ai_finished(_count)
-    return unless pending?
-
-    with_lock { update!(pairs: [], status: :complete) if pending? }
+    with_lock { update!(pairs: Array(pairs), status: :complete) if pending? }
   end
 
   def ai_failed(error)
@@ -92,10 +101,10 @@ class Family::CategorySuggestionRequest < ApplicationRecord
   # Asks the database, not this object, so a request already sent sees a Stop made meanwhile.
   def ai_cancelled? = self.class.cancelled.exists?(id)
 
-  # Stop is cooperative: the row is marked, never a request interrupted, and an answer that
-  # arrived first stays. True when this call stopped it.
+  # Stop is cooperative: the row is marked, never a request interrupted, and no later step asks
+  # again. Answers from earlier steps are dropped with it. True when this call stopped it.
   def cancel!
-    with_lock { pending? && update!(status: :cancelled) }
+    with_lock { pending? && update!(status: :cancelled, pairs: nil) }
   end
 
   def ai_correlation_id = "category_suggestion_request:#{id}"
@@ -126,8 +135,12 @@ class Family::CategorySuggestionRequest < ApplicationRecord
   private
     # The job's requester is this one object, so the generation and the answer share a categorizer.
     def categorizer
-      @categorizer ||= Family::AutoCategorizer.new(
-        family, transaction_ids: Family::CategorySuggestionReview.new(family, user:).next_batch_transaction_ids
-      )
+      @categorizer ||= Family::AutoCategorizer.new(family, transaction_ids: transaction_ids_to_ask)
+    end
+
+    def transaction_ids_to_ask
+      return @left_to_ask if @left_to_ask.present?
+
+      Family::CategorySuggestionReview.new(family, user:).next_batch_transaction_ids
     end
 end

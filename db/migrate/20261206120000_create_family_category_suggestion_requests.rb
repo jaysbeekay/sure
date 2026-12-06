@@ -4,8 +4,10 @@ class CreateFamilyCategorySuggestionRequests < ActiveRecord::Migration[8.1]
       t.references :family, type: :uuid, null: false, foreign_key: { on_delete: :cascade }
       t.references :user, type: :uuid, null: false, foreign_key: { on_delete: :cascade }
       t.string :status, default: "pending", null: false
-      # [[transaction_id, category_id], ...] once the job has answered.
+      # [[transaction_id, category_id], ...], added to as each step of the job answers.
       t.jsonb :pairs
+      # The transactions the job has sent, so the review can count what is left.
+      t.jsonb :asked_transaction_ids
       t.string :error
       t.timestamps
     end

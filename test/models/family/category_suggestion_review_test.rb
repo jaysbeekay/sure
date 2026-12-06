@@ -71,18 +71,28 @@ class Family::CategorySuggestionReviewTest < ActiveSupport::TestCase
     assert_equal backlog.first(25).map(&:id).sort, @review.next_batch_transaction_ids.sort
   end
 
-  test "batch shows only stored pairs still in the backlog, with what is left" do
-    open_txn, categorised, *rest = create_backlog(27)
+  test "batch shows only stored pairs still in the backlog" do
+    open_txn, categorised, unknown_category = create_backlog(3)
     categorised.update!(category: @other_category)
     request = Family::CategorySuggestionRequest.create!(
       family: @family, user: @user, status: :complete,
-      pairs: [ [ open_txn.id, @category.id ], [ categorised.id, @category.id ], [ rest.first.id, SecureRandom.uuid ] ]
+      pairs: [ [ open_txn.id, @category.id ], [ categorised.id, @category.id ], [ unknown_category.id, SecureRandom.uuid ] ]
     )
 
-    batch = @review.batch(request)
+    assert_equal [ [ open_txn, @category ] ], @review.batch(request).pairs
+  end
 
-    assert_equal [ [ open_txn, @category ] ], batch.pairs
-    assert_equal 1, batch.remaining, "26 in the backlog, 25 per run"
+  # A run can leave some of its batch unasked (a slice no model could fit), so what is left
+  # is counted from the transactions the request asked about, not from the cap.
+  test "batch counts as remaining every backlog transaction the request did not ask about" do
+    backlog = create_backlog(30)
+    asked = backlog.first(20)
+    request = Family::CategorySuggestionRequest.create!(
+      family: @family, user: @user, status: :complete, pairs: [], asked_transaction_ids: asked.map(&:id)
+    )
+    asked.first.update!(category: @other_category)
+
+    assert_equal 10, @review.batch(request).remaining, "29 in the backlog, 19 of them asked about"
   end
 
   # accept

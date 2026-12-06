@@ -197,6 +197,41 @@ class Family::CategorySuggestionRequestTest < ActiveSupport::TestCase
     assert_equal [ [ at.id, @category.id ] ], request.reload.pairs
   end
 
+  test "a batch larger than the route takes per call is asked across steps and stored whole" do
+    use_ai_model_settings(batch_size: 10)
+    backlog = Array.new(25) { |i| create_transaction(account: @account, name: "Backlog #{i}", date: i.days.ago.to_date).transaction }
+    requests = stub_ai(:categorize) { |r| { categorizations: ids_in(r).map { { transaction_id: _1, category_name: @category.name } } } }
+    request = start
+    Turbo::StreamsChannel.expects(:broadcast_replace_to).once
+
+    perform_generation_step
+    assert request.reload.pending?, "the first step's answer is kept, but the request waits for the rest"
+    assert_equal 10, request.pairs.size
+
+    perform_generation_steps
+    assert_equal [ 10, 10, 5 ], requests.map { ids_in(_1).size }
+    assert_equal backlog.map(&:id).sort, sent_ids(requests).sort, "every transaction is asked once"
+    assert request.reload.complete?
+    assert_equal backlog.map(&:id).sort, request.pairs.map(&:first).sort
+    assert_equal backlog.map(&:id).sort, request.asked_transaction_ids.sort
+  end
+
+  test "Stop between steps ends the run without asking again or keeping an answer" do
+    use_ai_model_settings(batch_size: 10)
+    create_backlog(25)
+    requests = stub_ai(:categorize) { |r| { categorizations: ids_in(r).map { { transaction_id: _1, category_name: @category.name } } } }
+    request = start
+
+    perform_generation_step
+    assert request.cancel!
+    perform_generation_steps
+
+    assert_equal 1, requests.size
+    assert request.reload.cancelled?
+    assert_nil request.pairs
+    assert_not Ai::GenerationRun.exists?(family: @family)
+  end
+
   test "a review run is shadow-sampled like any categorize run" do
     @family.update!(categorization_shadow_rate: 1.0)
     txn = create_transaction(account: @account, name: "Coffee").transaction
@@ -239,6 +274,17 @@ class Family::CategorySuggestionRequestTest < ActiveSupport::TestCase
 
   private
     def start = Family::CategorySuggestionRequest.find_or_start!(family: @family, user: @user)
+
+    def create_backlog(count)
+      Array.new(count) { |i| create_transaction(account: @account, name: "Backlog #{i}", date: i.days.ago.to_date).transaction }
+    end
+
+    # One step of the run: only the jobs queued now, not the step each one queues.
+    def perform_generation_step = perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    def perform_generation_steps
+      perform_generation_step while enqueued_jobs.any? { _1[:job] == Ai::GenerationJob }
+    end
 
     def stub_answers(*answers)
       stub_ai(:categorize, returns: { categorizations: answers })

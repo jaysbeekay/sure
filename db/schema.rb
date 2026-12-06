@@ -927,6 +927,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_06_120000) do
   end
 
   create_table "family_category_suggestion_requests", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.jsonb "asked_transaction_ids"
     t.datetime "created_at", null: false
     t.string "error"
     t.uuid "family_id", null: false

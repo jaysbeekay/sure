@@ -51,7 +51,8 @@ class Family::CategorySuggestionReview
       [ transaction, category ] if transaction && category
     end
 
-    Batch.new(pairs: shown, remaining: [ backlog_count - Family::AutoCategorizer::SUGGEST_LIMIT, 0 ].max)
+    asked = backlog_transaction_ids_among(Array(request.asked_transaction_ids)).size
+    Batch.new(pairs: shown, remaining: [ backlog_count - asked, 0 ].max)
   end
 
   # Newest first, with the id as a tie-break so a batch is stable.
