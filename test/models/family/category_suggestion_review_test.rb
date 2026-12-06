@@ -1,9 +1,7 @@
 require "test_helper"
 
 class Family::CategorySuggestionReviewTest < ActiveSupport::TestCase
-  include EntriesTestHelper, ProviderTestHelper
-
-  AutoCategorization = Provider::LlmConcept::AutoCategorization
+  include EntriesTestHelper
 
   setup do
     @user = users(:family_admin)
@@ -13,8 +11,7 @@ class Family::CategorySuggestionReviewTest < ActiveSupport::TestCase
     @category = categories(:food_and_drink)
     @other_category = categories(:income)
     @review = Family::CategorySuggestionReview.new(@family, user: @user)
-    @llm_provider = mock
-    Provider::Registry.stubs(:preferred_llm_provider).returns(@llm_provider)
+    use_ai_routes
   end
 
   # backlog
@@ -54,23 +51,19 @@ class Family::CategorySuggestionReviewTest < ActiveSupport::TestCase
 
   # suggest
 
-  test "suggest sends the 25 newest of 26 in one call and reports what is left" do
+  test "suggest sends the 25 newest of 26 and reports what is left" do
     backlog = create_backlog(26)
-    sent_ids = nil
-    @llm_provider.expects(:auto_categorize).with do |transactions:, **|
-      sent_ids = transactions.map { |t| t[:id] }
-      true
-    end.returns(provider_success_response([])).once
+    requests = answer_nothing
 
     batch = @review.suggest
 
-    assert_equal backlog.first(25).map(&:id).sort, sent_ids.sort, "the oldest (26th) transaction waits for the next batch"
+    assert_equal backlog.first(25).map(&:id).sort, sent_ids(requests).sort, "the oldest (26th) transaction waits for the next batch"
     assert_equal 1, batch.remaining
   end
 
   test "suggest with exactly 25 in the backlog leaves nothing remaining" do
     create_backlog(25)
-    @llm_provider.expects(:auto_categorize).returns(provider_success_response([])).once
+    answer_nothing
 
     assert_equal 0, @review.suggest.remaining
   end
@@ -78,9 +71,7 @@ class Family::CategorySuggestionReviewTest < ActiveSupport::TestCase
   test "suggest returns the pairs and writes nothing" do
     entry = create_transaction(account: @account, name: "Coffee")
     txn = entry.transaction
-    @llm_provider.expects(:auto_categorize).returns(provider_success_response([
-      AutoCategorization.new(transaction_id: txn.id, category_name: @category.name)
-    ]))
+    stub_answers({ transaction_id: txn.id, category_name: @category.name })
 
     assert_no_difference "DataEnrichment.count" do
       batch = @review.suggest
@@ -90,8 +81,8 @@ class Family::CategorySuggestionReviewTest < ActiveSupport::TestCase
     assert_not txn.locked?(:category_id)
   end
 
-  test "suggest with an empty backlog never calls the provider" do
-    @llm_provider.expects(:auto_categorize).never
+  test "suggest with an empty backlog never calls the model" do
+    stub_ai(:categorize) { flunk "the model shouldn't be asked" }
 
     batch = @review.suggest
 
@@ -99,8 +90,8 @@ class Family::CategorySuggestionReviewTest < ActiveSupport::TestCase
     assert_equal 0, batch.remaining
   end
 
-  test "suggest with no provider raises before any call" do
-    Provider::Registry.stubs(:preferred_llm_provider).returns(nil)
+  test "suggest with no AI configured raises before any call" do
+    use_no_ai
     create_transaction(account: @account, name: "Coffee")
 
     assert_raises(Family::AutoCategorizer::Error) { @review.suggest }
@@ -317,6 +308,21 @@ class Family::CategorySuggestionReviewTest < ActiveSupport::TestCase
   end
 
   private
+    def stub_answers(*answers)
+      stub_ai(:categorize, returns: { categorizations: answers })
+    end
+
+    # Answers every transaction a request carries with no category.
+    def answer_nothing
+      stub_ai(:categorize) { |request| { categorizations: ids_in(request).map { { transaction_id: _1, category_name: nil } } } }
+    end
+
+    def sent_ids(requests) = requests.flat_map { ids_in(_1) }
+
+    def ids_in(request)
+      request.schema.dig(:properties, :categorizations, :items, :properties, :transaction_id, :enum)
+    end
+
     def signed(transaction, category, review: @review)
       transaction_id = transaction.respond_to?(:id) ? transaction.id : transaction
       category_id = category.respond_to?(:id) ? category.id : category

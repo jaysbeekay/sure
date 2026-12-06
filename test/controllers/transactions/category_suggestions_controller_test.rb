@@ -1,9 +1,7 @@
 require "test_helper"
 
 class Transactions::CategorySuggestionsControllerTest < ActionDispatch::IntegrationTest
-  include EntriesTestHelper, ProviderTestHelper
-
-  AutoCategorization = Provider::LlmConcept::AutoCategorization
+  include EntriesTestHelper
 
   setup do
     sign_in @user = users(:family_admin)
@@ -13,8 +11,7 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
     @account = accounts(:depository)
     @category = categories(:food_and_drink)
     @other_category = categories(:income)
-    @llm = mock
-    Provider::Registry.stubs(:preferred_llm_provider).returns(@llm)
+    use_ai_routes
   end
 
   # preview gate
@@ -22,7 +19,7 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
   test "every action redirects users without preview access, and does nothing" do
     @user.update!(preferences: (@user.preferences || {}).merge("preview_features_enabled" => false))
     txn = create_transaction(account: @account, name: "Coffee").transaction
-    @llm.expects(:auto_categorize).never
+    stub_ai(:categorize) { flunk "the model shouldn't be asked" }
 
     get transactions_category_suggestions_url
     assert_redirected_to root_path
@@ -92,7 +89,7 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
   end
 
   test "index with no provider explains and offers no button" do
-    Provider::Registry.stubs(:preferred_llm_provider).returns(nil)
+    use_no_ai
     create_backlog(2)
 
     get transactions_category_suggestions_url
@@ -112,23 +109,19 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
 
   # create
 
-  test "create asks the provider once for 25 of 26 and renders those rows with the remainder" do
+  test "create asks the model about 25 of 26 and renders those rows with the remainder" do
     create_backlog(26)
-    sent = nil
-    @llm.expects(:auto_categorize).with do |transactions:, **|
-      sent = transactions.map { |t| t[:id] }
-      true
-    end.returns(provider_success_response([])).once
+    requests = answer_nothing
 
     post transactions_category_suggestions_url
 
-    assert_equal 25, sent.size
+    assert_equal 25, sent_ids(requests).size
     assert_response :success
   end
 
   # The backlog can empty between loading the page and pressing Suggest.
   test "create on an empty backlog shows the empty state, not a failed suggestion, and does not call the provider" do
-    @llm.expects(:auto_categorize).never
+    stub_ai(:categorize) { flunk "the model shouldn't be asked" }
 
     post transactions_category_suggestions_url
 
@@ -140,7 +133,7 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
 
   test "the form carries a signed token per suggested row" do
     txn = create_transaction(account: @account, name: "Starbucks").transaction
-    stub_answers(AutoCategorization.new(transaction_id: txn.id, category_name: @category.name))
+    stub_answers({ transaction_id: txn.id, category_name: @category.name })
 
     post transactions_category_suggestions_url
 
@@ -150,8 +143,8 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
   test "create renders one row per suggestion, carrying it in the form, and writes nothing" do
     one = create_transaction(account: @account, name: "Starbucks").transaction
     two = create_transaction(account: @account, name: "Shell").transaction
-    stub_answers(AutoCategorization.new(transaction_id: one.id, category_name: @category.name),
-                 AutoCategorization.new(transaction_id: two.id, category_name: @other_category.name))
+    stub_answers({ transaction_id: one.id, category_name: @category.name },
+                 { transaction_id: two.id, category_name: @other_category.name })
 
     assert_no_difference "DataEnrichment.count" do
       post transactions_category_suggestions_url
@@ -168,7 +161,7 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
 
   test "create drops a category the family does not have" do
     txn = create_transaction(account: @account, name: "Starbucks").transaction
-    stub_answers(AutoCategorization.new(transaction_id: txn.id, category_name: "Invented by the model"))
+    stub_answers({ transaction_id: txn.id, category_name: "Invented by the model" })
 
     post transactions_category_suggestions_url
 
@@ -178,9 +171,9 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
   end
 
   test "create with no provider explains and never calls anything" do
-    Provider::Registry.stubs(:preferred_llm_provider).returns(nil)
+    use_no_ai
     create_backlog(2)
-    @llm.expects(:auto_categorize).never
+    stub_ai(:categorize) { flunk "the model shouldn't be asked" }
 
     post transactions_category_suggestions_url
 
@@ -190,7 +183,7 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
 
   test "create reports a provider failure instead of raising" do
     create_backlog(1)
-    @llm.expects(:auto_categorize).returns(provider_error_response(Provider::Error.new("upstream exploded")))
+    stub_ai(:categorize, raises: Ai::Error::Refused.new("upstream exploded"))
 
     assert_difference "DebugLogEntry.where(message: 'AI category suggestion failed').count", 1 do
       post transactions_category_suggestions_url
@@ -203,7 +196,7 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
 
   test "the make-this-a-rule link prefills a rule matching the suggestion" do
     txn = create_transaction(account: @account, name: "Starbucks").transaction
-    stub_answers(AutoCategorization.new(transaction_id: txn.id, category_name: @category.name))
+    stub_answers({ transaction_id: txn.id, category_name: @category.name })
     post transactions_category_suggestions_url
 
     link = css_select("a").find { |a| a.text.strip == I18n.t("transactions.category_suggestions.suggestions.make_rule") }
@@ -302,7 +295,18 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
     end
 
     def stub_answers(*answers)
-      @llm.expects(:auto_categorize).returns(provider_success_response(answers)).once
+      stub_ai(:categorize, returns: { categorizations: answers })
+    end
+
+    # Answers every transaction a request carries with no category.
+    def answer_nothing
+      stub_ai(:categorize) { |request| { categorizations: ids_in(request).map { { transaction_id: _1, category_name: nil } } } }
+    end
+
+    def sent_ids(requests) = requests.flat_map { ids_in(_1) }
+
+    def ids_in(request)
+      request.schema.dig(:properties, :categorizations, :items, :properties, :transaction_id, :enum)
     end
 
     def rows_for(transactions, category)

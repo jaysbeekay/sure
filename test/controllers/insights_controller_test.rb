@@ -40,7 +40,7 @@ class InsightsControllerTest < ActionDispatch::IntegrationTest
 
     # The fixture user has AI enabled; without this the job could call a real
     # provider. The template body is what is under test.
-    Provider::Registry.stubs(:preferred_llm_provider).returns(nil)
+    use_no_ai
 
     assert_no_difference -> { DebugLogEntry.where(category: "insights").count } do
       travel_to Date.new(2024, 3, 14) do
