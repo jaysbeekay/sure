@@ -114,6 +114,21 @@ class Family::CategorySuggestionRequestTest < ActiveSupport::TestCase
     assert_equal "no_family_consent", request.error
   end
 
+  # Ai::Generation#call would refuse too, but only once there is something to send: with the
+  # backlog emptied meanwhile, only the job's own check tells the person AI was switched off.
+  test "consent withdrawn with nothing left to send fails with the reason, not an empty answer" do
+    txn = create_transaction(account: @account, name: "Coffee").transaction
+    request = start
+    @family.users.update_all(ai_enabled: false)
+    txn.update!(category: @category)
+
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert request.reload.failed?
+    assert_equal "no_family_consent", request.error
+    assert_nil request.pairs
+  end
+
   test "a provider failure stores a fixed code and logs the scrubbed detail" do
     create_transaction(account: @account, name: "Coffee")
     stub_ai(:categorize, raises: Ai::Error::Refused.new("upstream said sk-abcdefghijklmnopqrstuvwxyz123456"))
