@@ -34,6 +34,20 @@ class MobileBackButtonTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # Portfolio is in the sidebar but kept off the phone bar, so on a phone it
+  # is a page like any other and needs a way back.
+  test "a desktop-only destination links Back to its parent" do
+    user = users(:family_admin)
+    user.update!(preferences: (user.preferences || {}).merge("preview_features_enabled" => true))
+
+    get portfolio_path
+    assert_response :ok
+
+    assert_select BACK, count: 1 do |links|
+      assert_equal root_path, links.first["href"]
+    end
+  end
+
   test "bottom-bar destinations have no Back arrow" do
     [ root_path, transactions_path, reports_path ].each do |path|
       get path

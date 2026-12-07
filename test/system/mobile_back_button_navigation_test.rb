@@ -2,7 +2,7 @@ require "application_system_test_case"
 
 # The phone top bar's Back arrow goes back through the app's own history when
 # there is some, and otherwise follows its link to the parent breadcrumb.
-class MobileBackButtonTest < ApplicationSystemTestCase
+class MobileBackButtonNavigationTest < ApplicationSystemTestCase
   BACK = "nav.lg\\:hidden a[data-controller='history-back']".freeze
 
   setup do
