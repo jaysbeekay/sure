@@ -1431,7 +1431,19 @@ class RecurringTransaction::MatcherTest < ActiveSupport::TestCase
 
     Matcher.new(@family).run!
 
-    assert_equal [ 40.0 ], first_occurrence(series).allocations.pluck(:allocated_amount).map(&:to_f)
+    allocation = first_occurrence(series).allocations.sole
+    assert_equal 40.0, allocation.allocated_amount.to_f
+    assert_equal "40.0", allocation.match_signals["amount_basis"], "the reason shown later must not measure the whole 80"
+  end
+
+  test "a charge that shrank under an occurrence's own suggestion is scored on its new amount" do
+    series = create_series(name: "GYM", amount: 80, day_offset: 0)
+    entry = create_entry(amount: 80, date: Date.current, name: "GYM")
+    hold!(first_occurrence(series), entry, 80)
+    entry.update!(amount: 40)
+
+    assert_nil Matcher.new(@family).explain(first_occurrence(series), entry),
+      "a 40 charge is not an 80 bill's payment because the bill once held 80 of it"
   end
 
   test "a suggestion held by an ended bill does not use up the charge for an active one" do

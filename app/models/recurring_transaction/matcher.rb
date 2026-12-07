@@ -842,6 +842,9 @@ class RecurringTransaction
           # Only the configured reference is stored, never the note it was found in.
           signals[:reference] = reference
         end
+        # Scored on less than the whole charge: record what, so the reason
+        # shown for the match measures the same amount.
+        signals[:amount_basis] = actual.to_s("F") if actual != entry.amount.abs
 
         [ total.round(4), signals ]
       end
@@ -852,7 +855,9 @@ class RecurringTransaction
       def available_for(occurrence, entry)
         load_availability([ entry ], [ occurrence ]) unless availability_loaded.any? { |entry_ids, occurrence_ids| entry_ids.include?(entry.id) && occurrence_ids.include?(occurrence.id) }
 
-        remaining_by_entry.fetch(entry.id, entry.amount.abs) + own_holds.fetch([ occurrence.id, entry.id ], 0)
+        held = remaining_by_entry.fetch(entry.id, entry.amount.abs) + own_holds.fetch([ occurrence.id, entry.id ], 0)
+        # A charge that shrank after it was linked has no more than its amount.
+        [ held, entry.amount.abs ].min
       end
 
       def load_availability(entries, occurrences)
