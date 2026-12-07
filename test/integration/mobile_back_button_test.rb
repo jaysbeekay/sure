@@ -1,0 +1,59 @@
+require "test_helper"
+
+# Below lg the breadcrumbs are hidden, so the phone top bar carries a Back
+# arrow on pages under the bottom-bar destinations. Its href is the page's
+# parent breadcrumb, where it goes when there is no in-app history.
+class MobileBackButtonTest < ActionDispatch::IntegrationTest
+  BACK = "nav.lg\\:hidden a[data-controller='history-back']".freeze
+
+  setup do
+    sign_in users(:family_admin)
+  end
+
+  test "an account page links Back to its parent breadcrumb" do
+    account = accounts(:depository)
+    get account_path(account)
+    assert_response :ok
+
+    assert_select BACK, count: 1 do |links|
+      assert_equal accounts_path, links.first["href"]
+      assert_equal "click->history-back#back", links.first["data-action"]
+      assert_equal I18n.t("layouts.application.back"), links.first["aria-label"]
+    end
+  end
+
+  test "a goal page links Back to the goals list" do
+    user = users(:family_admin)
+    user.update!(preferences: (user.preferences || {}).merge("preview_features_enabled" => true))
+
+    get goal_path(goals(:vacation_italy))
+    assert_response :ok
+
+    assert_select BACK, count: 1 do |links|
+      assert_equal goals_path, links.first["href"]
+    end
+  end
+
+  test "bottom-bar destinations have no Back arrow" do
+    [ root_path, transactions_path, reports_path ].each do |path|
+      get path
+      assert_response :ok
+      assert_select BACK, { count: 0 }, "#{path} shows a Back arrow"
+    end
+  end
+
+  test "a bottom-bar destination with a query string has no Back arrow" do
+    get transactions_path(q: { search: "coffee" })
+    assert_response :ok
+
+    assert_select BACK, count: 0
+  end
+
+  test "the desktop header keeps its breadcrumbs and gains no Back arrow" do
+    get account_path(accounts(:depository))
+    assert_response :ok
+
+    assert_select "main div.lg\\:flex a[data-controller='history-back']", count: 0
+    assert_select "main [data-breadcrumbs] a[href='#{accounts_path}']"
+  end
+end
