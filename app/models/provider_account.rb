@@ -14,6 +14,10 @@ class ProviderAccount < ApplicationRecord
     :account_id
   end
 
+  def balance_for(_accountable_type)
+    current_balance || 0
+  end
+
   def current_account
     account
   end
