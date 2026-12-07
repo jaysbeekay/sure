@@ -31,6 +31,11 @@ class MobileBackButtonNavigationTest < ApplicationSystemTestCase
 
     find(BACK).click
     assert_current_path accounts_path
+
+    # The fallback replaced the account's entry, so Back keeps climbing the
+    # trail instead of returning to the account.
+    find(BACK).click
+    assert_current_path root_path
   end
 
   test "desktop shows no Back arrow" do

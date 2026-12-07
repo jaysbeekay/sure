@@ -18,6 +18,9 @@ class MobileBackButtonTest < ActionDispatch::IntegrationTest
     assert_select BACK, count: 1 do |links|
       assert_equal accounts_path, links.first["href"]
       assert_equal "click->history-back#back", links.first["data-action"]
+      # Following the fallback replaces the cold-opened entry, so the parent's
+      # own Back doesn't return here.
+      assert_equal "replace", links.first["data-turbo-action"]
       assert_equal I18n.t("layouts.application.back"), links.first["aria-label"]
     end
   end
