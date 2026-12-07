@@ -1388,7 +1388,153 @@ class RecurringTransaction::MatcherTest < ActiveSupport::TestCase
     assert_equal close.id, RecurringAllocation.find_by!(entry_id: entry.id).recurring_occurrence.recurring_transaction_id
   end
 
+  # A charge another bill already part-holds competes for a second bill only
+  # with what is left of it, so the leftover is not mistaken for the bill.
+  test "a charge another bill part-holds is not suggested to a second bill for the leftover" do
+    held, entry = part_held_charge(held_expected: 33.32)
+    second = create_series(name: "OPENAI", amount: 33.34, day_offset: -3, dedup_scope: "b")
+
+    3.times { Matcher.new(@family).run! }
+
+    assert_equal [ 23.32 ], first_occurrence(held).allocations.where(entry: entry).pluck(:allocated_amount).map(&:to_f)
+    assert_empty first_occurrence(second).allocations, "a 10.02 leftover is not a 33.34 bill"
+    assert_nil Matcher.new(@family).explain(first_occurrence(second), entry)
+  end
+
+  test "a charge another bill part-holds is not auto-linked to a second bill for the leftover" do
+    _held, entry = part_held_charge(held_expected: 31.50)
+    second = create_series(name: "OPENAI", amount: 33.34, day_offset: -3, dedup_scope: "b")
+
+    3.times { Matcher.new(@family).run! }
+
+    assert_empty first_occurrence(second).allocations, "an 11.84 leftover is not a 33.34 bill"
+    assert_equal 1, RecurringAllocation.where(entry: entry).count
+  end
+
+  test "an unpaid bill still takes the whole charge, leaving nothing for a second bill" do
+    held = create_series(name: "OPENAI", amount: 33.32, day_offset: -12, dedup_scope: "a")
+    entry = create_entry(amount: 33.34, date: Date.current - 3, name: "OPENAI")
+    Matcher.new(@family).run!
+    second = create_series(name: "OPENAI", amount: 33.34, day_offset: -3, dedup_scope: "b")
+
+    3.times { Matcher.new(@family).run! }
+
+    assert_equal [ 33.34 ], first_occurrence(held).allocations.where(entry: entry).pluck(:allocated_amount).map(&:to_f)
+    assert_empty first_occurrence(second).allocations
+  end
+
+  test "a charge half held by another bill still pays a bill expecting the other half" do
+    holder = create_series(name: "OTHER", amount: 40, day_offset: 0, dedup_scope: "holder")
+    entry = create_entry(amount: 80, date: Date.current, name: "SHOP")
+    hold!(first_occurrence(holder), entry, 40)
+    series = create_series(name: "SHOP", amount: 40, day_offset: 0)
+
+    Matcher.new(@family).run!
+
+    assert_equal [ 40.0 ], first_occurrence(series).allocations.pluck(:allocated_amount).map(&:to_f)
+  end
+
+  test "a suggestion held by an ended bill does not use up the charge for an active one" do
+    ended = create_series(name: "RENT", amount: 2000, day_offset: 0, dedup_scope: "old")
+    entry = create_entry(amount: 2000, date: Date.current, name: "RENT")
+    hold!(first_occurrence(ended), entry, 2000)
+    ended.update!(status: "ended")
+    series = create_series(name: "RENT", amount: 2000, day_offset: 0)
+
+    assert_not_nil Matcher.new(@family).explain(first_occurrence(series), entry)
+
+    Matcher.new(@family).run!
+
+    assert_equal [ 2000.0 ], first_occurrence(series).allocations.pluck(:allocated_amount).map(&:to_f)
+  end
+
+  test "an occurrence's own suggestion does not count against it" do
+    series = create_series(name: "GYM", amount: 40, day_offset: 0)
+    entry = create_entry(amount: 40, date: Date.current, name: "GYM")
+    hold!(first_occurrence(series), entry, 40)
+
+    explanation = Matcher.new(@family).explain(first_occurrence(series), entry)
+
+    assert_not_nil explanation
+    assert_equal 0.30, explanation.signals[:amount]
+  end
+
+  test "a series expecting nothing gets no candidate from a fully held charge" do
+    holder = create_series(name: "OTHER", amount: 15, day_offset: 0, dedup_scope: "holder")
+    entry = create_entry(amount: 15, date: Date.current, name: "STREAM")
+    hold!(first_occurrence(holder), entry, 15)
+    zero = create_series(name: "STREAM", amount: 15, day_offset: 0, dedup_scope: "zero")
+    first_occurrence(zero).update!(expected_amount: 0)
+
+    assert_nil Matcher.new(@family).explain(first_occurrence(zero), entry)
+    Matcher.new(@family).run!
+
+    assert_empty first_occurrence(zero).allocations
+  end
+
+  test "a charge a hidden bill holds is not offered to a visible bill for the leftover" do
+    hidden = create_series(name: "OPENAI", amount: 30, day_offset: 0, dedup_scope: "hidden")
+    hidden.update!(account: accounts(:credit_card))
+    entry = create_entry(amount: 33.34, date: Date.current, name: "OPENAI")
+    RecurringTransaction::Allocator.new(first_occurrence(hidden)).allocate!(entry: entry, amount: 30)
+    visible = create_series(name: "OPENAI", amount: 33.34, day_offset: 0, dedup_scope: "visible")
+
+    assert_nil Matcher.new(@family).explain(first_occurrence(visible), entry),
+      "the drawer ranks against every allocation, as the pipeline and the capacity guard do"
+
+    Matcher.new(@family).run!
+
+    assert_empty first_occurrence(visible).allocations
+  end
+
+  test "a reference payment on a part-held charge is scored and recorded on its whole amount" do
+    holder = create_series(name: "OTHER", amount: 50, day_offset: 0, dedup_scope: "holder")
+    entry = create_entry(amount: 80, date: Date.current, name: "Strom", notes: "VN 4711")
+    hold!(first_occurrence(holder), entry, 50)
+    close = create_series(name: "Strom", amount: 80, day_offset: 0, hints: { "bank_reference" => "VN 4711" })
+    create_series(name: "Strom", amount: 80, day_offset: 20, dedup_scope: "far", hints: { "bank_reference" => "VN 4711" })
+
+    assert_equal 0.30, Matcher.new(@family).explain(first_occurrence(close), entry).signals[:amount]
+
+    Matcher.new(@family).run!
+
+    allocation = RecurringAllocation.where(entry: entry).sole
+    assert_equal close.id, allocation.recurring_occurrence.recurring_transaction_id
+    assert allocation.allocation_confirmed?
+    assert_equal 80.0, allocation.allocated_amount.to_f
+    assert_equal 0.30, allocation.match_signals["amount"]
+  end
+
+  test "a reference payment on a fully held charge still links whole" do
+    holder = create_series(name: "OTHER", amount: 80, day_offset: 0, dedup_scope: "holder")
+    entry = create_entry(amount: 80, date: Date.current, name: "Strom", notes: "VN 4711")
+    hold!(first_occurrence(holder), entry, 80)
+    series = create_series(name: "Strom", amount: 80, day_offset: 0, hints: { "bank_reference" => "VN 4711" })
+
+    Matcher.new(@family).run!
+
+    allocation = RecurringAllocation.where(entry: entry).sole
+    assert_equal first_occurrence(series).id, allocation.recurring_occurrence_id
+    assert allocation.allocation_confirmed?
+    assert_equal 80.0, allocation.allocated_amount.to_f
+  end
+
   private
+    # Bill A, part-paid by hand, then given a 33.34 charge it can only take
+    # part of, because it is capped at what it still owes.
+    def part_held_charge(held_expected:)
+      held = create_series(name: "OPENAI", amount: held_expected, day_offset: -12, dedup_scope: "a")
+      RecurringTransaction::Allocator.new(first_occurrence(held)).allocate!(amount: 10)
+      entry = create_entry(amount: 33.34, date: Date.current - 3, name: "OPENAI")
+      Matcher.new(@family).run!
+      assert_equal 1, first_occurrence(held).allocations.where(entry: entry).count, "A holds part of the charge"
+      [ held, entry ]
+    end
+
+    def hold!(occurrence, entry, amount)
+      occurrence.allocations.create!(entry: entry, allocated_amount: amount, currency: "USD", source_amount: amount, source_currency: "USD",
+                                     state: "suggested", source: "auto_matched", match_confidence: 0.7, match_signals: {}, paid_on: entry.date)
+    end
     def create_series(amount:, day_offset:, name: nil, merchant: nil, dedup_scope: "", preset: "monthly", bill_type: "bill", destination: nil, hints: {})
       due = Date.current + day_offset
 
