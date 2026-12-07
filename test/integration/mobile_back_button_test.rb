@@ -48,6 +48,20 @@ class MobileBackButtonTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # Opening a chat from inside the Assistant tab swaps a frame and leaves the
+  # URL on /chats; a chat's own URL is reached from elsewhere, so Back's
+  # fallback is the chats list rather than Home.
+  test "a chat page links Back to the chats list" do
+    [ chat_path(chats(:one)), new_chat_path ].each do |path|
+      get path
+      assert_response :ok
+
+      assert_select BACK, { count: 1 }, "#{path} has no Back arrow" do |links|
+        assert_equal chats_path, links.first["href"], path
+      end
+    end
+  end
+
   test "bottom-bar destinations have no Back arrow" do
     [ root_path, transactions_path, reports_path ].each do |path|
       get path
