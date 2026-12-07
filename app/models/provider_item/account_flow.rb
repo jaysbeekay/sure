@@ -38,7 +38,7 @@ class ProviderItem::AccountFlow
     def invalid_count = invalid_account_ids.count
   end
 
-  SetupResult = Data.define(:created_accounts, :skipped_count, :failed_count) do
+  SetupResult = Data.define(:created_accounts, :skipped_count, :chosen_skip_count, :failed_count) do
     def created_count = created_accounts.count
   end
 

@@ -104,6 +104,7 @@ class ProviderItem::AccountFlow
     def complete_setup!(account_types:, account_subtypes:, account_extras: {})
       created_accounts = []
       skipped_count = 0
+      chosen_skip_count = 0
       valid_types = adapter_class.supported_account_types
       failed_count = 0
 
@@ -122,6 +123,7 @@ class ProviderItem::AccountFlow
           next unless skipped_account && skipped_account.account_provider.blank?
 
           skipped_count += 1
+          chosen_skip_count += 1
           begin
             remember_skipped_account(skipped_account)
           rescue StandardError => e
@@ -190,7 +192,7 @@ class ProviderItem::AccountFlow
 
       item.sync_later if created_accounts.any?
 
-      SetupResult.new(created_accounts: created_accounts, skipped_count: skipped_count, failed_count: failed_count)
+      SetupResult.new(created_accounts: created_accounts, skipped_count: skipped_count, chosen_skip_count: chosen_skip_count, failed_count: failed_count)
     end
 
     def import_accounts_with_user_facing_error
@@ -210,8 +212,9 @@ class ProviderItem::AccountFlow
     def complete_setup_result(account_types:, account_subtypes:, account_extras: {})
       result = complete_setup!(account_types: account_types, account_subtypes: account_subtypes, account_extras: account_extras)
 
-      # Skipping every account is a completed setup too.
-      completed = result.failed_count.zero? && (result.created_count.positive? || result.skipped_count.positive?)
+      # Skipping every account is a completed setup too, when the user chose
+      # the skips; blank or rejected types alone are not.
+      completed = result.failed_count.zero? && (result.created_count.positive? || result.chosen_skip_count.positive?)
       SetupCompletion.new(success: completed, message: setup_notice(result))
     rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved => e
       Rails.logger.error("#{provider_name} account setup failed: #{e.class} - #{e.message}")
