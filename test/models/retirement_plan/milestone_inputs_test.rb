@@ -44,7 +44,9 @@ class RetirementPlan::MilestoneInputsTest < ActiveSupport::TestCase
     @plan.streams.create!(kind: "expense", name: "Living costs", annual_amount: 20_000)
     drawn = @plan.simulation(as_of: AS_OF, retirement_year: 2030)
     assert_not_equal drawn.rows, @plan.simulation(as_of: AS_OF).rows, "the drawn path must differ from the plan's own"
-    RetirementPlan::Milestones.expects(:new).with(has_entry(rows: drawn.rows)).returns(stub(all: []))
+    # Coast FI still measures to the plan's 2046, but stops saving at the path's 2030.
+    RetirementPlan::Milestones.expects(:new).with(has_entries(rows: drawn.rows, retirement_year: 2046, path_retirement_year: 2030))
+                              .returns(stub(all: []))
 
     @plan.milestones(as_of: AS_OF, simulation: drawn)
   end

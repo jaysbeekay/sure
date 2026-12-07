@@ -106,6 +106,13 @@ class RetirementPlan::SimulationTest < ActiveSupport::TestCase
     assert_nil sim.depletion_age
   end
 
+  # Born 1935 with an end age of 90: the plan ended in 2025. With no years to
+  # run, no withdrawal is ever tested, so `survives?` would answer true.
+  test "an end-age year before the reference year is refused, and the end-age year itself is not" do
+    assert_raises(ArgumentError) { simulation(birth_year: 1935, end_age: 90) }
+    assert_equal [ AS_OF.year ], simulation(birth_year: 1936, end_age: 90).rows.map(&:year)
+  end
+
   test "nothing in the engine reads the clock, the database or the current request" do
     source = Rails.root.glob("app/models/retirement_plan/{simulation,solver}.rb").map(&:read).join
 

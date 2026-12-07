@@ -40,6 +40,45 @@ class RetirementPlan::MonteCarloInputsTest < ActiveJob::TestCase
     assert_equal @plan.solve(as_of: AS_OF).retirement_year, @plan.monte_carlo(as_of: AS_OF).retirement_year
   end
 
+  # The seed is the plan's id, so an unsaved plan has no run, and nothing
+  # should be computed to find that out: in FIRE mode the year comes from
+  # the solver, which reads the user's accounts.
+  test "an unsaved plan has no run, and the solver never runs for it" do
+    plan = RetirementPlan.new(user: users(:family_admin), birth_year: 1980, mode: "fire")
+    RetirementPlan::Solver.expects(:new).never
+
+    assert_nil plan.monte_carlo(as_of: AS_OF)
+    assert_nil plan.monte_carlo_result(as_of: AS_OF)
+  end
+
+  # On the same terms as #simulation. Born 1940 with an end age of 85 the
+  # plan ended in 2025; born 2027 it has not begun; retiring in 2066 is
+  # after the end-age year 2065.
+  test "a plan with no years to plan, or retiring after its end age, has no run in either mode" do
+    %w[traditional fire].each do |mode|
+      [ 1940, 2027 ].each do |birth_year|
+        @plan.update!(mode: mode, birth_year: birth_year)
+        assert_nil @plan.monte_carlo(as_of: AS_OF), "#{mode}, born #{birth_year}"
+        assert_nil @plan.monte_carlo_result(as_of: AS_OF), "#{mode}, born #{birth_year}"
+      end
+    end
+
+    @plan.update!(mode: "traditional", birth_year: 1980, retirement_date: Date.new(2066, 1, 1))
+    assert_nil @plan.monte_carlo(as_of: AS_OF), "retiring after the end age"
+
+    @plan.update!(retirement_date: Date.new(2065, 1, 1))
+    assert_equal 2065, @plan.monte_carlo(as_of: AS_OF).retirement_year, "retiring in the end-age year"
+  end
+
+  # The stress and heatmap arithmetic changed in engine 2, so a result cached
+  # by engine 1 for the same inputs must not be served.
+  test "the engine version is part of the cache key, and results from engine 1 are not served" do
+    current = @plan.monte_carlo_cache_key(as_of: AS_OF)
+    engine_one = with_engine_version(1) { @plan.monte_carlo_cache_key(as_of: AS_OF) }
+
+    assert_not_equal engine_one, current
+  end
+
   test "the cache key is stable on a re-read and changes with every input" do
     base = @plan.monte_carlo_cache_key(as_of: AS_OF)
     assert_equal base, RetirementPlan.find(@plan.id).monte_carlo_cache_key(as_of: AS_OF)
@@ -197,4 +236,15 @@ class RetirementPlan::MonteCarloInputsTest < ActiveJob::TestCase
   test "the job runs on the low-priority queue" do
     assert_equal "low_priority", RetirementPlan::MonteCarloJob.new.queue_name
   end
+
+  private
+    def with_engine_version(version)
+      original = RetirementPlan::MONTE_CARLO_ENGINE_VERSION
+      RetirementPlan.send(:remove_const, :MONTE_CARLO_ENGINE_VERSION)
+      RetirementPlan.const_set(:MONTE_CARLO_ENGINE_VERSION, version)
+      yield
+    ensure
+      RetirementPlan.send(:remove_const, :MONTE_CARLO_ENGINE_VERSION)
+      RetirementPlan.const_set(:MONTE_CARLO_ENGINE_VERSION, original)
+    end
 end
