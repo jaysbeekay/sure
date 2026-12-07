@@ -12,18 +12,23 @@
 # pages have: subtype selects hidden by an inline style rather than the
 # `hidden` class (the account-type selector clears both).
 class ProviderItem::AccountSetupComponent < ApplicationComponent
-  attr_reader :item, :provider_accounts, :api_error, :account_type_options, :displayable_account_type_options, :subtype_options, :extra_fields
+  attr_reader :item, :provider_accounts, :api_error, :account_type_options, :account_type_options_by_account, :displayable_account_type_options, :subtype_options, :extra_fields
 
-  def initialize(item:, provider_accounts:, api_error:, account_type_options:, displayable_account_type_options:, subtype_options:, defaults:, variant: :kit, extra_fields: nil)
+  def initialize(item:, provider_accounts:, api_error:, account_type_options:, displayable_account_type_options:, subtype_options:, defaults:, account_type_options_by_account: {}, variant: :kit, extra_fields: nil)
     @item = item
     @provider_accounts = provider_accounts
     @api_error = api_error
     @account_type_options = account_type_options
+    @account_type_options_by_account = account_type_options_by_account || {}
     @displayable_account_type_options = displayable_account_type_options
     @subtype_options = subtype_options
     @defaults = defaults
     @variant = variant
     @extra_fields = extra_fields
+  end
+
+  def account_type_options_for(provider_account)
+    account_type_options_by_account.fetch(provider_account.id, account_type_options)
   end
 
   def classic?

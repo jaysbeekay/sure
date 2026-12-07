@@ -81,6 +81,18 @@ class ProviderItem::AccountFlowSetupTest < ActiveSupport::TestCase
     assert_not @flow.complete_setup_result(account_types: {}, account_subtypes: {}).success?, "nothing submitted is not a success"
   end
 
+  test "a setup with only blank or rejected types is not a success" do
+    blank = @item.lunchflow_accounts.create!(account_id: "only-blank", name: "Blank", currency: "USD")
+    unsupported = @item.lunchflow_accounts.create!(account_id: "only-unsupported", name: "Unsupported", currency: "USD")
+
+    { blank: { blank.id.to_s => "" }, rejected: { unsupported.id.to_s => "Crypto" } }.each do |label, account_types|
+      completion = @flow.complete_setup_result(account_types: account_types, account_subtypes: {})
+
+      assert_not completion.success?, "#{label}: completed setup without a skip the user chose"
+      assert_equal "All accounts were skipped. No accounts were created.", completion.message
+    end
+  end
+
   test "a failed account setup is recorded in the debug log" do
     provider_account = @item.lunchflow_accounts.create!(account_id: "log-1", name: "Logged", currency: "USD")
     Account.stubs(:create_and_sync).raises(ActiveRecord::RecordInvalid.new(Account.new))
