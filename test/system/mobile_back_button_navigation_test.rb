@@ -31,11 +31,23 @@ class MobileBackButtonNavigationTest < ApplicationSystemTestCase
 
     find(BACK).click
     assert_current_path accounts_path
+  end
 
-    # The fallback replaced the account's entry, so Back keeps climbing the
-    # trail instead of returning to the account.
+  # Goal > Goals > Plan, all in the application layout. Following the fallback
+  # replaces the cold-opened entry, so Back on the goals list keeps climbing
+  # to Plan instead of returning to the goal.
+  test "Back from a cold-opened page keeps climbing the trail" do
+    user = users(:family_admin)
+    user.update!(preferences: (user.preferences || {}).merge("preview_features_enabled" => true))
+    phone_size
+    visit goal_path(goals(:vacation_italy))
+    assert_selector BACK
+
     find(BACK).click
-    assert_current_path root_path
+    assert_current_path goals_path
+
+    find(BACK).click
+    assert_current_path plan_path
   end
 
   test "desktop shows no Back arrow" do
