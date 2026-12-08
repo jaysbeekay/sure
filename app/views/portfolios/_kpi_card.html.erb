@@ -6,12 +6,11 @@
     Formatting it here rather than passing a string in keeps the registry free
     of presentation, the way every other figure on this page is handled.
 
-    nil is a first-class outcome for `rate`, not an edge case: the returns
-    contract suppresses a figure when a rate is missing (R13), the
-    time-weighted figures when no account holds two balance days and the
-    money-weighted one when any account has a single day (R15), and the
-    money-weighted return when any account holding a balance in the period is
-    valuation-tracked (R16). All arrive here as
+    nil is a first-class outcome for `rate`, not an edge case: a figure is
+    suppressed when a rate is missing, the time-weighted figures when no
+    account holds two balance days and the money-weighted one when any
+    account has a single day, and the money-weighted return when any account
+    holding a balance in the period is valuation-tracked. All arrive here as
     nil and must read as "no data" rather than as zero. %>
 
 <div class="bg-container-inset rounded-lg p-4">

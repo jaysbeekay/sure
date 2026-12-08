@@ -12,13 +12,13 @@
 # edited a transaction.
 #
 # The family currency is in the key too. Every figure is converted into it,
-# and Family#build_cache_key does not include it, so a family that
-# changes currency would otherwise be served figures in the previous one.
+# so a family that changes currency must not be served figures in the previous
+# one. Family#build_cache_key already includes it; it is named here as well so
+# this key does not rely on that.
 class Portfolio::Performance
   # Bumped whenever the meaning of a cached figure changes, so warm caches stop
-  # serving the old interpretation under the same name (the pattern #3350 used
-  # for totals_query/v2).
-  CACHE_VERSION = "v10".freeze
+  # serving the old interpretation under the same name.
+  CACHE_VERSION = "v19".freeze
 
   # The balance rows are calendar daily, so the series includes weekends and
   # holidays as structural zeros. Annualising that by the trading-day convention
@@ -117,9 +117,9 @@ class Portfolio::Performance
 
   # [[date, index], ...] rebased on a base of 100, where the FIRST point is the
   # level after the first return (100 * (1 + r1)), not the base itself. This is the
-  # flow-adjusted series a chart plots: it removes the effect of deposits, so it
-  # can be laid beside a benchmark without the shapes disagreeing purely
-  # because money went in.
+  # flow-adjusted series a chart plots: it removes the effect of the deposits on
+  # record (all of them only when #flows_known?), so it can be laid beside a
+  # benchmark without the shapes disagreeing purely because money went in.
   def index_series
     metrics[:index_series]
   end
@@ -130,22 +130,38 @@ class Portfolio::Performance
 
   # Dividend and interest income by calendar month, by security, and the fees
   # over the same rows -- see Portfolio::Income#to_h for the keys. A Hash, as
-  # #drivers is, because it is cached and an object would not survive the round
-  # trip.
+  # #drivers is, so it survives the cache. `by_security` is a period figure,
+  # keyed by the security id each income entry names, as stored; income
+  # naming none is not in it. It is raw input for Portfolio::IncomeBySecurity,
+  # whose #unattributed is the total less only the amounts it can match to a
+  # Security: income under an id naming no Security on this install is in
+  # both, so the two are not to be added together.
   #
-  # `by_security` is a PERIOD total, not by month: its rows add up to the
-  # period's total, not to any one month's bucket, so it cannot be placed
-  # under a bar.
+  # Its own cache entry, computed only when asked: a caller reading only the
+  # returns never runs the by-security query, and one reading only the income
+  # never runs the returns' compute (the missing-rate flag comes from the
+  # daily returns, not #metrics).
   #
-  # Its OWN cache entry rather than part of #metrics, and computed only when
-  # asked. The by-security figures cost a query, and a caller that builds a
-  # Performance only to read index_series or the returns never needs them:
-  # folded into the shared blob, every one of them would run it. The other way
-  # round holds too: the missing-rate flag it needs is read from the daily
-  # returns, not from #metrics, so a caller reading only the income never runs
-  # the returns' compute.
+  # Computed from a series of its own, read at the miss and past the query
+  # cache. The total comes from the series' rows and `by_security` from a
+  # query of its own, so rows this instance read earlier for its returns would
+  # pair an old total with a current attribution, and nothing would move the
+  # key to correct it.
   def income
-    @income ||= Rails.cache.fetch("#{cache_key}_income") { income_metrics(daily_returns.rate_missing?) }
+    @income ||= Rails.cache.fetch("#{cache_key}_income") do
+      ActiveRecord::Base.uncached { income_metrics(build_daily_returns) }
+    end
+  end
+
+  # True when every account holding a balance in the period is trade tracked,
+  # so every external flow is on record and the chained figures remove them: a
+  # time-weighted return. False when any account's flows are unknown -- a
+  # valuation-tracked account's deposits move its stated value and chain as
+  # return, and an account with one balance day still chains that day while
+  # one day cannot show its flows are on record -- so the same figures are a
+  # change in value, and the UI must not call them time-weighted.
+  def flows_known?
+    metrics[:flows_known]
   end
 
   # True when a currency pair had no rate anywhere in the period, in which
@@ -167,12 +183,7 @@ class Portfolio::Performance
 
   # Exposed for tests and for callers that want the raw series.
   def daily_returns
-    @daily_returns ||= Portfolio::DailyReturns.new(
-      account_ids: account_ids,
-      currency: family.currency,
-      period: period,
-      active_until_dates: active_until_dates
-    )
+    @daily_returns ||= build_daily_returns
   end
 
   # Every constructor argument that can change a figure has to be in here.
@@ -198,8 +209,12 @@ class Portfolio::Performance
   # The digest only shortens the key; nothing depends on it being secret.
   # SHA-256 rather than MD5 so code scanning does not flag account ids fed to a
   # broken hash.
+  #
+  # Taken once per instance, so every figure one instance reports comes from
+  # one snapshot: a sync or a rate landing mid-instance moves the key for the
+  # next instance, not for half of this one's entries.
   def cache_key
-    family.build_cache_key(
+    @cache_key ||= family.build_cache_key(
       [
         "portfolio_performance", CACHE_VERSION, user&.id, family.currency,
         Digest::SHA256.hexdigest(
@@ -208,20 +223,50 @@ class Portfolio::Performance
             daily_returns.active_until_dates.map { |id, date| "#{id}:#{date}" }.sort.join(",")
           ].join("|")
         ),
-        period.start_date, period.end_date
+        period.start_date, period.end_date,
+        # A rate stored or corrected changes every converted figure, and the
+        # rate importers touch no family timestamp.
+        ExchangeRate.updated_at_version,
+        balances_version
       ].compact.join("_"),
       invalidate_on_data_updates: true
     )
   end
 
   private
+    # Count and latest write of the accounts' balance rows. A price refresh
+    # (HoldingsController#sync_prices) rebuilds them with Balance::Materializer,
+    # completing no Sync and writing no account, so no other part of the key
+    # moves; the rebuild stamps every row it writes, and the count catches a
+    # row removed.
+    def balances_version
+      count, latest = Balance.where(account_id: account_ids).pick(Arel.sql("COUNT(*), MAX(updated_at)"))
+      "#{count}-#{latest&.to_f || 0}"
+    end
+
     # Loaded once: the ids and the eligibility resolution both read it.
     def accounts
       @accounts ||= @requested_account_ids.empty? ? [] : family.accounts.where(id: @requested_account_ids).to_a
     end
 
     def metrics
-      @metrics ||= Rails.cache.fetch(cache_key) { compute }
+      @metrics ||= begin
+        key = cache_key
+        Rails.cache.fetch(key) do
+          daily_returns_for(key)
+          compute
+        end
+      end
+    end
+
+    # The series an entry stored under `key` is computed from, built for that
+    # key. Rows read through #daily_returns before the key was taken can
+    # predate it -- a sync or a rate stored in between -- and would otherwise
+    # be cached under it and served to every later instance.
+    def daily_returns_for(key)
+      @daily_returns = nil unless @daily_returns_key == key
+      @daily_returns_key = key
+      daily_returns
     end
 
     def compute
@@ -255,6 +300,8 @@ class Portfolio::Performance
         max_drawdown: withhold_time_weighted ? nil : drawdown(returns),
         index_series: withhold_time_weighted ? [] : rebased_index(returns),
         drivers: drivers.to_h,
+        # The rule #money_weighted_supported? applies to each account.
+        flows_known: return_scopes.values.all? { |scope| scope.balance_days.zero? || scope.supports_money_weighted_return? },
         rate_missing: rate_missing,
         suppressed_dates: rows.select(&:suppressed).map(&:date),
         day_count: rows.size
@@ -266,9 +313,18 @@ class Portfolio::Performance
     # terms as the returns: with a rate missing, fees and value cover only the
     # currencies that converted, and their ratio would read as the whole
     # portfolio's.
-    def income_metrics(rate_missing)
-      income = Portfolio::Income.new(daily_returns).to_h
-      rate_missing ? income.merge(fee_ratio: nil) : income
+    def build_daily_returns
+      Portfolio::DailyReturns.new(
+        account_ids: account_ids,
+        currency: family.currency,
+        period: period,
+        active_until_dates: active_until_dates
+      )
+    end
+
+    def income_metrics(series)
+      income = Portfolio::Income.new(series).to_h
+      series.rate_missing? ? income.merge(fee_ratio: nil) : income
     end
 
     # One day's growth applied to a level, rounded to CHAIN_PRECISION
@@ -294,9 +350,9 @@ class Portfolio::Performance
 
       years = period.days / DAYS_PER_YEAR
       growth = (1 + chained).to_f
-      # A total loss leaves nothing to annualise; the root of a negative is not
-      # a return.
-      return nil if growth <= 0
+      # A total loss (growth 0) annualises to -1. Losing more than everything
+      # has no real root, so it has no annualised figure.
+      return nil if growth.negative?
 
       BigDecimal(((growth**(1.0 / years)) - 1).to_s)
     end
@@ -305,9 +361,13 @@ class Portfolio::Performance
     # several accounts is only as good as the flows of every account in it:
     # a valuation-tracked account's flows are unknown, and an account with one
     # day of history has no opening position to measure from, so either one
-    # withholds the figure. An account with no balance rows in the period
-    # contributes nothing and does not block it, the same rule a missing rate
-    # follows. A period of fewer than two days has no duration to annualise.
+    # withholds the figure. An account with no balance rows in the period does
+    # not block it, the same rule a missing rate follows. It may still carry an
+    # earlier balance into the period (DailyReturns reads the last row before
+    # each day), but with no row in the period nothing was applied to it there:
+    # its value is constant in its own currency, so it cannot hide a flow the
+    # way a revaluation can, and only the rate moves it, which is a return. A
+    # period of fewer than two days has no duration to annualise.
     #
     # A day suppressed for a journal the series could not value withholds it
     # too: that journal's flow is missing from the sum while its value moved
@@ -323,10 +383,11 @@ class Portfolio::Performance
     end
 
     # Eligibility for every account in the scope, resolved once per instance.
-    # Both #money_weighted_supported? and #time_weighted_supported? read it, and
-    # both run inside the uncached compute behind Rails.cache.fetch, so a
-    # cache miss costs the account load plus three resolution queries, once,
-    # rather than that load plus up to three queries per account, twice.
+    # #money_weighted_supported?, #time_weighted_supported? and the
+    # `flows_known` figure all read it, inside the uncached compute behind
+    # Rails.cache.fetch, so a cache miss costs the account load plus three
+    # resolution queries, once, rather than that load plus up to three queries
+    # per account for each reader.
     #
     # Resolved over the same cut-offs DailyReturns applies, as it resolved
     # them: a row after an account's cut-off is not in the series, so it cannot

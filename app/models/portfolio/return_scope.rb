@@ -9,8 +9,8 @@
 # a suppression rule applied at the view layer is one refactor away from being
 # forgotten.
 class Portfolio::ReturnScope
-  # The account records buys, sells or transfers, so its external flows are
-  # known and every method is available.
+  # The account records buys, sells, transfers or other external flows, so
+  # its flows are known and every method is available.
   TRADE_TRACKED = :trade_tracked
 
   # The account's value is asserted by valuations. Its change over time is a
@@ -22,12 +22,18 @@ class Portfolio::ReturnScope
 
   KINDS = [ TRADE_TRACKED, VALUATION_TRACKED, INSUFFICIENT ].freeze
 
-  # Only a trade that moved a quantity is a record of the flows.
-  # Trade::CreateForm writes a dividend, interest or a fee as a zero-quantity
+  # Only a trade that moved a quantity is a record of the position; one that
+  # moved only cash counts when the classifier calls it an external flow (see
+  # #external_transactions?). Trade::CreateForm writes a dividend, interest or a fee as a zero-quantity
   # trade, which is income or a cost on a manually valued account and says
   # nothing about what was paid in; Balance::BaseCalculator#flows_for_date
   # makes the same split. Shared by both paths so they cannot drift.
   QUANTITY_TRADES_JOIN = "JOIN trades ON trades.id = entries.entryable_id AND trades.qty <> 0".freeze
+
+  # The entries the external-flow check reads: transactions, and trades that
+  # moved cash. A trade with neither a quantity nor an amount records nothing
+  # paid in or out, whatever its label says.
+  CASH_FLOW_ENTRY_SQL = "(entries.entryable_type = 'Transaction' OR entries.amount <> 0)".freeze
 
   attr_reader :account, :period, :active_until_date
 
@@ -40,10 +46,10 @@ class Portfolio::ReturnScope
   # the series never sees. nil means no cut-off.
   #
   # `resolved` carries the three inputs when a caller has already fetched them
-  # for a set of accounts. Everything below still derives `kind` from those three
-  # by the same rules, so the batch path cannot mean something different from
-  # the lazy one -- it only skips the fetching. Built directly, the instance
-  # queries for each input as before.
+  # for a set of accounts. `kind` is derived from those three by the same rules
+  # either way, so the batch path cannot mean something different from the lazy
+  # one -- it only skips the fetching. Without it, the instance queries for each
+  # input itself.
   def initialize(account:, period:, active_until_date: nil, resolved: nil)
     @account = account
     @period = period
@@ -59,13 +65,11 @@ class Portfolio::ReturnScope
   # Eligibility for a set of accounts, keyed by account id, in a fixed number of
   # round trips rather than up to three per account.
   #
-  # Four, not three: loading the accounts, then the three resolution queries.
-  # The load is part of the work, because the resolver hands back ReturnScope
+  # Four queries: loading the accounts, then the three resolution queries. The
+  # load is part of the work, because the resolver hands back ReturnScope
   # objects that hold the record and `Portfolio::Performance` carries only ids,
-  # so nothing earlier in the call has already fetched them. What the batch path buys is
-  # that the four do not grow with the number of accounts -- pinned by
-  # "resolve_all asks the same number of queries however many accounts it is
-  # given".
+  # so nothing earlier in the call has already fetched them. The four do not
+  # grow with the number of accounts.
   #
   # Takes Account RECORDS -- a relation, or an array of them, which may include
   # closed and disabled accounts; Performance passes
@@ -136,8 +140,8 @@ class Portfolio::ReturnScope
     Entry
       .where(account_id: records.map(&:id), entryable_type: "Trade")
       .joins(QUANTITY_TRADES_JOIN)
-      .where("COALESCE(entries.excluded, false) = false")
-      .where("entries.date <= ?", period.end_date)
+      .where(excluded: false)
+      .where("entries.date <= ?", history_end_date_for(period, nil))
       .where(
         "(CAST(:cutoffs AS jsonb) ->> entries.account_id::text) IS NULL " \
         "OR entries.date <= (CAST(:cutoffs AS jsonb) ->> entries.account_id::text)::date",
@@ -157,15 +161,15 @@ class Portfolio::ReturnScope
   # would then withhold a money-weighted return it should quote. FlowClassifier bakes
   # its scope into a fixed ARRAY literal, so the scope cannot vary per row.
   #
-  # Each fragment carries its own account's history end, the earlier of the
-  # period end and its cut-off, as `history_end_date` computes it.
+  # Each fragment carries its own account's history end, the earliest of the
+  # period end, its cut-off and today, as `history_end_date` computes it.
   def self.external_transaction_account_ids(records, period, cutoffs)
     connection = ActiveRecord::Base.connection
 
     fragments = records.map do |account|
       classifier = Portfolio::FlowClassifier.new(scope_account_ids: [ account.id ])
       quoted_id = connection.quote(account.id)
-      quoted_end_date = connection.quote([ period.end_date, cutoffs[account.id.to_s] ].compact.min)
+      quoted_end_date = connection.quote(history_end_date_for(period, cutoffs[account.id.to_s]))
 
       # Values are quoted rather than bound: sanitize_sql_array would scan the
       # classifier's finished CASE for `:name` placeholders, and the CASE
@@ -177,9 +181,9 @@ class Portfolio::ReturnScope
           FROM entries
           #{classifier.sql_joins}
           WHERE entries.account_id = #{quoted_id}
-            AND entries.entryable_type = 'Transaction'
+            AND #{CASH_FLOW_ENTRY_SQL}
             AND entries.date <= #{quoted_end_date}
-            AND COALESCE(entries.excluded, false) = false
+            AND entries.excluded = false
             AND #{classifier.sql_case} IN ('external_inflow', 'external_outflow')
         )
       SQL
@@ -188,6 +192,16 @@ class Portfolio::ReturnScope
     connection.select_values(fragments.join(" UNION ALL ")).to_set
   end
   private_class_method :external_transaction_account_ids
+
+  # The last day any tracking check reads: the period end, the account's
+  # cut-off when that comes first (a cut-off later than the period end is a
+  # bound, never an extension), and today. A trade or deposit scheduled after
+  # today has not moved the balance, and Portfolio::DailyReturns leaves it
+  # out, so it is not yet a known flow.
+  def self.history_end_date_for(period, cutoff)
+    [ period.end_date, cutoff, Date.current ].compact.min
+  end
+  private_class_method :history_end_date_for
 
   def kind
     @kind ||= begin
@@ -236,22 +250,17 @@ class Portfolio::ReturnScope
   end
 
   private
-    # The last day any tracking check reads: the period end, or the account's
-    # cut-off when that comes first. A cut-off later than the period end is a
-    # bound, never an extension.
     def history_end_date
-      [ period.end_date, active_until_date ].compact.min
+      self.class.send(:history_end_date_for, period, active_until_date)
     end
 
     # Every tracking check reads the same records: the account's live entries
     # up to `history_end_date`. Live means not excluded, as
-    # Portfolio::FlowClassifier reads it, and `entries.excluded` is nullable,
-    # so NULL counts as live through COALESCE. History before the period
-    # counts, because flows known from earlier are still known inside
-    # it.
+    # Portfolio::FlowClassifier reads it. History before the period counts,
+    # because flows known from earlier are still known inside it.
     def live_entries_through_history_end
       account.entries
-        .where("COALESCE(entries.excluded, false) = false")
+        .where(excluded: false)
         .where("entries.date <= ?", history_end_date)
     end
 
@@ -263,7 +272,12 @@ class Portfolio::ReturnScope
         .exists?
     end
 
-    # A transfer in or out is as good as a trade for knowing the flows.
+    # A transfer in or out is as good as a trade for knowing the flows, and so
+    # is any other entry the classifier calls an external flow: a deposit, or
+    # a cash-only Contribution or Withdrawal written as a trade, which moved no
+    # quantity and so is not one of #trades? (CASH_FLOW_ENTRY_SQL). Dividends,
+    # interest and fees classify as income or fees, and an unlabelled trade as
+    # internal, so they still do not count.
     #
     # One query through the classifier's SQL form rather than the Ruby form per
     # entry: the Ruby form looks up transfers and counterparts row by row, which
@@ -283,7 +297,7 @@ class Portfolio::ReturnScope
       # on one. Arel.sql marks it as already sanitized; the classifier binds
       # its own scope.
       @external_transactions = live_entries_through_history_end
-        .where(entryable_type: "Transaction")
+        .where(CASH_FLOW_ENTRY_SQL)
         .joins(classifier.sql_joins)
         .where(Arel.sql("#{classifier.sql_case} IN ('external_inflow', 'external_outflow')"))
         .exists?

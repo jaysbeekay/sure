@@ -272,14 +272,14 @@ P41:
   - file: test/models/portfolio/realized_gains_test.rb
     class: Portfolio::RealizedGainsTest
     tests:
-      - a sale is bucketed in the month it was crystallised
+      - a sale is bucketed in the month it was realised
       - a transfer out is not a realised sale
-      - a foreign currency sale converts at its own trade date
-      - a sale with no exchange rate for its trade date is excluded and counted
+      - a foreign currency gain converts at its own trade date
+      - a gain with no exchange rate on or before its trade date is excluded and counted
       - a sale with no determinable cost basis is excluded and counted
       - a disposal below cost is a loss, reported as a magnitude with a negative net
       - a disposal after an account's cut-off date does not count
-      - only the pre-sale replay grows with disposals against holdings with no stored basis
+      - the query count does not grow with disposals whose stored cost basis has buys behind it
   - file: test/controllers/portfolios_controller_test.rb
     class: PortfoliosControllerTest
     tests:

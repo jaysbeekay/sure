@@ -32,6 +32,31 @@ module PortfoliosHelper
     end
   end
 
+  # A KPI card's hint. Ordinarily just `label`; when an account has been
+  # withheld for want of an exchange rate, or because units it transferred out
+  # had no price, it also says so, because a partial figure that does not
+  # announce itself reads as a whole one.
+  def kpi_hint(label, unconvertible_count, unpriced_count = 0)
+    parts = [ label ]
+    parts << t("portfolios.kpi_row.unconvertible_accounts", count: unconvertible_count) unless unconvertible_count.to_i.zero?
+    parts << t("portfolios.kpi_row.unpriced_journal_accounts", count: unpriced_count) unless unpriced_count.to_i.zero?
+    parts.join(" · ")
+  end
+
+  # The day change card's hint, only when some positions are left out of it.
+  def kpi_day_change_hint((covered, total))
+    t("portfolios.kpi_row.day_change_partial", covered: covered, total: total) if covered < total
+  end
+
+  # The unrealised P&L card's hint, only when a position is left out of it:
+  # for want of a cost basis, or of an exchange rate.
+  def kpi_unrealized_hint(missing_cost_basis_count, unconvertible_count = 0)
+    parts = []
+    parts << t("portfolios.kpi_row.unrealized_missing_cost_basis", count: missing_cost_basis_count) if missing_cost_basis_count.positive?
+    parts << t("portfolios.kpi_row.unrealized_unconvertible", count: unconvertible_count) if unconvertible_count.positive?
+    parts.join(" · ").presence
+  end
+
   # Deterministic segment colours for the allocation donut (D5): the chart
   # palette the app already uses for categories, indexed by the segment's
   # position, so a grouping renders the same colours on every reload.
@@ -52,16 +77,6 @@ module PortfoliosHelper
         color: allocation_color(index)
       }
     end.to_json
-  end
-
-  # The period-return card's hint. Ordinarily just the comparison label; when
-  # R13 has withheld an account, it also says so, because a partial figure that
-  # does not announce itself reads as a whole one.
-  def kpi_period_return_hint(period, unconvertible_count)
-    return period.comparison_label if unconvertible_count.to_i.zero?
-
-    "#{period.comparison_label} · " \
-      "#{t('portfolios.kpi_row.period_return_unconvertible', count: unconvertible_count)}"
   end
 
   # Segment names arrive as stored keys, not display text -- `equity`,

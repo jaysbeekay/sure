@@ -283,9 +283,8 @@ class ReportsControllerTest < ActionDispatch::IntegrationTest
   # a positive number, indistinguishable from a genuine one-to-one rate.
   #
   # A EUR gain of 100 was therefore counted as $100.00 on a USD family. It is
-  # now excluded and named, which is what the hub has always done with it
-  # (Portfolio::RealizedGains reads the rate rows directly, deliberately not
-  # through that helper).
+  # now excluded, and the card's note says a figure was left out for want of a
+  # rate.
   test "a disposal with no rate for its trade date is excluded, not converted at parity" do
     date = Date.current.beginning_of_month
     account = create_portfolio_account(family: @family, currency: "EUR")
@@ -299,9 +298,8 @@ class ReportsControllerTest < ActionDispatch::IntegrationTest
 
     assert_equal "$0.00", realized_totals.first,
                  "100 EUR with no rate for its date is not $100.00"
-    assert_includes exclusion_reasons.join(" "),
-                    I18n.t("reports.investment_performance.excluded.missing_exchange_rate", count: 1),
-                    "and the card names the rate it does not hold"
+    assert_select "[data-testid=unconverted-gains-note]", { minimum: 1 },
+                  "and the card says a figure was left out for want of a rate"
   end
 
   # The user-visible risk in sharing the hub's implementation is the card

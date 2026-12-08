@@ -7,15 +7,15 @@
 #
 # TWO THINGS ARE EASY TO GET WRONG HERE.
 #
-# First, `balances.net_market_flows` is only populated for investment accounts on
-# days WITHOUT a valuation (Balance::BaseCalculator#market_value_change_on_date
-# returns 0 otherwise, and the forward calculator skips it entirely on a
-# valuation day). When a valuation overrides the balance, the whole move lands
-# in cash_adjustments / non_cash_adjustments instead. Reporting only
-# `net_market_flows` as "market" would therefore show a flat zero market return
-# for every manually valued account. Those adjustments are reported here as
-# `revaluations`, and Portfolio::ReturnScope tells the UI which label an account
-# has earned.
+# First, `balances.net_market_flows` is the change in an investment account's
+# HOLDINGS value less its trades (Balance::BaseCalculator#market_value_change_on_date),
+# and zero for every other account type.
+# A valuation sets the balance, and whatever it moves beyond the holdings lands
+# in cash_adjustments / non_cash_adjustments. A manually valued account holds no
+# securities, so its whole move is there and `net_market_flows` is zero every
+# day; reporting only that as "market" would show a flat zero market return for
+# every such account. Those adjustments are reported here as `revaluations`,
+# and Portfolio::ReturnScope tells the UI which label an account has earned.
 #
 # Second, `fx_effect` is MEASURED, not inferred. Portfolio::DailyReturns computes
 # it per day as the closing local balance times that day's rate change, and the
@@ -38,6 +38,9 @@ class Portfolio::Drivers
     daily_returns.rows
   end
 
+  # The rows are oldest first: Portfolio::DailyReturns builds each row's
+  # opening value from the row before it, so the first row opens the period
+  # and the last one closes it.
   def value_open
     @value_open ||= rows.first&.value_open || BigDecimal(0)
   end
@@ -64,17 +67,26 @@ class Portfolio::Drivers
   # Reported as a positive magnitude; it reduces the change. Returns are net
   # of fees, because a fee already lowered the balance it was charged from.
   #
-  # A known limit: this is the fee ENTRIES only (a Fee-labelled trade or
-  # transaction, or a transfer's fee leg). A commission folded into a buy's
-  # or sell's own entry amount -- as the manual trade form and several
-  # provider importers write it -- is not one. For a buy,
-  # Balance::BaseCalculator#market_value_change_on_date books the holding's
-  # change less the whole entry amount, so the commission lands in `market`
-  # as a negative and `fees` reads zero. The decomposition still reconciles
-  # and returns are unaffected; only the split between the two drivers is
-  # off. Writers do not agree on where the fee goes (some record
-  # `trades.fee` beside a fee-free amount), so moving it needs a common
-  # contract first.
+  # Fees include commissions recorded on trades. Besides the fee entries (a
+  # Fee-labelled trade or transaction, or a transfer's fee leg), a buy's or
+  # sell's `trades.fee` counts when its entry amount includes it -- amount =
+  # qty x price + fee, as the trade form, SnapTrade and IBKR write it.
+  # Balance::BaseCalculator books that commission as a market loss, so
+  # Portfolio::DailyReturns moves it from `market` to here; the change and
+  # the returns are the same either way. A writer that keeps the fee out of
+  # the amount never charged it to the balance, so it is not counted.
+  #
+  # A known limit: Balance::ReverseCalculator (a linked account) pins its
+  # opening-anchor day to the anchor, so a trade that day moves nothing; its
+  # commission shows, if anywhere, in the next day's boundary adjustment, a
+  # revaluation. Moved from `market` anyway, that day reads market +fee and fees
+  # +fee. The period still reconciles; only the split between those drivers is
+  # off, and only for a trade dated on that anchor.
+  #
+  # Another: Trade Republic stores only the commission in `trades.fee` while
+  # its entry amount includes the commission and any tax, so a trade taxed at
+  # half its commission or more does not match amount = qty x price + fee, and
+  # its commission stays in `market`.
   def fees
     @fees ||= sum(:fees)
   end
@@ -174,23 +186,26 @@ class Portfolio::Drivers
   # "Unexplained $0.00" row, which is alarming and wrong.
   #
   # Named here so that anything presenting these figures reads the same
-  # tolerance #reconciles? applies, rather than writing out its own literal:
-  # two copies drift, and a period then reconciles in one place and not in
-  # the other.
-  #
-  # Known limitation: one minor unit assumes two decimal places. JPY, KRW and
-  # CLP carry `default_precision: 0` in config/currencies.yml, so a residual of
-  # 0.3 JPY is above this and the row prints "Unexplained JPY 0". Expressing
-  # the tolerance in the family currency's own minor unit is a change of
-  # meaning, not of this constant.
+  # tolerance #reconciles? applies, through .tolerance_for, rather than
+  # writing out its own literal: two copies drift, and a period then
+  # reconciles in one place and not in the other.
   RECONCILE_TOLERANCE = BigDecimal("0.01")
+
+  # One unit of the currency's smallest denomination where that is coarser
+  # than a cent: JPY, KRW and CLP carry `default_precision: 0` in
+  # config/currencies.yml, so a residual of 0.3 JPY is dust there and would
+  # otherwise print "Unexplained JPY 0". Never finer than the cent, so a
+  # currency with three or more decimals keeps the slack it had.
+  def self.tolerance_for(currency)
+    [ BigDecimal(Money::Currency.new(currency).step.to_s), RECONCILE_TOLERANCE ].max
+  end
 
   # A real check: `unexplained` is measured independently of the components
   # it is compared against, so this returns false when the decomposition does
   # not hold. It speaks to the rows as recorded and to nothing else: over a
   # suppressed journal day it is true while `market` is wrong (see
   # #suppressed_dates), so it is read together with #complete?.
-  def reconciles?(tolerance: RECONCILE_TOLERANCE)
+  def reconciles?(tolerance: self.class.tolerance_for(daily_returns.currency))
     unexplained.abs <= tolerance
   end
 

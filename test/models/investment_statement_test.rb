@@ -9,36 +9,6 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     @statement = InvestmentStatement.new(@family, user: nil)
   end
 
-  # #300 sentinel: `all_time_totals` reaches `Period.all_time`, whose anchor
-  # changed from "oldest entry of any kind" to "one month before the earliest
-  # Transaction or Trade". The family's only old entry here is a Valuation, so
-  # the anchor must come from the Trade. Pinning the range start is what makes
-  # this fail if the anchor widens back to the Valuation or drops to the 5-year
-  # guard; comparing totals alone could not, since the trade sits inside all
-  # three ranges.
-  test "total_contributions anchors all_time one month before the earliest Trade, ignoring an older Valuation" do
-    establish_family_context
-    account = family_account
-    account.entries.create!(
-      date: Date.new(2000, 8, 7), amount: 100_000, currency: "USD",
-      name: "Opening valuation", entryable: Valuation.new(kind: "opening_anchor")
-    )
-    trade_date = Date.new(2025, 3, 15)
-    security = create_portfolio_security
-    create_portfolio_trade(account: account, security: security, qty: 10, price: 50, date: trade_date, label: "Buy")
-
-    all_time = Period.all_time
-    assert_equal trade_date - 1.month, all_time.date_range.begin,
-      "all_time must anchor one month before the earliest Trade, ignoring the stray Valuation"
-    # total_contributions is the public reader over the private all_time_totals.
-    assert_equal @statement.totals(period: all_time).contributions.amount,
-                 @statement.total_contributions
-    assert_operator @statement.totals(period: all_time).buys.amount, :>, 0,
-      "the trade must be counted, not excluded by the new anchor"
-  ensure
-    Current.session = nil
-  end
-
   test "portfolio_value and cash_balance with a single-currency family" do
     create_investment_account(balance: 1000, cash_balance: 100)
 
@@ -198,6 +168,83 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_in_delta 100.0, top.first.weight, 0.01
   end
 
+  test "top_holdings weight stays within 100 when cash is negative" do
+    # Margin or an unsettled buy: balance 960 = holdings 1000 + cash -40.
+    account = create_investment_account(balance: 960, cash_balance: -40, currency: "USD")
+    security = Security.create!(ticker: "VTI", name: "Vanguard Total Market")
+
+    Holding.create!(
+      account: account, security: security, date: Date.current,
+      qty: 5, price: 200, amount: 1000, currency: "USD"
+    )
+
+    top = @statement.top_holdings(limit: 1)
+
+    assert_equal 1, top.size
+    assert_in_delta 100.0, top.first.weight, 0.01
+  end
+
+  test "top_holdings ignores a negative holding row when weighting" do
+    # Holding validates amount >= 0, but Holding::Materializer writes via
+    # upsert_all, which skips validations — an over-sell can land a negative row.
+    account = create_investment_account(balance: 500, cash_balance: 0, currency: "USD")
+    good = Security.create!(ticker: "AAPL", name: "Apple")
+    bad = Security.create!(ticker: "MSFT", name: "Microsoft")
+
+    Holding.create!(
+      account: account, security: good, date: Date.current,
+      qty: 5, price: 200, amount: 1000, currency: "USD"
+    )
+
+    negative = Holding.new(
+      account: account, security: bad, date: Date.current,
+      qty: 2, price: 250, amount: -500, currency: "USD"
+    )
+    negative.save!(validate: false)
+
+    top = @statement.top_holdings(limit: 5)
+
+    assert_equal [ "AAPL" ], top.map(&:ticker)
+    assert_in_delta 100.0, top.first.weight, 0.01
+  end
+
+  test "top_holdings ignores a negative row sharing a security with a good one" do
+    # current_holdings is DISTINCT ON (account_id, security_id), so one security
+    # held in two accounts yields two rows. A negative row in one account must
+    # not net against the good row in the other before the value is taken.
+    ira = create_investment_account(balance: 1000, cash_balance: 0, currency: "USD")
+    taxable = create_investment_account(balance: 0, cash_balance: 0, currency: "USD")
+    security = Security.create!(ticker: "AAPL", name: "Apple")
+
+    Holding.create!(
+      account: ira, security: security, date: Date.current,
+      qty: 5, price: 200, amount: 1000, currency: "USD"
+    )
+
+    negative = Holding.new(
+      account: taxable, security: security, date: Date.current,
+      qty: 2, price: 250, amount: -500, currency: "USD"
+    )
+    negative.save!(validate: false)
+
+    # Trades give both rows a cost basis, so combined_holding_trend actually has
+    # something to combine — without them Holding#trend is nil and the trend
+    # half of the filtering would go unexercised.
+    create_trade_for(account: ira, security: security, qty: 5, price: 200)
+    create_trade_for(account: taxable, security: security, qty: 2, price: 250)
+
+    top = @statement.top_holdings(limit: 5)
+
+    assert_equal [ "AAPL" ], top.map(&:ticker)
+    assert_equal Money.new(1000, "USD"), top.first.amount_money
+    assert_in_delta 100.0, top.first.weight, 0.01
+
+    # The bad row must not reach the trend either: netting it in would give
+    # current 500 (1000 + -500) against previous 1500.
+    assert_equal Money.new(1000, "USD"), top.first.trend.current
+    assert_equal Money.new(1000, "USD"), top.first.trend.previous
+  end
+
   test "top_holdings computes trends only for the selected limit" do
     large = create_investment_account(balance: 5000, cash_balance: 0)
     small = create_investment_account(balance: 1000, cash_balance: 0)
@@ -262,48 +309,9 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_in_delta 100.0, allocation.sum(&:weight), 0.01
   end
 
-  test "a holding with a negative value cannot push another security's weight over 100" do
-    # Holding validates amount >= 0, but Holding::Materializer writes through
-    # upsert_all, which skips validations, so an over-sell can land a negative
-    # row. Written the same way here.
-    account = create_investment_account(balance: 0, cash_balance: 0, currency: "USD")
-    good = Security.create!(ticker: "GOOD", name: "Good")
-    bad = Security.create!(ticker: "BAD", name: "Bad")
-    Holding.create!(account: account, security: good, date: Date.current, qty: 10, price: 100, amount: 1000, currency: "USD")
-    Holding.insert_all([ {
-      account_id: account.id, security_id: bad.id, date: Date.current,
-      qty: -5, price: 100, amount: -500, currency: "USD",
-      created_at: Time.current, updated_at: Time.current
-    } ])
-
-    top = @statement.top_holdings(limit: 5)
-
-    assert_equal %w[GOOD], top.map(&:ticker), "the corrupt row is left out, not listed at a negative weight"
-    assert_in_delta 100.0, top.first.weight, 0.01
-    assert_operator top.map(&:weight).max, :<=, 100.0
-    assert_in_delta 100.0, @statement.allocation.sum(&:weight), 0.01
-  end
-
-  test "weights never exceed 100 when cash is negative" do
-    # A margin balance or an unsettled buy makes cash negative, so the
-    # portfolio value (960) is below the holdings total (1000). Dividing by
-    # portfolio value would report the single holding at 104.17%.
-    account = create_investment_account(balance: 960, cash_balance: -40, currency: "USD")
-    security = Security.create!(ticker: "VOO", name: "Vanguard S&P 500")
-
-    Holding.create!(
-      account: account, security: security, date: Date.current,
-      qty: 5, price: 200, amount: 1000, currency: "USD"
-    )
-
-    top = @statement.top_holdings(limit: 5)
-    allocation = @statement.allocation
-
-    assert_in_delta 100.0, top.first.weight, 0.01
-    assert_equal 1, allocation.size, "negative cash must not produce a cash row"
-    assert_in_delta 100.0, allocation.first.weight, 0.01
-  end
-
+  # The latent bug behind the divergence: the two methods used different
+  # denominators, so one security could report two percentages. Nothing renders
+  # allocation today, so this guards whoever wires it up.
   test "top_holdings and allocation report the same weight for a security" do
     account = create_investment_account(balance: 10_000, cash_balance: 4000, currency: "USD")
     security = Security.create!(ticker: "VOO", name: "Vanguard S&P 500")
@@ -341,52 +349,52 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_in_delta 100.0, allocation.first.weight, 0.01
   end
 
-  test "rolls up the same security held in a foreign-currency account in family currency" do
-    usd_account = create_investment_account(balance: 2000, currency: "USD")
-    eur_account = create_investment_account(balance: 1000, currency: "EUR")
-    security = Security.create!(ticker: "AAPL", name: "Apple")
+  # A margin balance or an unsettled buy puts portfolio value (960) below the
+  # holdings (1000): the residual is negative, so there is no cash row.
+  test "allocation shows no cash row when cash is negative" do
+    account = create_investment_account(balance: 960, cash_balance: -40, currency: "USD")
+    security = Security.create!(ticker: "VOO", name: "Vanguard S&P 500")
+    Holding.create!(account: account, security: security, date: Date.current, qty: 5, price: 200, amount: 1000, currency: "USD")
 
-    Holding.create!(
-      account: usd_account, security: security, date: Date.current,
-      qty: 10, price: 200, amount: 2000, currency: "USD"
-    )
-    Holding.create!(
-      account: eur_account, security: security, date: Date.current,
-      qty: 5, price: 200, amount: 1000, currency: "EUR"
-    )
+    allocation = @statement.allocation
+
+    assert_equal %w[VOO], allocation.map(&:ticker), "negative cash must not produce a cash row"
+    assert_in_delta 100.0, allocation.first.weight, 0.01
+  end
+
+  # A portfolio of cash alone is all cash, as every other grouping reports it,
+  # rather than an empty allocation.
+  test "allocation of a portfolio holding only cash is one cash row" do
+    create_investment_account(balance: 2000, cash_balance: 2000, currency: "USD")
+
+    allocation = @statement.allocation
+
+    assert_equal [ [ "CASH", Money.new(2000, "USD"), BigDecimal("100") ] ], allocation.map { |row| [ row.ticker, row.amount, row.weight ] }
+    assert_equal @statement.allocation_by("asset_class").map(&:amount), allocation.map(&:amount)
+  end
+
+  # Characterisation: every field the dashboard's investment summary, the
+  # Reports investment section and the printed report read from a top_holdings
+  # row, on a portfolio with account cash and one security in two accounts and
+  # two currencies. Allocation's own cash row must leave all of it unchanged.
+  test "top_holdings reports the same rows to its callers whatever allocation adds" do
+    usd = create_investment_account(balance: 3000, cash_balance: 1000, currency: "USD")
+    eur = create_investment_account(balance: 1000, cash_balance: 0, currency: "EUR")
     ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: Date.current, rate: 1.1)
+    voo = Security.create!(ticker: "VOO", name: "Vanguard S&P 500")
+    nameless = Security.create!(ticker: "NONAME")
+    Holding.create!(account: usd, security: voo, date: Date.current, qty: 5, price: 200, amount: 1000, currency: "USD")
+    Holding.create!(account: eur, security: voo, date: Date.current, qty: 5, price: 200, amount: 1000, currency: "EUR")
+    Holding.create!(account: usd, security: nameless, date: Date.current, qty: 10, price: 100, amount: 1000, currency: "USD")
 
     top = @statement.top_holdings(limit: 5)
 
-    assert_equal 1, top.size
-    # 2000 USD + 1000 EUR * 1.1
-    assert_equal Money.new(3100, "USD"), top.first.amount_money
-    assert_in_delta 100.0, top.first.weight, 0.01
-  end
-
-  test "a holding in an account shared without include_in_finances is not rolled in" do
-    shared_user = users(:new_email)
-    owned = create_investment_account(balance: 1000, currency: "USD")
-    shared_excluded = create_investment_account(balance: 1000, currency: "USD")
-    owned.update!(owner: shared_user)
-    shared_excluded.share_with!(shared_user, permission: "read_only", include_in_finances: false)
-    security = Security.create!(ticker: "AAPL", name: "Apple")
-
-    Holding.create!(
-      account: owned, security: security, date: Date.current,
-      qty: 5, price: 200, amount: 1000, currency: "USD"
-    )
-    Holding.create!(
-      account: shared_excluded, security: security, date: Date.current,
-      qty: 5, price: 200, amount: 1000, currency: "USD"
-    )
-
-    statement = InvestmentStatement.new(@family, user: shared_user)
-    top = statement.top_holdings(limit: 5)
-
-    assert_equal 1, top.size
-    assert_equal Money.new(1000, "USD"), top.first.amount_money,
-      "the excluded shared account's holding must not be summed into the user's row"
+    # Portfolio 3000 + 1100 = 4100. VOO 1000 + 1100 = 2100 (51.22%); NONAME 1000 (24.39%).
+    assert_equal [ [ voo, "VOO", "Vanguard S&P 500", Money.new(2100, "USD"), BigDecimal("51.22") ],
+                   [ nameless, "NONAME", "NONAME", Money.new(1000, "USD"), BigDecimal("24.39") ] ],
+                 top.map { |row| [ row.security, row.ticker, row.name, row.amount_money, row.weight ] }
+    assert_equal top.map(&:weight), @statement.allocation.first(2).map(&:weight),
+                 "allocation's security rows carry the weights top_holdings reports"
   end
 
   test "allocation weights sum to 100% with mixed currencies" do
@@ -479,134 +487,108 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_in_delta 3980, trend.previous.amount, 0.001
   end
 
-  # ------------------------------------------- R13: no conversion at parity
+  # ------------------------------ period return: unconvertible accounts
 
-  # The defect this replaces. A EUR balance with no EUR->USD rate was counted
-  # as though 1 EUR were 1 USD, so the KPI reported a number that was part
-  # accurate and part nonsense, with nothing saying so.
-  test "an account whose currency has no rate at all is left out, not converted at parity" do
+  # ExchangeRate.rate_sql leaves an unconvertible row out on its own, but row
+  # by row. The two legs read different rows, so an account is left out of
+  # both or neither, and the count says how many were left out.
+  test "an account whose in-period rows have no rate is left out of both legs" do
     period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
     usd = create_investment_account(balance: 10_500)
-    eur = create_investment_account(balance: 5000, currency: "EUR")
-
-    [ [ usd, "USD" ], [ eur, "EUR" ] ].each do |account, currency|
-      account.balances.create!(date: period.date_range.begin - 1.day, balance: 10_000,
-                               currency: currency, start_non_cash_balance: 10_000, net_market_flows: 0)
-      account.balances.create!(date: period.date_range.end, balance: 10_000,
-                               currency: currency, start_non_cash_balance: 10_000, net_market_flows: 500)
-    end
-    # No EUR->USD rate anywhere.
+    switched = create_investment_account(balance: 5000)
+    usd.balances.create!(date: period.date_range.begin - 1.day, balance: 10_000,
+                         currency: "USD", start_non_cash_balance: 10_000, net_market_flows: 0)
+    usd.balances.create!(date: period.date_range.end, balance: 10_500,
+                         currency: "USD", start_non_cash_balance: 10_000, net_market_flows: 500)
+    # Start value in the family currency, flows after a switch to a currency
+    # with no rate anywhere.
+    switched.balances.create!(date: period.date_range.begin - 1.day, balance: 4000,
+                              currency: "USD", start_non_cash_balance: 4000, net_market_flows: 0)
+    switched.balances.create!(date: period.date_range.end, balance: 4000,
+                              currency: "EUR", start_non_cash_balance: 4000, net_market_flows: 300)
 
     trend = @statement.period_return_trend(period: period)
 
-    assert_equal 10_000, trend.previous.amount, "the EUR start value was converted at parity"
-    assert_equal 10_500, trend.current.amount, "the EUR flows were converted at parity"
+    assert_equal 10_000, trend.previous.amount, "the start value stayed while its flows were dropped"
+    assert_equal 10_500, trend.current.amount
     assert_equal 1, @statement.period_return_unconvertible_count(period: period)
   end
 
-  # Why the account is dropped whole rather than leaving the SQL to return NULL
-  # per row. The two legs select different rows: the flows leg takes every row
-  # in the period, the start-value leg takes the last row BEFORE it. An account
-  # that changed currency has an anchor that converts and in-period rows that
-  # do not, so row-level NULL would count its start value and silently discard
-  # the flows measured against it -- understating the return with no disclosure.
-  test "an account whose rows are only partly convertible is dropped whole" do
+  test "an account whose start value has no rate is left out of both legs" do
     period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
-    account = create_investment_account(balance: 5000)
-    # Anchor in the family currency: converts on its own.
-    account.balances.create!(date: period.date_range.begin - 1.day, balance: 4000,
-                             currency: "USD", start_non_cash_balance: 4000, net_market_flows: 0)
-    # In-period rows after a currency change, with no rate anywhere.
-    account.balances.create!(date: period.date_range.end, balance: 4000,
-                             currency: "EUR", start_non_cash_balance: 4000, net_market_flows: 300)
+    usd = create_investment_account(balance: 10_500)
+    switched = create_investment_account(balance: 5000)
+    usd.balances.create!(date: period.date_range.begin - 1.day, balance: 10_000,
+                         currency: "USD", start_non_cash_balance: 10_000, net_market_flows: 0)
+    usd.balances.create!(date: period.date_range.end, balance: 10_500,
+                         currency: "USD", start_non_cash_balance: 10_000, net_market_flows: 500)
+    switched.balances.create!(date: period.date_range.begin - 1.day, balance: 4000,
+                              currency: "EUR", start_non_cash_balance: 4000, net_market_flows: 0)
+    switched.balances.create!(date: period.date_range.end, balance: 4000,
+                              currency: "USD", start_non_cash_balance: 4000, net_market_flows: 300)
 
-    assert_equal 1, @statement.period_return_unconvertible_count(period: period),
-                 "the account was not recognised as partly unconvertible"
-    assert_nil @statement.period_return_trend(period: period),
-               "its start value was counted while its flows were discarded"
+    trend = @statement.period_return_trend(period: period)
+
+    assert_equal 10_000, trend.previous.amount
+    assert_equal 10_500, trend.current.amount, "the flows stayed while their start value was dropped"
+    assert_equal 1, @statement.period_return_unconvertible_count(period: period)
   end
 
-  test "an account whose currency has a rate is converted with it" do
+  test "an account whose currency has no rate at all is counted as left out" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
+    usd = create_investment_account(balance: 10_500)
+    eur = create_investment_account(balance: 5000, currency: "EUR")
+    [ [ usd, "USD" ], [ eur, "EUR" ] ].each do |account, currency|
+      account.balances.create!(date: period.date_range.begin - 1.day, balance: 10_000,
+                               currency: currency, start_non_cash_balance: 10_000, net_market_flows: 0)
+      account.balances.create!(date: period.date_range.end, balance: 10_500,
+                               currency: currency, start_non_cash_balance: 10_000, net_market_flows: 500)
+    end
+    # A rate from EUR to another currency does not convert it into USD.
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "AUD", date: period.date_range.begin, rate: 9)
+
+    trend = @statement.period_return_trend(period: period)
+
+    assert_equal 10_000, trend.previous.amount
+    assert_equal 10_500, trend.current.amount
+    assert_equal 1, @statement.period_return_unconvertible_count(period: period)
+  end
+
+  test "an account whose currency has a rate is converted and not counted" do
     period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
     eur = create_investment_account(balance: 5000, currency: "EUR")
     eur.balances.create!(date: period.date_range.begin - 1.day, balance: 1000,
                          currency: "EUR", start_non_cash_balance: 1000, net_market_flows: 0)
-    eur.balances.create!(date: period.date_range.end, balance: 1000,
+    eur.balances.create!(date: period.date_range.end, balance: 1100,
                          currency: "EUR", start_non_cash_balance: 1000, net_market_flows: 100)
-    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: period.date_range.begin, rate: 2)
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: period.date_range.begin - 30, rate: 2)
 
     trend = @statement.period_return_trend(period: period)
 
-    assert_equal 2000, trend.previous.amount, "1000 EUR at 2.0 is 2000 USD"
+    assert trend, "the account was left out although its currency has a rate"
+    assert_equal 2000, trend.previous.amount
     assert_equal 2200, trend.current.amount
     assert_equal 0, @statement.period_return_unconvertible_count(period: period)
   end
 
-  # The lookup carries forward, so a weekend or a holiday with no rate row of
-  # its own does not suppress an account.
-  test "a rate from before the date is carried forward rather than suppressing the account" do
+  # Only the rows the two legs read decide it: an older row in a currency
+  # with no rate changes nothing in this period's figure.
+  test "an unconvertible row before the start value does not leave the account out" do
     period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
-    eur = create_investment_account(balance: 5000, currency: "EUR")
-    eur.balances.create!(date: period.date_range.begin - 1.day, balance: 1000,
-                         currency: "EUR", start_non_cash_balance: 1000, net_market_flows: 0)
-    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: period.date_range.begin - 30, rate: 2)
-
-    assert_equal 0, @statement.period_return_unconvertible_count(period: period)
-    assert_equal 2000, @statement.period_return_trend(period: period).previous.amount
-  end
-
-  # And backward, matching Portfolio::DailyReturns rather than inventing a
-  # stricter rule: a pair whose only rate is later still resolves.
-  test "a rate that exists only after the date is used rather than withheld" do
-    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
-    eur = create_investment_account(balance: 5000, currency: "EUR")
-    eur.balances.create!(date: period.date_range.begin - 1.day, balance: 1000,
-                         currency: "EUR", start_non_cash_balance: 1000, net_market_flows: 0)
-    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: Date.current + 5, rate: 3)
-
-    assert_equal 0, @statement.period_return_unconvertible_count(period: period)
-    assert_equal 3000, @statement.period_return_trend(period: period).previous.amount
-  end
-
-  # The SQL pattern R13 names, so it cannot come back by a different route.
-  #
-  # Scoped to the SQL conversions deliberately, and the scope is worth stating:
-  # this model ALSO converts at parity in Ruby, at
-  # `convert_to_family_currency` -> `exchange_rates[from_currency] || 1`, which
-  # reads the `ExchangeRate.rates_for` batch helper -- documented as
-  # "defaulting to 1 when unavailable" and shared with the balance sheet and
-  # `Accountable`. That is a wider defect than this fix, tracked by #167, and
-  # this test does not claim to cover it.
-  # The behavioural half of the guard below. The regex catches one spelling;
-  # this catches the effect however it is spelled -- `1::numeric`, a CASE with
-  # an ELSE 1, different whitespace. If a parity default returns in any form,
-  # the unconvertible account stops being excluded and this fails.
-  test "an unconvertible account is excluded however a parity default might be spelled" do
-    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
-    usd = create_investment_account(balance: 10_500)
-    eur = create_investment_account(balance: 5000, currency: "EUR")
-
-    [ [ usd, "USD" ], [ eur, "EUR" ] ].each do |account, currency|
-      account.balances.create!(date: period.date_range.begin - 1.day, balance: 10_000,
-                               currency: currency, start_non_cash_balance: 10_000, net_market_flows: 0)
-    end
+    account = create_investment_account(balance: 10_500)
+    account.balances.create!(date: period.date_range.begin - 60.days, balance: 3000,
+                             currency: "EUR", start_non_cash_balance: 3000, net_market_flows: 0)
+    account.balances.create!(date: period.date_range.begin - 1.day, balance: 10_000,
+                             currency: "USD", start_non_cash_balance: 10_000, net_market_flows: 0)
+    account.balances.create!(date: period.date_range.end, balance: 10_500,
+                             currency: "USD", start_non_cash_balance: 10_000, net_market_flows: 500)
 
     trend = @statement.period_return_trend(period: period)
 
-    assert_equal 10_000, trend.previous.amount,
-                 "the EUR account contributed, so something converted it without a rate"
-    assert_equal 1, @statement.period_return_unconvertible_count(period: period)
-  end
-
-  # Holding.preload_avg_costs is this model's average-cost SQL, moved, so
-  # the guard reads it where it now lives as well as where it was.
-  test "no COALESCE parity conversion survives in this model's SQL" do
-    %w[app/models/investment_statement.rb app/models/holding.rb].each do |path|
-      source = File.read(Rails.root.join(path))
-
-      assert_nil source[/COALESCE\(\s*\w+\.rate\s*,\s*1\s*\)/],
-                 "a COALESCE(<alias>.rate, 1) parity conversion is back in #{path}"
-    end
+    assert trend, "the account was left out for a row neither leg reads"
+    assert_equal 10_000, trend.previous.amount
+    assert_equal 10_500, trend.current.amount
+    assert_equal 0, @statement.period_return_unconvertible_count(period: period)
   end
 
   test "period_return_trend returns nil when no balance data in period" do
@@ -625,6 +607,520 @@ class InvestmentStatementTest < ActiveSupport::TestCase
       net_market_flows: 200
     )
     assert_nil @statement.period_return_trend(period: period)
+  end
+
+  # A held for years; B's history starts on 10 March with positions it already
+  # held, which its first row books as 5,000 of market. They arrived, so the
+  # period return is A's 200 and B's later 100, not 5,300.
+  test "period_return_trend does not count an arriving account's opening positions as a return" do
+    _held, arriving = opening_positions_accounts
+
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 5_000, currency: "USD", net_market_flows: 5_000)
+    arriving.balances.create!(date: Date.new(2026, 3, 28), balance: 5_100, currency: "USD",
+                              start_non_cash_balance: 5_000, net_market_flows: 100)
+
+    trend = @statement.period_return_trend(period: opening_positions_period)
+
+    assert_equal 10_000, trend.previous.amount
+    assert_equal 10_300, trend.current.amount
+  end
+
+  # B opens holding 500 units it did not buy that day, buys 1 at 100 and closes
+  # at 110: 501 x 110 = 55,110, booked as 55,010 of market. The 500 held at the
+  # open arrived; the bought unit's 10 is a return.
+  test "period_return_trend keeps the gain on units bought beside an arriving account's opening positions" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    create_portfolio_trade(account: arriving, security: security, qty: 1, price: 100, date: Date.new(2026, 3, 10))
+    arriving.holdings.create!(security: security, date: Date.new(2026, 3, 10), qty: 501, price: 110,
+                              amount: 55_110, currency: "USD")
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 55_110, currency: "USD",
+                              start_cash_balance: 100, cash_outflows: 100, non_cash_inflows: 100,
+                              net_market_flows: 55_010)
+
+    trend = @statement.period_return_trend(period: opening_positions_period)
+
+    assert_equal 10_210, trend.current.amount
+  end
+
+  # B opens holding 10 units, sells 4 at 100 and closes at 100: 600 held and
+  # 400 sold, booked as 1,000 of market. All 10 were held at the open.
+  test "period_return_trend does not count an arriving account's opening positions as a return beside a sale" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    create_portfolio_trade(account: arriving, security: security, qty: -4, price: 100, date: Date.new(2026, 3, 10))
+    arriving.holdings.create!(security: security, date: Date.new(2026, 3, 10), qty: 6, price: 100,
+                              amount: 600, currency: "USD")
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 1_000, currency: "USD",
+                              cash_inflows: 400, non_cash_outflows: 400, net_market_flows: 1_000)
+
+    trend = @statement.period_return_trend(period: opening_positions_period)
+
+    assert_equal 10_200, trend.current.amount
+  end
+
+  # A sale of a whole opening position leaves no holdings row, so the sold
+  # units are valued at the trade's own price: 10 held, all sold at 100.
+  test "period_return_trend does not count the sale of a whole opening position as a return" do
+    _held, arriving = opening_positions_accounts
+    create_portfolio_trade(account: arriving, qty: -10, price: 100, date: Date.new(2026, 3, 10))
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 1_000, currency: "USD",
+                              cash_inflows: 1_000, non_cash_outflows: 1_000, net_market_flows: 1_000)
+
+    trend = @statement.period_return_trend(period: opening_positions_period)
+
+    assert_equal 10_200, trend.current.amount
+  end
+
+  # A buy with no holdings row is in neither the close's holdings nor the
+  # traded units: the 500 held at the open arrive whole, and the unpriced
+  # unit's 100 is the balance's loss.
+  test "period_return_trend leaves the opening positions whole beside a buy with no holdings row" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    create_portfolio_trade(account: arriving, qty: 1, price: 100, date: Date.new(2026, 3, 10))
+    arriving.holdings.create!(security: security, date: Date.new(2026, 3, 10), qty: 500, price: 110,
+                              amount: 55_000, currency: "USD")
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 55_000, currency: "USD",
+                              start_cash_balance: 100, cash_outflows: 100, non_cash_inflows: 100,
+                              net_market_flows: 54_900)
+
+    trend = @statement.period_return_trend(period: opening_positions_period)
+
+    assert_equal 10_100, trend.current.amount
+  end
+
+  # A round trip with no holdings row left: nothing was held at the open, so
+  # the 100 it made is a return.
+  test "period_return_trend counts a round trip with no holdings row on a first row as a return" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    create_portfolio_trade(account: arriving, security: security, qty: 10, price: 100, date: Date.new(2026, 3, 10))
+    create_portfolio_trade(account: arriving, security: security, qty: -10, price: 110, date: Date.new(2026, 3, 10))
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 1_100, currency: "USD",
+                              start_cash_balance: 1_000, cash_inflows: 1_100, cash_outflows: 1_000,
+                              non_cash_inflows: 1_000, non_cash_outflows: 1_100, net_market_flows: 100)
+
+    assert_equal 10_300, @statement.period_return_trend(period: opening_positions_period).current.amount
+  end
+
+  # 10 held at the open, 5 bought at 100, all 15 sold at 110: the 10 held
+  # arrive at the sale price, and the bought units' 50 is a return.
+  test "period_return_trend opens only the net units sold with no holdings row on a first row" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    create_portfolio_trade(account: arriving, security: security, qty: 5, price: 100, date: Date.new(2026, 3, 10))
+    create_portfolio_trade(account: arriving, security: security, qty: -15, price: 110, date: Date.new(2026, 3, 10))
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 1_650, currency: "USD",
+                              start_cash_balance: 500, cash_inflows: 1_650, cash_outflows: 500,
+                              non_cash_inflows: 500, non_cash_outflows: 1_650, net_market_flows: 1_150)
+
+    assert_equal 10_250, @statement.period_return_trend(period: opening_positions_period).current.amount
+  end
+
+  # More bought than sold with no holdings row: nothing was sold on net, so
+  # nothing opens and the balance's -450 stands.
+  test "period_return_trend opens nothing for a sale beside a larger buy with no holdings row" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    create_portfolio_trade(account: arriving, security: security, qty: 10, price: 100, date: Date.new(2026, 3, 10))
+    create_portfolio_trade(account: arriving, security: security, qty: -5, price: 110, date: Date.new(2026, 3, 10))
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 550, currency: "USD",
+                              start_cash_balance: 1_000, cash_inflows: 550, cash_outflows: 1_000,
+                              non_cash_inflows: 1_000, non_cash_outflows: 550, net_market_flows: -450)
+
+    assert_equal 9_750, @statement.period_return_trend(period: opening_positions_period).current.amount
+  end
+
+  # A sale nets only against its own security: the 10 held and sold arrive
+  # beside another security's buy with no holdings row, whose 1,000 is a loss.
+  test "period_return_trend nets a sale with no holdings row against its own security only" do
+    _held, arriving = opening_positions_accounts
+    create_portfolio_trade(account: arriving, qty: -10, price: 100, date: Date.new(2026, 3, 10))
+    create_portfolio_trade(account: arriving, qty: 10, price: 100, date: Date.new(2026, 3, 10))
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 1_000, currency: "USD",
+                              start_cash_balance: 1_000, cash_inflows: 1_000, cash_outflows: 1_000,
+                              non_cash_inflows: 1_000, non_cash_outflows: 1_000, net_market_flows: 0)
+
+    assert_equal 9_200, @statement.period_return_trend(period: opening_positions_period).current.amount
+  end
+
+  # A sale with no holdings row is valued in its own currency at the rate the
+  # trade carries, as the balance converted it, so a currency with no stored
+  # rate does not leave the account out.
+  test "period_return_trend values a sale with no holdings row at the trade's own exchange rate" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    arriving.entries.create!(
+      name: "Sell", date: Date.new(2026, 3, 10), amount: -1_000, currency: "EUR",
+      entryable: Trade.new(security: security, qty: -10, price: 100, currency: "EUR",
+                           investment_activity_label: "Sell", extra: { "exchange_rate" => 2 })
+    )
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 2_000, currency: "USD",
+                              cash_inflows: 2_000, non_cash_outflows: 2_000, net_market_flows: 2_000)
+
+    trend = @statement.period_return_trend(period: opening_positions_period)
+
+    assert_equal 0, @statement.period_return_unconvertible_count(period: opening_positions_period)
+    assert_equal 10_200, trend.current.amount
+  end
+
+  # A rate stored on a trade in the account's own currency is not applied.
+  test "period_return_trend ignores an exchange rate on a sale in the account's currency" do
+    _held, arriving = opening_positions_accounts
+    arriving.entries.create!(
+      name: "Sell", date: Date.new(2026, 3, 10), amount: -1_000, currency: "USD",
+      entryable: Trade.new(security: create_portfolio_security, qty: -10, price: 100, currency: "USD",
+                           investment_activity_label: "Sell", extra: { "exchange_rate" => 2 })
+    )
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 1_000, currency: "USD",
+                              cash_inflows: 1_000, non_cash_outflows: 1_000, net_market_flows: 1_000)
+
+    assert_equal 10_200, @statement.period_return_trend(period: opening_positions_period).current.amount
+  end
+
+  # A stored rate that is not positive is not used, so the sale needs a rate
+  # from the table like any other.
+  test "period_return_trend does not apply a non-positive exchange rate on a sale" do
+    _held, arriving = opening_positions_accounts
+    entry = arriving.entries.create!(
+      name: "Sell", date: Date.new(2026, 3, 10), amount: -1_000, currency: "EUR",
+      entryable: Trade.new(security: create_portfolio_security, qty: -10, price: 100, currency: "EUR",
+                           investment_activity_label: "Sell")
+    )
+    entry.entryable.update_column(:extra, { "exchange_rate" => 0 })
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 0, currency: "USD")
+
+    assert_equal 1, @statement.period_return_unconvertible_count(period: opening_positions_period)
+  end
+
+  # A sale with no holdings row converts from the entry's currency, as the
+  # balance converted it, even where an edit left the trade's currency behind.
+  test "period_return_trend converts a sale with no holdings row from the entry's currency" do
+    _held, arriving = opening_positions_accounts
+    arriving.entries.create!(
+      name: "Sell", date: Date.new(2026, 3, 10), amount: -1_000, currency: "EUR",
+      entryable: Trade.new(security: create_portfolio_security, qty: -10, price: 100, currency: "USD",
+                           investment_activity_label: "Sell")
+    )
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 0, currency: "USD")
+
+    assert_equal 1, @statement.period_return_unconvertible_count(period: opening_positions_period)
+  end
+
+  # The two readers of a first-row sale with no holdings row decide alike
+  # whether it converts: Portfolio::DailyReturns marks the opening's
+  # contribution short, and period_return_trend leaves the account out.
+  test "period_return_trend and the daily returns agree on whether a sale with no holdings row converts" do
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: Date.new(2026, 3, 1), rate: 3)
+    cases = {
+      "entry EUR, trade USD, no rate" => [ { entry: "EUR", trade: "USD", rate: nil, table: false }, true ],
+      "a stored rate written as the string 2" => [ { entry: "EUR", trade: "EUR", rate: "2", table: false }, false ],
+      "a stored rate of 0 beside a table rate" => [ { entry: "EUR", trade: "EUR", rate: 0, table: true }, true ]
+    }
+
+    cases.each do |name, (shape, unconvertible)|
+      ExchangeRate.where(from_currency: "EUR", to_currency: "USD").delete_all unless shape[:table]
+      ExchangeRate.find_or_create_by!(from_currency: "EUR", to_currency: "USD", date: Date.new(2026, 3, 1)) { |r| r.rate = 3 } if shape[:table]
+      account = create_investment_account(balance: 0)
+      entry = account.entries.create!(
+        name: "Sell", date: Date.new(2026, 3, 10), amount: -1_000, currency: shape[:entry],
+        entryable: Trade.new(security: create_portfolio_security, qty: -10, price: 100, currency: shape[:trade],
+                             investment_activity_label: "Sell")
+      )
+      entry.entryable.update_column(:extra, { "exchange_rate" => shape[:rate] }) unless shape[:rate].nil?
+      account.balances.create!(date: Date.new(2026, 3, 10), balance: 2_000, currency: "USD",
+                               cash_inflows: 2_000, non_cash_outflows: 2_000, net_market_flows: 2_000)
+
+      statement = InvestmentStatement.new(@family, user: nil)
+      left_out = statement.send(:period_return_unconvertible_account_ids, opening_positions_period).include?(account.id)
+      daily = Portfolio::DailyReturns.new(account_ids: [ account.id ], currency: "USD", period: opening_positions_period)
+      short = daily.rows.find { |row| row.date == Date.new(2026, 3, 10) }.contribution_rate_missing
+
+      assert_equal unconvertible, left_out, "period_return_trend, #{name}"
+      assert_equal unconvertible, short, "daily returns, #{name}"
+      account.destroy!
+    end
+  end
+
+  # A first-row sale with no holdings row or stored rate converts at a table
+  # rate the balance could have used: on its date or up to
+  # NEAREST_RATE_LOOKBACK_DAYS before, never later. Outside that the balance
+  # dropped it, so both readers leave the opening unknown.
+  test "period_return_trend and the daily returns convert a sale with no holdings row within the lookback only" do
+    cases = {
+      "a rate 3 days before" => [ Date.new(2026, 3, 7), false ],
+      "a rate 10 days before" => [ Date.new(2026, 2, 28), true ],
+      "a rate only after" => [ Date.new(2026, 3, 12), true ]
+    }
+
+    cases.each do |name, (rate_date, unconvertible)|
+      ExchangeRate.where(from_currency: "EUR", to_currency: "USD").delete_all
+      ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: rate_date, rate: 2)
+      account = create_investment_account(balance: 0)
+      account.entries.create!(
+        name: "Sell", date: Date.new(2026, 3, 10), amount: -1_000, currency: "EUR",
+        entryable: Trade.new(security: create_portfolio_security, qty: -10, price: 100, currency: "EUR",
+                             investment_activity_label: "Sell")
+      )
+      account.balances.create!(date: Date.new(2026, 3, 10), balance: 2_000, currency: "USD",
+                               cash_inflows: 2_000, non_cash_outflows: 2_000, net_market_flows: 2_000)
+
+      statement = InvestmentStatement.new(@family, user: nil)
+      left_out = statement.send(:period_return_unconvertible_account_ids, opening_positions_period).include?(account.id)
+      daily = Portfolio::DailyReturns.new(account_ids: [ account.id ], currency: "USD", period: opening_positions_period)
+      short = daily.rows.find { |row| row.date == Date.new(2026, 3, 10) }.contribution_rate_missing
+
+      assert_equal unconvertible, left_out, "period_return_trend, #{name}"
+      assert_equal unconvertible, short, "daily returns, #{name}"
+      account.destroy!
+    end
+  end
+
+  # A unit priced at zero is worth nothing at any rate.
+  test "period_return_trend keeps an account whose first-row traded units are worth nothing" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    create_portfolio_trade(account: arriving, security: security, qty: 5, price: 0, label: "Transfer", date: Date.new(2026, 3, 10))
+    arriving.holdings.create!(security: security, date: Date.new(2026, 3, 10), qty: 5, price: 0,
+                              amount: 0, currency: "EUR")
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 0, currency: "USD")
+
+    assert_equal 0, @statement.period_return_unconvertible_count(period: opening_positions_period)
+    assert_equal 0, @statement.period_return_unpriced_count(period: opening_positions_period)
+  end
+
+  # B opens holding 10 units, sells 5 at 110 and journals 5 out at price 0,
+  # leaving the row Holding::ForwardCalculator writes when the journal's zero
+  # is the day's only price: qty 0 at 0. What B opened holding is unknown, so
+  # B is left out and counted, and A's 200 stands alone.
+  test "period_return_trend leaves out an account whose first row journals out units at a zero-priced holding" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    create_portfolio_trade(account: arriving, security: security, qty: -5, price: 110, date: Date.new(2026, 3, 10))
+    create_portfolio_trade(account: arriving, security: security, qty: -5, price: 0, label: "Transfer", date: Date.new(2026, 3, 10))
+    arriving.holdings.create!(security: security, date: Date.new(2026, 3, 10), qty: 0, price: 0, amount: 0, currency: "USD")
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 550, currency: "USD",
+                              cash_inflows: 550, non_cash_outflows: 550, net_market_flows: 550)
+
+    assert_equal 10_200, @statement.period_return_trend(period: opening_positions_period).current.amount
+    assert_equal 1, @statement.period_return_unpriced_count(period: opening_positions_period)
+    assert_equal 0, @statement.period_return_unconvertible_count(period: opening_positions_period)
+  end
+
+  # As above with no holdings row left, beside a buy of another security that
+  # gains 50. B is left out, so its 50 is not counted and A's 200 stands alone.
+  test "period_return_trend leaves out an account whose first row journals out unpriced units with no holdings row" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    bought = create_portfolio_security
+    create_portfolio_trade(account: arriving, security: security, qty: -5, price: 110, date: Date.new(2026, 3, 10))
+    create_portfolio_trade(account: arriving, security: security, qty: -5, price: 0, label: "Transfer", date: Date.new(2026, 3, 10))
+    create_portfolio_trade(account: arriving, security: bought, qty: 10, price: 100, date: Date.new(2026, 3, 10))
+    arriving.holdings.create!(security: bought, date: Date.new(2026, 3, 10), qty: 10, price: 105, amount: 1_050, currency: "USD")
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 1_600, currency: "USD",
+                              start_cash_balance: 1_000, cash_inflows: 550, cash_outflows: 1_000,
+                              non_cash_inflows: 1_000, non_cash_outflows: 550, net_market_flows: 600)
+
+    assert_equal 10_200, @statement.period_return_trend(period: opening_positions_period).current.amount
+    assert_equal 1, @statement.period_return_unpriced_count(period: opening_positions_period)
+    assert_equal 0, @statement.period_return_unconvertible_count(period: opening_positions_period)
+  end
+
+  # A journal out priced on the trade, on a holdings row priced at 0: the row's
+  # zero values it, not the trade's price, so what B opened holding is unknown.
+  test "period_return_trend leaves out an account whose first row journals out priced units at a zero-priced holding" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    create_portfolio_trade(account: arriving, security: security, qty: -5, price: 110, date: Date.new(2026, 3, 10))
+    arriving.entries.create!(
+      name: "Journal", date: Date.new(2026, 3, 10), amount: 0, currency: "USD",
+      entryable: Trade.new(security: security, qty: -5, price: 110, currency: "USD", investment_activity_label: "Transfer")
+    )
+    arriving.holdings.create!(security: security, date: Date.new(2026, 3, 10), qty: 0, price: 0, amount: 0, currency: "USD")
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 550, currency: "USD",
+                              cash_inflows: 550, non_cash_outflows: 550, net_market_flows: 550)
+
+    assert_equal 10_200, @statement.period_return_trend(period: opening_positions_period).current.amount
+    assert_equal 1, @statement.period_return_unpriced_count(period: opening_positions_period)
+  end
+
+  # An account left out for want of a rate is counted there only, so the hint
+  # names it once even when its opening is unknown as well.
+  test "period_return_unpriced_count leaves out an account already counted as unconvertible" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    priced_in_euros = create_portfolio_security
+    create_portfolio_trade(account: arriving, security: security, qty: -5, price: 110, date: Date.new(2026, 3, 10))
+    create_portfolio_trade(account: arriving, security: security, qty: -5, price: 0, label: "Transfer", date: Date.new(2026, 3, 10))
+    arriving.holdings.create!(security: security, date: Date.new(2026, 3, 10), qty: 0, price: 0, amount: 0, currency: "USD")
+    create_portfolio_trade(account: arriving, security: priced_in_euros, qty: 1, price: 100, date: Date.new(2026, 3, 10))
+    arriving.holdings.create!(security: priced_in_euros, date: Date.new(2026, 3, 10), qty: 1, price: 110,
+                              amount: 110, currency: "EUR")
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 660, currency: "USD",
+                              start_cash_balance: 100, cash_inflows: 550, cash_outflows: 100,
+                              non_cash_inflows: 100, non_cash_outflows: 550, net_market_flows: 560)
+
+    assert_equal 1, @statement.period_return_unconvertible_count(period: opening_positions_period)
+    assert_equal 0, @statement.period_return_unpriced_count(period: opening_positions_period)
+    assert_equal 10_200, @statement.period_return_trend(period: opening_positions_period).current.amount
+  end
+
+  # Each shape a journal out on a first row can take that leaves what opened
+  # known: priced by its holdings row, priced on the trade, beside a larger
+  # buy, a journal in, and a zero-priced sale that is no journal.
+  test "period_return_trend keeps an account whose first-row journal out is valued or nets to a buy" do
+    cases = {
+      "priced by its holdings row" => lambda { |account, security|
+        create_portfolio_trade(account: account, security: security, qty: -5, price: 110, date: Date.new(2026, 3, 10))
+        create_portfolio_trade(account: account, security: security, qty: -5, price: 0, label: "Transfer", date: Date.new(2026, 3, 10))
+        account.holdings.create!(security: security, date: Date.new(2026, 3, 10), qty: 0, price: 110, amount: 0, currency: "USD")
+      },
+      "priced on the trade" => lambda { |account, security|
+        create_portfolio_trade(account: account, security: security, qty: -5, price: 110, date: Date.new(2026, 3, 10))
+        account.entries.create!(
+          name: "Journal", date: Date.new(2026, 3, 10), amount: 0, currency: "USD",
+          entryable: Trade.new(security: security, qty: -5, price: 110, currency: "USD", investment_activity_label: "Transfer")
+        )
+      },
+      "beside a larger buy" => lambda { |account, security|
+        create_portfolio_trade(account: account, security: security, qty: 10, price: 100, date: Date.new(2026, 3, 10))
+        create_portfolio_trade(account: account, security: security, qty: -5, price: 0, label: "Transfer", date: Date.new(2026, 3, 10))
+      },
+      "a journal in at a zero-priced holding" => lambda { |account, security|
+        create_portfolio_trade(account: account, security: security, qty: 5, price: 0, label: "Transfer", date: Date.new(2026, 3, 10))
+        account.holdings.create!(security: security, date: Date.new(2026, 3, 10), qty: 5, price: 0, amount: 0, currency: "USD")
+      },
+      "a zero-priced sale" => lambda { |account, security|
+        create_portfolio_trade(account: account, security: security, qty: -5, price: 0, date: Date.new(2026, 3, 10))
+      }
+    }
+
+    cases.each do |name, build|
+      account = create_investment_account(balance: 0)
+      build.call(account, create_portfolio_security)
+      account.balances.create!(date: Date.new(2026, 3, 10), balance: 0, currency: "USD")
+
+      statement = InvestmentStatement.new(@family, user: nil)
+
+      assert_equal 0, statement.period_return_unpriced_count(period: opening_positions_period), name
+      account.destroy!
+    end
+  end
+
+  # The two readers of a first-row journal out at price 0 decide alike whether
+  # what opened is known: Portfolio::DailyReturns marks the opening's
+  # contribution incomplete, and period_return_trend leaves the account out.
+  # The journal is internal, so DailyReturns has no other reason to flag it.
+  test "period_return_trend and the daily returns agree on whether a zero-priced journal out leaves an opening unknown" do
+    cases = {
+      "no holdings row" => [ nil, -5, 0, true ],
+      "a holdings row at price 0" => [ 0, -5, 0, true ],
+      "a holdings row at price 110" => [ 110, -5, 0, false ],
+      "net units bought" => [ nil, 10, 0, false ],
+      "a buy netting the journal to zero" => [ nil, 5, 0, false ],
+      "priced on the trade with no holdings row" => [ nil, -5, 110, false ],
+      "priced on the trade, a holdings row at price 0" => [ 0, -5, 110, true ],
+      # Not a journal: a Transfer-labelled trade carrying cash, and one moving no units.
+      "a holdings row at price 0, the transfer carrying cash" => [ 0, -5, 0, false, -550 ],
+      "a holdings row at price 0, the transfer moving no units" => [ 0, -5, 0, false, 0, 0 ]
+    }
+
+    cases.each do |name, (holding_price, other_qty, journal_price, unknown, journal_amount, journal_qty)|
+      security = create_portfolio_security
+      arriving = create_investment_account(balance: 0)
+      held = create_investment_account(balance: 1_550)
+      held.balances.create!(date: Date.new(2026, 2, 28), balance: 1_000, currency: "USD", start_non_cash_balance: 1_000)
+      held.balances.create!(date: Date.new(2026, 3, 10), balance: 1_550, currency: "USD",
+                            start_non_cash_balance: 1_000, net_market_flows: 550)
+      create_portfolio_trade(account: held, security: security, qty: 5, price: 0, label: "Transfer", date: Date.new(2026, 3, 10))
+      held.holdings.create!(security: security, date: Date.new(2026, 3, 10), qty: 5, price: 110, amount: 550, currency: "USD")
+
+      create_portfolio_trade(account: arriving, security: security, qty: other_qty, price: 110, date: Date.new(2026, 3, 10))
+      arriving.entries.create!(
+        name: "Journal", date: Date.new(2026, 3, 10), amount: journal_amount || 0, currency: "USD",
+        entryable: Trade.new(security: security, qty: journal_qty || -5, price: journal_price, currency: "USD", investment_activity_label: "Transfer")
+      )
+      unless holding_price.nil?
+        arriving.holdings.create!(security: security, date: Date.new(2026, 3, 10), qty: 0, price: holding_price,
+                                  amount: 0, currency: "USD")
+      end
+      arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 0, currency: "USD")
+
+      statement = InvestmentStatement.new(@family, user: nil)
+      left_out = statement.period_return_unpriced_count(period: opening_positions_period) == 1
+      daily = Portfolio::DailyReturns.new(account_ids: [ arriving.id, held.id ], currency: "USD", period: opening_positions_period)
+      short = daily.rows.find { |row| row.date == Date.new(2026, 3, 10) }.contribution_journal_unpriced
+
+      assert_equal unknown, left_out, "period_return_trend, #{name}"
+      assert_equal unknown, short, "daily returns, #{name}"
+      arriving.destroy!
+      held.destroy!
+    end
+  end
+
+  # The traded units are priced in the holding's currency; with no rate from
+  # it into the account's, the account is left out and counted, as one whose
+  # balances have no rate is.
+  test "period_return_trend leaves out an account whose first-row traded units have no rate" do
+    _held, arriving = opening_positions_accounts
+    security = create_portfolio_security
+    create_portfolio_trade(account: arriving, security: security, qty: 1, price: 100, date: Date.new(2026, 3, 10))
+    arriving.holdings.create!(security: security, date: Date.new(2026, 3, 10), qty: 501, price: 110,
+                              amount: 55_110, currency: "EUR")
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 55_110, currency: "USD",
+                              start_cash_balance: 100, cash_outflows: 100, non_cash_inflows: 100,
+                              net_market_flows: 55_010)
+
+    trend = @statement.period_return_trend(period: opening_positions_period)
+
+    assert_equal 10_200, trend.current.amount
+    assert_equal 1, @statement.period_return_unconvertible_count(period: opening_positions_period)
+  end
+
+  # Only a first row's traded units are read, so a later trade priced in a
+  # currency with no rate leaves the account in.
+  test "period_return_trend keeps an account whose later traded units have no rate" do
+    held, _arriving = opening_positions_accounts
+    security = create_portfolio_security
+    create_portfolio_trade(account: held, security: security, qty: 1, price: 100, date: Date.new(2026, 3, 28))
+    held.holdings.create!(security: security, date: Date.new(2026, 3, 28), qty: 1, price: 100,
+                          amount: 100, currency: "EUR")
+
+    assert_equal 0, @statement.period_return_unconvertible_count(period: opening_positions_period)
+  end
+
+  test "period_return_trend keeps a first row's market move on positions it opened holding" do
+    _held, arriving = opening_positions_accounts
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 1_050, currency: "USD",
+                              start_non_cash_balance: 1_000, net_market_flows: 50)
+
+    trend = @statement.period_return_trend(period: opening_positions_period)
+
+    assert_equal 10_250, trend.current.amount
+  end
+
+  # Only an account's first row is read for opening positions.
+  test "period_return_trend counts a later row opening with nothing held" do
+    _held, arriving = opening_positions_accounts
+    arriving.balances.create!(date: Date.new(2026, 3, 5), balance: 0, currency: "USD")
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 40, currency: "USD", net_market_flows: 40)
+
+    trend = @statement.period_return_trend(period: opening_positions_period)
+
+    assert_equal 10_240, trend.current.amount
+  end
+
+  # Opening positions are read from the account's own currency, as the daily
+  # returns read them; a row left in an earlier currency keeps its market move.
+  test "period_return_trend counts a first row in a currency other than the account's" do
+    _held, arriving = opening_positions_accounts
+    arriving.balances.create!(date: Date.new(2026, 3, 10), balance: 40, currency: "EUR", net_market_flows: 40)
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: Date.new(2026, 3, 1), rate: 2)
+
+    trend = @statement.period_return_trend(period: opening_positions_period)
+
+    assert_equal 10_280, trend.current.amount
   end
 
   test "period_return_trend returns Trend with correct absolute and percent return" do
@@ -652,146 +1148,6 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_not_nil trend
     assert_in_delta 500, trend.value.amount, 1
     assert_in_delta 5.0, trend.percent, 0.1
-  end
-
-  test "value_series sums the per-account balance series on every date of the period" do
-    period = Period.custom(start_date: 10.days.ago.to_date, end_date: 5.days.ago.to_date)
-
-    usd = create_investment_account(balance: 1000, currency: "USD")
-    eur = create_investment_account(balance: 500, currency: "EUR")
-    closed = create_investment_account(balance: 300, currency: "USD")
-
-    create_balance(usd, date: 12.days.ago.to_date, amount: 1000)
-    create_balance(usd, date: 7.days.ago.to_date, amount: 1200)
-    create_balance(eur, date: 12.days.ago.to_date, amount: 500, currency: "EUR")
-    create_balance(closed, date: 12.days.ago.to_date, amount: 300)
-
-    closed.update!(status: "disabled", disabled_at: 7.days.ago)
-
-    (12.days.ago.to_date..Date.current).each do |date|
-      ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: date, rate: 1.2)
-    end
-
-    scope = @statement.historical_scope
-    assert_equal 3, scope.account_ids.size
-
-    # Expected windows are derived here, independently of HistoricalScope, so
-    # this asserts the cut-off as well as the summation.
-    expected_windows = { closed.id => closed.disabled_at.to_date - 1.day }
-
-    expected = Hash.new(0)
-    [ usd.id, eur.id, closed.id ].each do |account_id|
-      series = Balance::ChartSeriesBuilder.new(
-        account_ids: [ account_id ],
-        account_active_until_dates: expected_windows.slice(account_id),
-        currency: "USD",
-        period: period,
-        favorable_direction: "up"
-      ).balance_series
-
-      series.values.each { |v| expected[v.date] += v.value.amount }
-    end
-
-    actual = @statement.value_series(period: period)
-
-    assert_equal expected.keys.sort, actual.values.map(&:date).sort
-    actual.values.each do |value|
-      assert_in_delta expected[value.date], value.value.amount, 0.001,
-        "portfolio value on #{value.date} should equal the sum of the per-account series"
-    end
-  end
-
-  test "a disabled account stops contributing to value_series after its cut-off date" do
-    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
-
-    open_account = create_investment_account(balance: 1000, currency: "USD")
-    closed = create_investment_account(balance: 300, currency: "USD")
-
-    create_balance(open_account, date: 12.days.ago.to_date, amount: 1000)
-    create_balance(closed, date: 12.days.ago.to_date, amount: 300)
-
-    closed.update!(status: "disabled", disabled_at: 7.days.ago)
-    cutoff = 8.days.ago.to_date
-
-    by_date = @statement.value_series(period: period).values.index_by(&:date)
-
-    assert_in_delta 1300, by_date[cutoff].value.amount, 0.001,
-      "on the cut-off date the disabled account still counts"
-    assert_in_delta 1000, by_date[cutoff + 1.day].value.amount, 0.001,
-      "after the cut-off date the disabled account no longer counts"
-    assert_in_delta 1000, by_date[Date.current].value.amount, 0.001
-  end
-
-  test "value_series memoizes the builder per period on the instance" do
-    create_investment_account(balance: 1000, currency: "USD")
-    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
-
-    series = Series.new(
-      start_date: period.start_date, end_date: period.end_date,
-      interval: period.interval, values: [], favorable_direction: "up"
-    )
-    builder = stub(balance_series: series)
-    Balance::ChartSeriesBuilder.expects(:new).once.returns(builder)
-
-    assert_same series, @statement.value_series(period: period)
-    assert_same series, @statement.value_series(period: period)
-  end
-
-  test "holdings_value_series delegates to the builder's holdings balance series" do
-    create_investment_account(balance: 1000, currency: "USD")
-    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
-
-    series = Series.new(
-      start_date: period.start_date, end_date: period.end_date,
-      interval: period.interval, values: [], favorable_direction: "up"
-    )
-    builder = mock
-    builder.expects(:holdings_balance_series).once.returns(series)
-    Balance::ChartSeriesBuilder.expects(:new).once.returns(builder)
-
-    assert_same series, @statement.holdings_value_series(period: period)
-  end
-
-  test "gains_series delegates to the builder's gains series" do
-    create_investment_account(balance: 1000, currency: "USD")
-    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
-
-    series = Series.new(
-      start_date: period.start_date, end_date: period.end_date,
-      interval: period.interval, values: [], favorable_direction: "up"
-    )
-    builder = mock
-    builder.expects(:gains_series).once.returns(series)
-    Balance::ChartSeriesBuilder.expects(:new).once.returns(builder)
-
-    assert_same series, @statement.gains_series(period: period)
-  end
-
-  test "value_series is historical where portfolio_value is live, so a closed account diverges" do
-    # The series is charted from the historical scope, so a disabled broker
-    # keeps its balance up to its cut-off; portfolio_value only sees visible
-    # accounts and drops it immediately.
-    period = Period.custom(start_date: 10.days.ago.to_date, end_date: 5.days.ago.to_date)
-
-    open_account = create_investment_account(balance: 1000, currency: "USD")
-    closed = create_investment_account(balance: 300, currency: "USD")
-
-    create_balance(open_account, date: 12.days.ago.to_date, amount: 1000)
-    create_balance(closed, date: 12.days.ago.to_date, amount: 300)
-
-    closed.update!(status: "disabled", disabled_at: 2.days.ago)
-
-    assert_equal 1000, @statement.portfolio_value
-    assert_in_delta 1300, @statement.value_series(period: period).values.last.value.amount, 0.001
-  end
-
-  test "value_series returns a zero series when there are no investment accounts" do
-    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
-
-    series = @statement.value_series(period: period)
-
-    assert_predicate series.values, :any?
-    assert series.values.all? { |v| v.value.amount.zero? }
   end
 
   test "totals skips cache when there are no investment accounts" do
@@ -1000,6 +1356,32 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_equal 5, @statement.total_interest
   end
 
+  test "dividends and interest count the transaction shapes providers write" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
+    account = create_investment_account(balance: 500)
+
+    create_income_trade(account: account, label: "Dividend", amount: 50, date: period.start_date)
+    create_income_transaction(account: account, label: "Dividend", amount: 12.5, date: period.start_date, extra_shape: :flat)
+    create_income_transaction(account: account, label: "Interest", amount: 4, date: period.start_date, extra_shape: :none)
+    # PlaidAccount::Investments::TransactionsProcessor writes a dividend as
+    # a qty-0 trade with amount 0 * price, so its cash is not recoverable
+    # here (its `price` is a per-share figure, not the payment). It is
+    # income with amount 0 until the processor is fixed; the 62.5 below
+    # deliberately excludes it.
+    create_plaid_dividend_trade(account: account, date: period.start_date)
+    # Pending income is not counted until it posts
+    create_labelled_transaction(account: account, label: "Dividend", amount: -99, date: period.start_date, extra: { "plaid" => { "pending" => true } })
+    # A labelled transaction outside the period is not counted
+    create_income_transaction(account: account, label: "Dividend", amount: 999, date: period.start_date - 1.day, extra_shape: :flat)
+
+    totals = @statement.totals(period: period)
+
+    assert_equal Money.new(62.5, "USD"), totals.dividends
+    assert_equal Money.new(4, "USD"), totals.interest
+    assert_equal Money.new(66.5, "USD"), totals.total_income
+    assert_equal Money.new(0, "USD"), totals.contributions
+  end
+
   test "income nets by sign, so a charge or reversal labelled as income reduces it" do
     # Portfolio::FlowClassifier decides income by label, not sign, and says to
     # sum signed amounts: a margin-interest charge labelled "Interest" is money
@@ -1018,6 +1400,57 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_equal Money.new(70, "USD"), totals.dividends
     assert_equal Money.new(40, "USD"), totals.interest
     assert_equal Money.new(110, "USD"), totals.total_income
+  end
+
+  test "a split Dividend transaction still counts in dividends" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
+    account = create_investment_account(balance: 500)
+    dividend = create_labelled_transaction(account: account, label: "Dividend", amount: -100, date: period.start_date)
+
+    before = InvestmentStatement.new(@family, user: nil).totals(period: period).dividends
+    dividend.split!([ { name: "Part 1", amount: -60 }, { name: "Part 2", amount: -40 } ])
+    after = InvestmentStatement.new(@family, user: nil).totals(period: period).dividends
+
+    assert_equal Money.new(100, "USD"), before
+    assert_equal before, after
+  end
+
+  test "a split Interest transaction still counts in interest" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
+    account = create_investment_account(balance: 500)
+    interest = create_labelled_transaction(account: account, label: "Interest", amount: -30, date: period.start_date)
+
+    before = InvestmentStatement.new(@family, user: nil).totals(period: period).interest
+    interest.split!([ { name: "Part 1", amount: -20 }, { name: "Part 2", amount: -10 } ])
+    after = InvestmentStatement.new(@family, user: nil).totals(period: period).interest
+
+    assert_equal Money.new(30, "USD"), before
+    assert_equal before, after
+  end
+
+  test "a split unlabelled transaction stays out of investment income" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
+    account = create_investment_account(balance: 500)
+    create_income_trade(account: account, label: "Dividend", amount: 10, date: period.start_date)
+    plain = create_labelled_transaction(account: account, label: nil, amount: -100, date: period.start_date)
+
+    before = InvestmentStatement.new(@family, user: nil).totals(period: period).total_income
+    plain.split!([ { name: "Part 1", amount: -60 }, { name: "Part 2", amount: -40 } ])
+    after = InvestmentStatement.new(@family, user: nil).totals(period: period).total_income
+
+    assert_equal Money.new(10, "USD"), before
+    assert_equal before, after
+  end
+
+  test "a split part relabelled away from Dividend leaves dividends" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
+    account = create_investment_account(balance: 500)
+    dividend = create_labelled_transaction(account: account, label: "Dividend", amount: -100, date: period.start_date)
+
+    _kept, withheld = dividend.split!([ { name: "Net dividend", amount: -60 }, { name: "Withholding", amount: -40 } ])
+    withheld.transaction.update!(investment_activity_label: "Fee")
+
+    assert_equal Money.new(60, "USD"), InvestmentStatement.new(@family, user: nil).totals(period: period).dividends
   end
 
   test "trades_count counts trades, not the income transactions read beside them" do
@@ -1330,23 +1763,6 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_equal Money.new(1024.92, "EUR"), totals.buys
   end
 
-  # The Cash account is often the user's current account, so a fee booked
-  # there (a bank charge, or a transfer's fee leg to their bank) is not an
-  # investment fee. Fees are read from the investment accounts only.
-  test "fees on the Trade Republic Cash account are not investment fees" do
-    portfolio, cash = create_split_trade_republic_connection
-    bank = @family.accounts.create!(name: "Bank", balance: 5000, currency: "EUR", accountable: Depository.new)
-    sync_trade_republic(portfolio, [ trade_republic_order(id: "evt_buy", quantity: "2.0", signed_amount: -800, date: "2026-07-15") ])
-    sync_trade_republic(cash, [])
-    create_labelled_transaction(account: cash.current_account, label: "Fee", amount: 3, date: Date.new(2026, 7, 16))
-    create_linked_transfer(family: @family, from: cash.current_account, to: bank, amount: 100, date: Date.new(2026, 7, 17), source_fee_amount: 2)
-    create_labelled_transaction(account: portfolio.current_account, label: "Fee", amount: 1.5, date: Date.new(2026, 7, 16))
-
-    totals = InvestmentStatement.new(@family.reload).totals(period: july_2026)
-
-    assert_equal Money.new(1.5, "EUR"), totals.fees
-  end
-
   # The money enters the broker once, when it reaches the Cash account from
   # the user's bank. The buy it then funds moves it within the broker. Income
   # Trade Republic books on the Cash account is the portfolio's income, and
@@ -1611,168 +2027,426 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_operator scope.balance_days, :<, uncut
   end
 
-  test "buys and sells are the cash the trade entry records" do
-    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
-    account = create_investment_account(balance: 500)
+  # The aggregate return reads the same cut-off: a disabled account's value
+  # after its cut-off date is not part of the series the return chains, and
+  # its value up to that date still is.
+  test "performance reads a disabled account up to its cut-off and no further" do
+    account = create_investment_account(balance: 1000)
+    (1..6).each { |days_ago| create_balance(account, date: days_ago.days.ago.to_date, amount: 1000) }
+    account.update!(status: "disabled", disabled_at: 3.days.ago)
+    period = Period.custom(start_date: 6.days.ago.to_date, end_date: 1.day.ago.to_date)
+    cutoff = 4.days.ago.to_date
+    value = ->(performance, after:) { performance.daily_returns.rows.select { |row| (row.date > cutoff) == after }.sum(&:value_close) }
 
-    # Trade::CreateForm shape: amount = qty * price + fee = 1005, the cash out.
-    create_portfolio_trade(account: account, qty: 10, price: 100, fee: 5, date: period.start_date)
-    # Kraken / Binance-spot shape: amount = qty * price = 1000, fee reported
-    # separately, so the cash out was 1005 and the entry records 1000.
-    create_portfolio_trade(account: account, qty: 10, price: 100, fee: 5, date: period.start_date, fee_in_amount: false)
+    uncut = Portfolio::Performance.new(family: @family, account_ids: [ account.id ], period: period)
+    performance = @statement.performance(period: period)
 
-    totals = @statement.totals(period: period)
-
-    assert_equal Money.new(2005, "USD"), totals.buys
-    assert_equal Money.new(10, "USD"), totals.fees
+    assert_operator value.call(uncut, after: true), :>, 0, "the fixture must hold value after the cut-off"
+    assert_equal 0, value.call(performance, after: true)
+    assert_equal value.call(uncut, after: false), value.call(performance, after: false)
+    assert_operator value.call(performance, after: false), :>, 0
   end
 
-  test "a stale, zero or foreign-currency price cannot move buys or sells" do
-    # Each of these shapes broke an earlier version of this aggregation that
-    # measured the cash against qty * price: a price far above the amount
-    # doubled a contribution, a price that rounds to zero erased a sale, and a
-    # sell whose quantity is already net of its fee (Binance P2P) had the fee
-    # charged twice. The cash on the entry is the only figure reported now.
-    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
-    account = create_investment_account(balance: 500)
+  # A disabled account keeps the sales it made before its cut-off, and only
+  # those, as #return_scopes keeps its balance days.
+  test "realized_gains counts a disabled account's sales only up to its cut-off" do
+    account = create_investment_account(balance: 1000)
+    security = create_portfolio_security
+    [ 10, 2 ].each do |days_ago|
+      date = days_ago.days.ago.to_date
+      account.holdings.create!(security: security, date: date, qty: 5, price: 150, amount: 750, currency: "USD", cost_basis: 100)
+      create_portfolio_trade(account: account, security: security, qty: -2, price: 150, date: date, label: "Sell")
+    end
+    account.update!(status: "disabled", disabled_at: 5.days.ago)
+    period = Period.last_30_days
 
-    # A buy whose stored price is stale (or quoted in another currency).
-    create_portfolio_trade(account: account, qty: 10, price: 200, fee: 0, date: period.start_date, fee_in_amount: false)
-      .update!(amount: 1000)
-    # A sale of a sub-1e-10 crypto: trades.price is numeric(19,10), so the
-    # price stores as 0 while the cash is real.
-    create_portfolio_trade(account: account, qty: -100_000_000_000, price: 0, fee: 0, date: period.start_date, fee_in_amount: false)
-      .update!(amount: -1000)
-    # Binance P2P sell: amount is the gross fiat, qty is already net of the
-    # crypto fee, so qty * price is the amount less the fee.
-    create_portfolio_trade(account: account, qty: -99, price: 10, fee: 10, date: period.start_date, fee_in_amount: false)
-      .update!(amount: -1000)
+    uncut = Portfolio::RealizedGains.new(accounts: [ account ], period: period, currency: @family.currency)
+    realized = @statement.realized_gains(period: period)
 
-    totals = @statement.totals(period: period)
-
-    assert_equal Money.new(1000, "USD"), totals.buys, "a stale price must not inflate the buy"
-    assert_equal Money.new(2000, "USD"), totals.sells, "neither sale may shrink or vanish"
-    assert_equal Money.new(10, "USD"), totals.fees
+    assert_equal 2, uncut.trade_count, "the fixture must hold sales on both sides of the cut-off"
+    assert_equal 1, realized.trade_count
+    assert_equal 100, realized.net
   end
 
-  test "fees sum Fee-labelled entries and transfer fee legs alongside trades.fee" do
-    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
-    account = create_investment_account(balance: 500)
-    checking = @family.accounts.create!(name: "Checking", balance: 5000, currency: "USD", accountable: Depository.new)
+  test "realized_gains defaults to the family's custom month" do
+    @family.update!(month_start_day: 15)
 
-    create_portfolio_trade(account: account, qty: 1, price: 100, fee: 2, date: period.start_date)
-    # IBKR / Questrade commission: a Fee-labelled Transaction
-    create_labelled_transaction(account: account, label: "Fee", amount: 1.5, date: period.start_date)
-    # A Fee-labelled trade counts its amount, not its (zero) fee column
-    create_portfolio_trade(account: account, qty: 0, price: 0, label: "Fee", date: period.start_date).update!(amount: 9.95)
-    # The fee leg of a transfer into the account, which lands in the source account (not counted here)
-    create_linked_transfer(family: @family, from: checking, to: account, amount: 300, date: period.start_date, source_fee_amount: 4)
-    # An unrelated deposit and buy-labelled cash movement contribute nothing to fees
-    create_labelled_transaction(account: account, label: "Contribution", amount: -300, date: period.start_date)
-
-    totals = @statement.totals(period: period)
-
-    assert_equal Money.new(13.45, "USD"), totals.fees
-    # The buy's amount is 100 + 2 fee, the cash that left; the fee is inside
-    # the buy and in `fees`, which is what P21 says of a writer that folds its
-    # fee in. The transfer in and the labelled deposit are the contributions.
-    assert_equal Money.new(102, "USD"), totals.buys
-    assert_equal Money.new(600, "USD"), totals.contributions
-    assert_equal 2, totals.trades_count
-    assert_equal 13.45, @statement.total_fees
+    travel_to Date.new(2026, 3, 20) do
+      assert_equal Date.new(2026, 3, 15), @statement.realized_gains.period.start_date
+    end
   end
 
-  test "dividends and interest count the transaction shapes providers write" do
-    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
-    account = create_investment_account(balance: 500)
+  test "value_series sums the per-account balance series on every date of the period" do
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: 5.days.ago.to_date)
 
-    create_income_trade(account: account, label: "Dividend", amount: 50, date: period.start_date)
-    create_income_transaction(account: account, label: "Dividend", amount: 12.5, date: period.start_date, extra_shape: :flat)
-    create_income_transaction(account: account, label: "Interest", amount: 4, date: period.start_date, extra_shape: :none)
-    # PlaidAccount::Investments::TransactionsProcessor writes a dividend as
-    # a qty-0 trade with amount 0 * price, so its cash is not recoverable
-    # here (its `price` is a per-share figure, not the payment). It is
-    # income with amount 0 until jaysbeekay/sure#123 fixes the processor; the 62.5 below
-    # deliberately excludes it.
-    create_plaid_dividend_trade(account: account, date: period.start_date)
-    # Pending income is not counted until it posts
-    create_labelled_transaction(account: account, label: "Dividend", amount: -99, date: period.start_date, extra: { "plaid" => { "pending" => true } })
-    # A labelled transaction outside the period is not counted
-    create_income_transaction(account: account, label: "Dividend", amount: 999, date: period.start_date - 1.day, extra_shape: :flat)
+    usd = create_investment_account(balance: 1000, currency: "USD")
+    eur = create_investment_account(balance: 500, currency: "EUR")
+    closed = create_investment_account(balance: 300, currency: "USD")
 
-    totals = @statement.totals(period: period)
+    create_balance(usd, date: 12.days.ago.to_date, amount: 1000)
+    create_balance(usd, date: 7.days.ago.to_date, amount: 1200)
+    create_balance(eur, date: 12.days.ago.to_date, amount: 500, currency: "EUR")
+    create_balance(closed, date: 12.days.ago.to_date, amount: 300)
 
-    assert_equal Money.new(62.5, "USD"), totals.dividends
-    assert_equal Money.new(4, "USD"), totals.interest
-    assert_equal Money.new(66.5, "USD"), totals.total_income
-    assert_equal Money.new(0, "USD"), totals.contributions
-  end
+    closed.update!(status: "disabled", disabled_at: 7.days.ago)
 
-  # The classifier reads a pending flag without casting it: `::boolean` raises
-  # on a value PostgreSQL cannot parse ("maybe") and disagrees with ActiveModel
-  # on one it can ("no"). Totals used the cast, so a single such flag aborted
-  # the family's whole aggregation -- and every page that reads it -- while the
-  # classifier answered the same entry without complaint.
-  test "totals read a non-boolean pending flag the way the flow classifier does" do
-    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
-    account = create_investment_account(balance: 500)
-    entries = { "maybe" => -11, "no" => -13, "false" => -17, "0" => -19 }.map do |flag, amount|
-      create_labelled_transaction(account: account, label: "Dividend", amount: amount, date: period.start_date,
-                                  extra: { "plaid" => { "pending" => flag } })
+    (12.days.ago.to_date..Date.current).each do |date|
+      ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: date, rate: 1.2)
     end
 
-    totals = @statement.totals(period: period)
+    scope = @statement.historical_scope
+    assert_equal 3, scope.account_ids.size
 
-    classifier = Portfolio::FlowClassifier.new(scope_account_ids: [ account.id ])
-    posted = entries.select { |entry| classifier.classify(entry.reload) == :income }
-    assert_equal Money.new(36, "USD"), totals.dividends, "\"false\" and \"0\" have posted; \"maybe\" and \"no\" are pending"
-    assert_equal posted.sum { |entry| entry.amount.abs }, totals.dividends.amount
+    # Expected windows are derived here, independently of HistoricalScope, so
+    # this asserts the cut-off as well as the summation.
+    expected_windows = { closed.id => closed.disabled_at.to_date - 1.day }
+
+    expected = Hash.new(0)
+    [ usd.id, eur.id, closed.id ].each do |account_id|
+      series = Balance::ChartSeriesBuilder.new(
+        account_ids: [ account_id ],
+        account_active_until_dates: expected_windows.slice(account_id),
+        currency: "USD",
+        period: period,
+        favorable_direction: "up"
+      ).balance_series
+
+      series.values.each { |v| expected[v.date] += v.value.amount }
+    end
+
+    actual = @statement.value_series(period: period)
+
+    assert_equal expected.keys.sort, actual.values.map(&:date).sort
+    actual.values.each do |value|
+      assert_in_delta expected[value.date], value.value.amount, 0.001,
+        "portfolio value on #{value.date} should equal the sum of the per-account series"
+    end
+
+    # The comparison above shares Balance::ChartSeriesBuilder with the code
+    # under test, so pin the totals by hand as well: 1000 USD + 500 EUR at 1.2
+    # + 300 USD until the disabled account's cut-off, then 1200 USD + 600.
+    by_date = actual.values.index_by(&:date)
+    { 10 => 1900, 9 => 1900, 8 => 1900, 7 => 1800, 6 => 1800, 5 => 1800 }.each do |days_ago, total|
+      assert_in_delta total, by_date.fetch(days_ago.days.ago.to_date).value.amount, 0.001,
+        "portfolio value #{days_ago} days ago"
+    end
   end
 
-  # "Never also its fee column" guards a double count. When the amount is zero
-  # the column is the only record of the fee, and reading the amount alone
-  # dropped it from the total.
-  test "a Fee-labelled trade with no amount counts its fee column, and never both" do
-    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
-    account = create_investment_account(balance: 500)
+  test "a disabled account stops contributing to value_series after its cut-off date" do
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
 
-    create_portfolio_trade(account: account, qty: 0, price: 0, label: "Fee", fee: 7, fee_in_amount: false, date: period.start_date)
-    create_portfolio_trade(account: account, qty: 0, price: 0, label: "Fee", fee: 5, fee_in_amount: true, date: period.start_date)
+    open_account = create_investment_account(balance: 1000, currency: "USD")
+    closed = create_investment_account(balance: 300, currency: "USD")
 
-    assert_equal Money.new(12, "USD"), @statement.totals(period: period).fees
+    create_balance(open_account, date: 12.days.ago.to_date, amount: 1000)
+    create_balance(closed, date: 12.days.ago.to_date, amount: 300)
+
+    closed.update!(status: "disabled", disabled_at: 7.days.ago)
+    cutoff = 8.days.ago.to_date
+
+    by_date = @statement.value_series(period: period).values.index_by(&:date)
+
+    assert_in_delta 1300, by_date[cutoff].value.amount, 0.001,
+      "on the cut-off date the disabled account still counts"
+    assert_in_delta 1000, by_date[cutoff + 1.day].value.amount, 0.001,
+      "after the cut-off date the disabled account no longer counts"
+    assert_in_delta 1000, by_date[Date.current].value.amount, 0.001
   end
 
-  test "totals read their income and fee labels from the flow classifier" do
-    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
-    account = create_investment_account(balance: 500)
-    create_portfolio_trade(account: account, qty: 2, price: 60, label: "Other", date: period.start_date)
+  test "value_series memoizes the builder per period on the instance" do
+    create_investment_account(balance: 1000, currency: "USD")
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
 
-    assert_equal Money.new(120, "USD"), @statement.totals(period: period).buys
-
-    # Widen the classifier's income set and the same trade leaves the
-    # buy bucket without Totals being edited.
-    Portfolio::FlowClassifier.stubs(:labels_for).with(:income).returns([ "Dividend", "Interest", "Other" ])
-    Portfolio::FlowClassifier.stubs(:labels_for).with(:fee).returns([ "Fee" ])
-
-    assert_equal Money.new(0, "USD"), InvestmentStatement.new(@family, user: nil).totals(period: period).buys
-  end
-
-  test "the income buckets cover every income label the classifier knows" do
-    assert_equal %w[Dividend Interest], Portfolio::FlowClassifier.labels_for(:income),
-      "Totals splits income into dividends and interest by literal label; a new income label needs its own bucket there"
-  end
-
-  test "totals cache key carries the v6 aggregation version" do
-    create_investment_account(balance: 500)
-    seen_keys = []
-    Rails.cache.stubs(:fetch).with { |*args| seen_keys << Array(args.first); true }.returns(
-      { contributions: 0, withdrawals: 0, buys: 0, sells: 0, dividends: 0, interest: 0, fees: 0, trades_count: 0 }
+    series = Series.new(
+      start_date: period.start_date, end_date: period.end_date,
+      interval: period.interval, values: [], favorable_direction: "up"
     )
+    builder = stub(balance_series: series)
+    Balance::ChartSeriesBuilder.expects(:new).once.returns(builder)
 
-    @statement.totals(period: Period.current_month)
+    assert_same series, @statement.value_series(period: period)
+    assert_same series, @statement.value_series(period: period)
+  end
 
-    assert_equal 1, seen_keys.size
-    assert_includes seen_keys.first, "totals_query/v6"
+  test "holdings_value_series delegates to the builder's holdings balance series" do
+    create_investment_account(balance: 1000, currency: "USD")
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
+
+    series = Series.new(
+      start_date: period.start_date, end_date: period.end_date,
+      interval: period.interval, values: [], favorable_direction: "up"
+    )
+    builder = mock
+    builder.expects(:holdings_balance_series).once.returns(series)
+    Balance::ChartSeriesBuilder.expects(:new).once.returns(builder)
+
+    assert_same series, @statement.holdings_value_series(period: period)
+  end
+
+  test "gains_series delegates to the builder's gains series" do
+    create_investment_account(balance: 1000, currency: "USD")
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
+
+    series = Series.new(
+      start_date: period.start_date, end_date: period.end_date,
+      interval: period.interval, values: [], favorable_direction: "up"
+    )
+    builder = mock
+    builder.expects(:gains_series).once.returns(series)
+    Balance::ChartSeriesBuilder.expects(:new).once.returns(builder)
+
+    assert_same series, @statement.gains_series(period: period)
+  end
+
+  test "value_series is historical where portfolio_value is live, so a closed account diverges" do
+    # The series is charted from the historical scope, so a disabled broker
+    # keeps its balance up to its cut-off; portfolio_value only sees visible
+    # accounts and drops it immediately.
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: 5.days.ago.to_date)
+
+    open_account = create_investment_account(balance: 1000, currency: "USD")
+    closed = create_investment_account(balance: 300, currency: "USD")
+
+    create_balance(open_account, date: 12.days.ago.to_date, amount: 1000)
+    create_balance(closed, date: 12.days.ago.to_date, amount: 300)
+
+    closed.update!(status: "disabled", disabled_at: 2.days.ago)
+
+    assert_equal 1000, @statement.portfolio_value
+    assert_in_delta 1300, @statement.value_series(period: period).values.last.value.amount, 0.001
+  end
+
+  test "value_series returns a zero series when there are no investment accounts" do
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
+
+    series = @statement.value_series(period: period)
+
+    assert_predicate series.values, :any?
+    assert series.values.all? { |v| v.value.amount.zero? }
+  end
+
+  test "value_series does not chart leading zeros before a linked account's first supported history" do
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
+    account = create_investment_account(balance: 1000)
+    first_synced = 4.days.ago.to_date
+
+    # Balance rows exist for every day (zeros before the connection), and the
+    # first provider-sourced entry dates the real history.
+    (0..10).each { |offset| create_balance(account, date: 10.days.ago.to_date + offset, amount: offset >= 6 ? 1000 : 0) }
+    account.entries.create!(date: first_synced, name: "Deposit", amount: -1000, currency: "USD", source: "plaid", entryable: Transaction.new)
+
+    series = @statement.value_series(period: period)
+
+    assert_equal first_synced, series.values.first.date
+    assert series.values.none? { |v| v.date < first_synced }
+    assert_equal 1000, series.values.first.value.amount
+  end
+
+  # A period that ends before any account's history has nothing to chart. The
+  # builder still emits the balance rows' zeros for it, and charting those
+  # would show a portfolio worth $0.
+  test "every series is empty for a period that ends before any supported history" do
+    account = create_investment_account(balance: 1000)
+    first_synced = 4.days.ago.to_date
+    (0..20).each { |offset| create_balance(account, date: 20.days.ago.to_date + offset, amount: offset >= 16 ? 1000 : 0) }
+    account.entries.create!(date: first_synced, name: "Deposit", amount: -1000, currency: "USD", source: "plaid", entryable: Transaction.new)
+
+    before_history = Period.custom(start_date: 20.days.ago.to_date, end_date: 10.days.ago.to_date)
+    built = Balance::ChartSeriesBuilder.new(account_ids: [ account.id ], currency: "USD", period: before_history, favorable_direction: "up").balance_series
+    assert_predicate built.values, :any?, "the builder charts the period's zero balances"
+
+    [ :value_series, :holdings_value_series, :gains_series ].each do |kind|
+      series = InvestmentStatement.new(@family).public_send(kind, period: before_history)
+
+      assert_empty series.values, "#{kind} charts nothing before history"
+      assert_nil series.trend, kind
+    end
+
+    # The boundary: a period ending on the first day of history keeps that day.
+    to_start = Period.custom(start_date: 20.days.ago.to_date, end_date: first_synced)
+    assert_equal [ first_synced ], InvestmentStatement.new(@family).value_series(period: to_start).values.map(&:date)
+    # And a one-day period on that first day, which the trim leaves untouched.
+    first_day = Period.custom(start_date: first_synced, end_date: first_synced)
+    assert_equal [ first_synced ], InvestmentStatement.new(@family).value_series(period: first_day).values.map(&:date)
+  end
+
+  # The family series start where the earliest broker's history starts, not
+  # where the latest one's does: linking a new broker must not erase the
+  # history of one the family already had, open or closed.
+  test "a closed broker keeps its history before a newer broker's first activity" do
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
+    older_start = 8.days.ago.to_date
+    newer_start = 2.days.ago.to_date
+
+    older = create_investment_account(balance: 500)
+    newer = create_investment_account(balance: 1000)
+    (0..10).each do |offset|
+      date = 10.days.ago.to_date + offset
+      create_balance(older, date: date, amount: date >= older_start ? 500 : 0)
+      create_balance(newer, date: date, amount: date >= newer_start ? 1000 : 0)
+    end
+    older.entries.create!(date: older_start, name: "Deposit", amount: -500, currency: "USD", source: "plaid", entryable: Transaction.new)
+    newer.entries.create!(date: newer_start, name: "Deposit", amount: -1000, currency: "USD", source: "plaid", entryable: Transaction.new)
+
+    # Closed before the newer broker's first activity: its cut-off is 4 days ago.
+    older.update!(status: "disabled", disabled_at: 3.days.ago)
+
+    [ :value_series, :holdings_value_series ].each do |kind|
+      series = InvestmentStatement.new(@family).public_send(kind, period: period)
+      by_date = series.values.index_by(&:date)
+
+      assert_equal older_start, series.values.first.date, "#{kind} starts at the closed broker's first history"
+      (older_start..4.days.ago.to_date).each do |date|
+        assert_in_delta 500, by_date.fetch(date).value.amount, 0.001, "#{kind} on #{date} keeps the closed broker"
+      end
+      assert_in_delta 0, by_date.fetch(3.days.ago.to_date).value.amount, 0.001, "#{kind} after the cut-off"
+      assert_in_delta 1000, by_date.fetch(Date.current).value.amount, 0.001
+      # Dates before any broker's history are still trimmed.
+      assert series.values.none? { |v| v.date < older_start }, "#{kind} charts no leading zeros"
+    end
+  end
+
+  # A manual account's balances are real history, not a broker's zeros before
+  # its first snapshot, so the trim to the linked broker's start must not
+  # cut a manual account's earlier points out of the family series.
+  test "a manual account keeps its history before a linked broker's first activity" do
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
+    manual_start = 8.days.ago.to_date
+    linked_start = 3.days.ago.to_date
+
+    manual = create_investment_account(balance: 300)
+    linked = create_investment_account(balance: 1000)
+    (manual_start..Date.current).each { |date| create_balance(manual, date: date, amount: 300) }
+    (0..10).each do |offset|
+      date = 10.days.ago.to_date + offset
+      create_balance(linked, date: date, amount: date >= linked_start ? 1000 : 0)
+    end
+    linked.entries.create!(date: linked_start, name: "Deposit", amount: -1000, currency: "USD", source: "plaid", entryable: Transaction.new)
+
+    series = @statement.value_series(period: period)
+    by_date = series.values.index_by(&:date)
+
+    assert_equal manual_start, series.values.first.date, "the series starts with the manual account's history"
+    assert_in_delta 300, by_date.fetch(5.days.ago.to_date).value.amount, 0.001, "before the broker linked"
+    assert_in_delta 1300, by_date.fetch(Date.current).value.amount, 0.001
+    assert series.values.none? { |v| v.date < manual_start }, "dates before any history are still trimmed"
+  end
+
+  # An account whose provider sends only valuations has no provider activity
+  # or holdings to start from, so its own balances are its history, as a
+  # manual account's are. Counted as linked, it added no start of its own
+  # and the trim to the broker's start cut it out.
+  test "an account with only provider valuations keeps its history before a broker's first activity" do
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
+    valued_start = 8.days.ago.to_date
+    broker_start = 3.days.ago.to_date
+
+    valued = create_investment_account(balance: 300)
+    broker = create_investment_account(balance: 1000)
+    (valued_start..Date.current).each { |date| create_balance(valued, date: date, amount: 300) }
+    valued.entries.create!(date: valued_start, name: "Valuation", amount: 300, currency: "USD", source: "plaid",
+                           entryable: Valuation.new(kind: "reconciliation"))
+    (0..10).each do |offset|
+      date = 10.days.ago.to_date + offset
+      create_balance(broker, date: date, amount: date >= broker_start ? 1000 : 0)
+    end
+    broker.entries.create!(date: broker_start, name: "Deposit", amount: -1000, currency: "USD", source: "plaid", entryable: Transaction.new)
+
+    series = @statement.value_series(period: period)
+
+    assert_equal valued_start, series.values.first.date, "the series starts with the valued account's history"
+  end
+
+  # A rate stored after a series was cached (the exchange-rate job backfills
+  # without a sync or an account write) changes every converted figure, so
+  # the cached series must not be served again.
+  test "the series cache key moves when an exchange rate is stored" do
+    period = Period.custom(start_date: 5.days.ago.to_date, end_date: Date.current)
+    before = @statement.send(:series_cache_key, :value, period)
+
+    travel 1.second do
+      ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: 2.days.ago.to_date, rate: 1.1)
+      assert_not_equal before, InvestmentStatement.new(@family, user: nil).send(:series_cache_key, :value, period)
+    end
+  end
+
+  test "an open older broker keeps its history when a newer broker links" do
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
+    older_start = 6.days.ago.to_date
+    newer_start = 2.days.ago.to_date
+
+    older = create_investment_account(balance: 500)
+    newer = create_investment_account(balance: 1000)
+    (0..10).each do |offset|
+      date = 10.days.ago.to_date + offset
+      create_balance(older, date: date, amount: date >= older_start ? 500 : 0)
+      create_balance(newer, date: date, amount: date >= newer_start ? 1000 : 0)
+    end
+    older.entries.create!(date: older_start, name: "Deposit", amount: -500, currency: "USD", source: "plaid", entryable: Transaction.new)
+    newer.entries.create!(date: newer_start, name: "Deposit", amount: -1000, currency: "USD", source: "plaid", entryable: Transaction.new)
+
+    series = @statement.value_series(period: period)
+    by_date = series.values.index_by(&:date)
+
+    assert_equal older_start, series.values.first.date
+    assert_in_delta 500, by_date.fetch(3.days.ago.to_date).value.amount, 0.001, "before the newer broker linked"
+    assert_in_delta 1500, by_date.fetch(Date.current).value.amount, 0.001
+    assert series.values.none? { |v| v.date < older_start }
+  end
+
+  # Every family series goes through the same trim, so assert the rule on
+  # each kind, with the builder's output fixed so only the trim decides.
+  test "value, holdings value and gains series all trim at the earliest supported start" do
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
+    older = create_investment_account(balance: 0)
+    newer = create_investment_account(balance: 0)
+    older.entries.create!(date: 6.days.ago.to_date, name: "Deposit", amount: -1, currency: "USD", source: "plaid", entryable: Transaction.new)
+    newer.entries.create!(date: 2.days.ago.to_date, name: "Deposit", amount: -1, currency: "USD", source: "plaid", entryable: Transaction.new)
+
+    values = (0..10).map do |offset|
+      date = 10.days.ago.to_date + offset
+      Series::Value.new(date: date, date_formatted: date.to_s, value: Money.new(offset, "USD"),
+        trend: Trend.new(current: Money.new(offset, "USD"), previous: Money.new(offset, "USD"), favorable_direction: "up"))
+    end
+    built = Series.new(start_date: values.first.date, end_date: values.last.date, interval: "1 day", values: values, favorable_direction: "up")
+    Balance::ChartSeriesBuilder.stubs(:new).returns(stub(balance_series: built, holdings_balance_series: built, gains_series: built))
+
+    [ :value_series, :holdings_value_series, :gains_series ].each do |kind|
+      series = InvestmentStatement.new(@family).public_send(kind, period: period)
+
+      assert_equal 6.days.ago.to_date, series.start_date, kind
+      assert_equal (6.days.ago.to_date..Date.current).to_a, series.values.map(&:date), kind
+    end
+  end
+
+  # Members of one family see different accounts, and two members with no
+  # shares have the same shares version, so the user is what keeps their
+  # cached series apart.
+  test "two members of one family get different series cache keys" do
+    period = Period.last_30_days
+    first, second = 2.times.map do |i|
+      @family.users.create!(email: "member-#{i}-#{SecureRandom.hex(4)}@example.com", password: "password123!A",
+        first_name: "Member", last_name: i.to_s, role: "member")
+    end
+
+    first_key = InvestmentStatement.new(@family, user: first).send(:series_cache_key, :value, period)
+    second_key = InvestmentStatement.new(@family, user: second).send(:series_cache_key, :value, period)
+
+    assert_not_equal first_key, second_key, "two members with no shares shared one cached series"
+  end
+
+  # A cached series holds its formatted date strings, so a change of date
+  # format or locale must not serve the old strings.
+  test "the series cache key moves with the family date format and the locale" do
+    period = Period.last_30_days
+    before = @statement.send(:series_cache_key, :value, period)
+
+    @family.update_columns(date_format: "%d.%m.%Y")
+    after_format = InvestmentStatement.new(@family, user: nil).send(:series_cache_key, :value, period)
+    assert_not_equal before, after_format, "a new date format kept the cached series"
+
+    after_locale = I18n.with_locale(:fr) { InvestmentStatement.new(@family, user: nil).send(:series_cache_key, :value, period) }
+    assert_not_equal after_format, after_locale, "a new locale kept the cached series"
   end
 
   test "series cache key changes when a share is revoked" do
@@ -1788,56 +2462,176 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_not_equal before, after, "a revoked share must not keep serving the series it was part of"
   end
 
-  test "average costs are preloaded in one query and agree with Holding#calculate_avg_cost" do
-    account = create_investment_account(balance: 10_000, currency: "USD")
-    plain = create_portfolio_security
-    fx = create_portfolio_security
-    transferred = create_portfolio_security
-    unlabelled = create_portfolio_security
-    tradeless = create_portfolio_security
-    future_only = create_portfolio_security
-    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: 10.days.ago.to_date, rate: 1.2)
+  test "gains series cache key changes when a holding's cost basis is edited by hand" do
+    account = create_investment_account(balance: 1000)
+    security = Security.create!(ticker: "AAPL", name: "Apple")
+    holding = Holding.create!(
+      account: account, security: security, date: Date.current,
+      qty: 10, price: 100, amount: 1000, currency: "USD"
+    )
+    period = Period.last_30_days
 
-    create_portfolio_trade(account: account, security: plain, qty: 10, price: 100, date: 10.days.ago.to_date)
-    create_portfolio_trade(account: account, security: plain, qty: 10, price: 120, date: 5.days.ago.to_date)
-    create_portfolio_trade(account: account, security: plain, qty: -5, price: 130, date: 3.days.ago.to_date)
-    # A EUR trade in a USD account: converted at the trade date's rate.
-    account.entries.create!(name: "EUR buy", date: 10.days.ago.to_date, amount: 500, currency: "EUR", entryable: Trade.new(qty: 5, price: 100, fee: 0, currency: "EUR", security: fx, investment_activity_label: "Buy"))
-    create_portfolio_trade(account: account, security: transferred, qty: 4, price: 50, date: 8.days.ago.to_date)
-    create_portfolio_trade(account: account, security: transferred, qty: 4, price: 60, date: 6.days.ago.to_date, label: "Transfer")
-    create_portfolio_trade(account: account, security: unlabelled, qty: 2, price: 30, date: 9.days.ago.to_date).entryable.update!(investment_activity_label: nil)
-    create_portfolio_trade(account: account, security: future_only, qty: 1, price: 999, date: Date.current)
+    gains_before = InvestmentStatement.new(@family).send(:series_cache_key, :gains, period)
 
-    [ plain, fx, transferred, unlabelled, tradeless, future_only ].each do |security|
-      Holding.create!(account: account, security: security, date: 1.day.ago.to_date, qty: 1, price: 100, amount: 100, currency: "USD")
+    # HoldingsController#update writes the holding alone: no sync completes
+    # and the account row is untouched, so the family key does not move.
+    travel 1.second do
+      holding.set_manual_cost_basis!(90)
     end
 
-    holdings = nil
-    queries = capture_sql_queries { holdings = @statement.holdings_with_avg_costs }
-    assert_equal 1, queries.grep(/FROM "trades"|JOIN trades/).size, "the fallback must be one query for every holding"
+    gains_after = InvestmentStatement.new(@family).send(:series_cache_key, :gains, period)
 
-    holdings.each do |holding|
-      expected = Holding.find(holding.id).send(:calculate_avg_cost)
-      actual = holding.avg_cost
-      if expected.nil?
-        assert_nil actual, holding.security.ticker
-      else
-        assert_in_delta expected.amount, actual.amount, 0.0001, holding.security.ticker
-        assert_equal expected.currency, actual.currency
-      end
+    # The value series reads balances, but every series is trimmed by
+    # provider holdings, so every key carries the holdings version, and a
+    # manual cost-basis edit, rare and made by hand, costs the value charts
+    # one cache miss.
+    assert_not_equal gains_before, gains_after, "a cost-basis edit must not keep serving the gains built before it"
+  end
+
+  test "gains series cache key changes when a holding is deleted" do
+    account = create_investment_account(balance: 1000)
+    security = Security.create!(ticker: "AAPL", name: "Apple")
+    holding = Holding.create!(
+      account: account, security: security, date: Date.current,
+      qty: 10, price: 100, amount: 1000, currency: "USD"
+    )
+    period = Period.last_30_days
+
+    before = InvestmentStatement.new(@family).send(:series_cache_key, :gains, period)
+    holding.destroy!
+    after = InvestmentStatement.new(@family).send(:series_cache_key, :gains, period)
+
+    assert_not_equal before, after
+  end
+
+  # A series cached under one history trim must not be served under another:
+  # the trim decides the series' first point, and nothing else in the key
+  # moves when only the trim does.
+  test "every series cache key changes with the history trim, and the series is trimmed by it" do
+    create_investment_account(balance: 1000)
+    period = Period.last_30_days
+    kinds = %i[value holdings_value gains]
+
+    earliest = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
+    common_statement = InvestmentStatement.new(@family)
+    common_statement.stubs(:series_history_start).returns(:common)
+    common = kinds.index_with { |kind| common_statement.send(:series_cache_key, kind, period) }
+
+    kinds.each { |kind| assert_not_equal earliest[kind], common[kind], "#{kind} key must carry the trim" }
+
+    Balance::LinkedInvestmentSeriesNormalizer.expects(:trim_to_supported_history)
+      .with(anything, has_entries(history_start: :common)).returns(:trimmed)
+    Rails.cache.stubs(:fetch).yields
+    common_statement.send(:fetch_series, :value, period) { |builder| builder.balance_series }
+  end
+
+  # Unlinking clears holdings.account_provider_id with update_all, which leaves
+  # updated_at alone. The supported-history trim reads that column, so the
+  # cached series must not outlive the link.
+  test "every series cache key changes when a provider link is removed" do
+    account = create_investment_account(balance: 1000)
+    provider = AccountProvider.create!(account: account, provider: plaid_accounts(:one))
+    security = Security.create!(ticker: "NVDA", name: "Nvidia")
+    Holding.create!(
+      account: account, security: security, date: Date.current,
+      qty: 10, price: 100, amount: 1000, currency: "USD", account_provider_id: provider.id
+    )
+    period = Period.last_30_days
+    kinds = %i[value holdings_value gains]
+
+    before = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
+    account.holdings.where(account_provider_id: provider.id).update_all(account_provider_id: nil)
+    after = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
+
+    kinds.each do |kind|
+      assert_not_equal before[kind], after[kind], "#{kind} series key survived the unlink"
     end
+  end
 
-    by_ticker = holdings.index_by { |h| h.security.ticker }
-    assert_in_delta 110, by_ticker[plain.ticker].avg_cost.amount, 0.0001
-    assert_in_delta 120, by_ticker[fx.ticker].avg_cost.amount, 0.0001
-    assert_nil by_ticker[transferred.ticker].avg_cost, "a transfer makes the position's cost unknown"
-    assert_in_delta 30, by_ticker[unlabelled.ticker].avg_cost.amount, 0.0001
-    assert_nil by_ticker[tradeless.ticker].avg_cost
-    assert_nil by_ticker[future_only.ticker].avg_cost, "a trade after the holding date does not count"
+  test "every series cache key changes when a holding is deleted" do
+    # Every series is trimmed to the supported-history start, which provider
+    # holdings decide, so the value and holdings-value charts depend on
+    # holding rows too, not only the gains series.
+    account = create_investment_account(balance: 1000)
+    security = Security.create!(ticker: "MSFT", name: "Microsoft")
+    holding = Holding.create!(
+      account: account, security: security, date: Date.current,
+      qty: 10, price: 100, amount: 1000, currency: "USD"
+    )
+    period = Period.last_30_days
+    kinds = %i[value holdings_value gains]
 
-    # The KPI readers use the preloaded answers: no trades query of their own.
-    kpi_queries = capture_sql_queries { @statement.unrealized_gains; @statement.unrealized_gains_trend; @statement.top_holdings(limit: 5) }
-    assert_empty kpi_queries.grep(/FROM "trades"|JOIN trades/)
+    before = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
+    holding.destroy!
+    after = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
+
+    kinds.each do |kind|
+      assert_not_equal before[kind], after[kind], "the #{kind} series must not keep its pre-deletion start date"
+    end
+  end
+
+  # The negative case for the key tests below: a key that moved on every
+  # request would pass all of them and never hit the cache.
+  test "every series cache key is reused while nothing it reads changes" do
+    create_investment_account(balance: 1000)
+    period = Period.last_30_days
+    kinds = %i[value holdings_value gains]
+
+    first = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
+    second = kinds.index_with { |kind| InvestmentStatement.new(@family.reload).send(:series_cache_key, kind, period) }
+
+    assert_equal first, second
+  end
+
+  # Every series is built in family.currency. A profile currency change
+  # neither syncs nor writes an account, so nothing else in the key moves.
+  test "every series cache key changes when the family currency changes" do
+    create_investment_account(balance: 1000)
+    period = Period.last_30_days
+    kinds = %i[value holdings_value gains]
+
+    before = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
+    @family.update!(currency: "EUR")
+    after = kinds.index_with { |kind| InvestmentStatement.new(@family.reload).send(:series_cache_key, kind, period) }
+
+    kinds.each do |kind|
+      assert_not_equal before[kind], after[kind], "the #{kind} series must not keep serving amounts in the old currency"
+    end
+  end
+
+  # An account with no holdings that is not the most recently updated one
+  # leaves the holdings version, the sync time and accounts.maximum(:updated_at)
+  # where they were before it existed in the cache, so only the account count
+  # can tell the post-deletion key from the one that still includes it.
+  test "every series cache key changes when an account without holdings is deleted" do
+    create_investment_account(balance: 1000)
+    cash_only = create_investment_account(balance: 500)
+    cash_only.update_column(:updated_at, 1.year.ago)
+    period = Period.last_30_days
+    kinds = %i[value holdings_value gains]
+
+    before = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
+    cash_only.destroy!
+    after = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
+
+    kinds.each do |kind|
+      assert_not_equal before[kind], after[kind], "the #{kind} series must not keep counting the deleted account"
+    end
+  end
+
+  test "totals cache invalidates when family currency changes" do
+    create_investment_account(balance: 500)
+    period = Period.last_30_days
+
+    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
+    dummy_result = { contributions: 0, withdrawals: 0, buys: 0, sells: 0, dividends: 0, interest: 0, fees: 0, trades_count: 0 }
+    InvestmentStatement::Totals.expects(:new).twice.returns(stub(call: dummy_result))
+
+    statement = InvestmentStatement.new(@family)
+    statement.totals(period: period)
+
+    @family.update!(currency: "EUR")
+    InvestmentStatement.new(@family.reload).totals(period: period)
   end
 
   test "totals cache invalidates when an exchange rate is stored" do
@@ -1852,6 +2646,57 @@ class InvestmentStatementTest < ActiveSupport::TestCase
 
     ExchangeRate.create!(from_currency: "KRW", to_currency: "USD", date: Date.current, rate: 0.00075)
     InvestmentStatement.new(@family.reload).totals(period: period)
+  end
+
+  # Two parcels of one security, materialised the way a sync does: 60 bought on
+  # 2024-01-10 at $12 and 40 on 2024-03-05 at $20 (blended $15.20), then 40 sold
+  # on 2024-06-01 at $25 and priced at $30 the day after. Average cost relieves
+  # the sale at the blend, so every figure below follows from $15.20, not from
+  # either parcel's own price.
+  test "investment statement figures on the two-parcel fixture" do
+    travel_to Time.zone.local(2024, 6, 2, 12) do
+      account, security, sale = materialize_two_parcel_example(first_parcel_label: "Buy")
+
+      assert_equal 12, cost_basis_on(account, security, Date.new(2024, 3, 4)), "the first parcel alone"
+      assert_equal BigDecimal("15.2"), cost_basis_on(account, security, Date.new(2024, 5, 31)), "both parcels, before the sale"
+      assert_equal BigDecimal("15.2"), cost_basis_on(account, security, Date.new(2024, 6, 1)), "the sale relieves at the blend"
+
+      holding = @statement.current_holdings.first
+      assert_equal 60, holding.qty
+      assert_equal Money.new(BigDecimal("15.2"), "USD"), holding.avg_cost
+      # 60 x $30 = $1,800 against 60 x $15.20 = $912.
+      assert_equal Money.new(1800, "USD"), holding.trend.current
+      assert_equal Money.new(912, "USD"), holding.trend.previous
+      assert_equal 888, @statement.unrealized_gains
+
+      # 40 x $25 = $1,000 against 40 x $15.20 = $608.
+      gain = sale.realized_gain_loss
+      assert_equal Money.new(1000, "USD"), gain.current
+      assert_equal Money.new(608, "USD"), gain.previous
+      assert_equal Money.new(392, "USD"), gain.value
+    end
+  end
+
+  # The same fixture with the first parcel transferred in rather than bought.
+  # Its cost is unknown, and today that makes the whole position unknown on
+  # every date it is held: the $20 parcel's own price is not applied to the
+  # transferred units, and the sale has no realized gain.
+  test "investment statement figures on the two-parcel fixture with the first parcel transferred in" do
+    travel_to Time.zone.local(2024, 6, 2, 12) do
+      account, security, sale = materialize_two_parcel_example(first_parcel_label: Trade::TRANSFER_LABEL)
+
+      assert_nil cost_basis_on(account, security, Date.new(2024, 3, 4))
+      assert_nil cost_basis_on(account, security, Date.new(2024, 5, 31)), "not the $20 parcel's price"
+      assert_nil cost_basis_on(account, security, Date.new(2024, 6, 2))
+
+      holding = @statement.current_holdings.first
+      assert_equal 60, holding.qty
+      assert_nil holding.avg_cost
+      assert_nil holding.trend
+      assert_equal 0, @statement.unrealized_gains
+
+      assert_nil sale.realized_gain_loss
+    end
   end
 
   # ---------------------------------------------- allocation by classification
@@ -1871,11 +2716,9 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_equal 1000, segments["liquidity"].amount.amount, "the account's cash is liquidity"
   end
 
-  # The case every family is in until the provider and default slices land, and
-  # the reason the bucket has to be a real segment. `Portfolio::SectionRegistry`
-  # hides the allocation section when a grouping returns nothing, so without it
-  # an unclassified portfolio loses the section rather than being told it has
-  # nothing classified yet.
+  # The bucket has to be a real segment: a portfolio of unclassified
+  # securities is told it has nothing classified yet rather than handed an
+  # empty list a caller would read as "nothing to show".
   test "an entirely unclassified portfolio gets one Unclassified segment, not an empty list" do
     account = create_investment_account(balance: 1000, cash_balance: 0)
     security = create_classified_security(asset_class: nil, asset_sub_class: nil)
@@ -1889,10 +2732,9 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_in_delta 100, segments.first.weight, 0.01
   end
 
-  # The placement that the obvious implementation gets wrong. A cash balance is
-  # liquidity, and it is cash as a sub-class -- but it has no sector and no
-  # region, and putting it in one would invent an exposure the family does not
-  # have.
+  # A cash balance is liquidity, and it is cash as a sub-class -- but it has
+  # no sector and no region, and putting it in one would invent an exposure
+  # the family does not have.
   test "cash lands in liquidity by asset class and in Unclassified by sector" do
     account = create_investment_account(balance: 1000, cash_balance: 1000)
 
@@ -1910,17 +2752,13 @@ class InvestmentStatementTest < ActiveSupport::TestCase
   end
 
   # A non-primary-currency cash POSITION is a real holding -- Security.cash_for
-  # creates one per currency -- and reading its classification column alone
-  # filed the family's euros under Unclassified while the account's own euro
-  # cash balance sat under Liquidity: two answers for the same money on one
-  # chart.
+  # creates one per currency -- and its classification columns may be empty.
+  # Reading the column alone would file the family's euros under Unclassified
+  # while the account's own cash balance sits under Liquidity: two answers for
+  # the same money on one chart.
   #
-  # The columns are emptied deliberately. When this test was written nothing
-  # populated them; `Security#apply_default_asset_class` now fills a cash
-  # security with liquidity/cash on create, so leaving them as created would
-  # exercise the DEFAULTS rather than the `cash?` fallback this test is for --
-  # and the original precondition (`assert_nil` on a fresh row) fails outright.
-  # `update_columns` bypasses the callback that would put them straight back.
+  # The columns are emptied with `update_columns` so the test exercises the
+  # `cash?` rule whatever a callback or default would otherwise put there.
   test "a cash holding is liquidity, whatever its classification columns say" do
     account = create_investment_account(balance: 2000, cash_balance: 0)
     cash_security = Security.create!(ticker: "CASH-EUR-#{SecureRandom.hex(3)}", kind: "cash", offline: true)
@@ -2009,16 +2847,12 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     create_investment_account(balance: 1000, cash_balance: 1000)
     create_investment_account(balance: 500, cash_balance: 500)
 
-    [ false, true ].each do |look_through|
-      [ nil, "liquidity" ].each do |parent|
-        rows = @statement.allocation_children("asset_sub_class", "cash", look_through: look_through, parent: parent)
+    [ nil, "liquidity" ].each do |parent|
+      rows = @statement.allocation_children("asset_sub_class", "cash", parent: parent)
 
-        assert_equal [ "cash" ], rows.map(&:id),
-                     "look_through=#{look_through} parent=#{parent.inspect}: account cash was not one position"
-        assert_equal 1500, rows.first.amount.amount,
-                     "look_through=#{look_through} parent=#{parent.inspect}: the position was not both accounts' cash"
-        assert_equal I18n.t("models.investment_statement.cash"), rows.first.name
-      end
+      assert_equal [ "cash" ], rows.map(&:id), "parent=#{parent.inspect}: account cash was not one position"
+      assert_equal 1500, rows.first.amount.amount, "parent=#{parent.inspect}: the position was not both accounts' cash"
+      assert_equal I18n.t("models.investment_statement.cash"), rows.first.name
     end
   end
 
@@ -2029,14 +2863,12 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     create_investment_account(balance: 1000, cash_balance: 1000, currency: "EUR")
     ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: Date.current, rate: 1.1)
 
-    [ false, true ].each do |look_through|
-      liquidity = @statement.allocation_by("asset_class", look_through: look_through).find { |s| s.id == "liquidity" }
-      cash_sub = @statement.allocation_children("asset_class", "liquidity", look_through: look_through).find { |s| s.id == "cash" }
-      position = @statement.allocation_children("asset_sub_class", "cash", look_through: look_through, parent: "liquidity").sole
+    liquidity = @statement.allocation_by("asset_class").find { |s| s.id == "liquidity" }
+    cash_sub = @statement.allocation_children("asset_class", "liquidity").find { |s| s.id == "cash" }
+    position = @statement.allocation_children("asset_sub_class", "cash", parent: "liquidity").sole
 
-      [ liquidity, cash_sub, position ].each_with_index do |segment, level|
-        assert_equal 1100, segment.amount.amount, "look_through=#{look_through} level #{level}: EUR cash was not converted"
-      end
+    [ liquidity, cash_sub, position ].each_with_index do |segment, level|
+      assert_equal 1100, segment.amount.amount, "level #{level}: EUR cash was not converted"
     end
   end
 
@@ -2050,27 +2882,23 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     Holding.create!(account: margin, security: create_classified_security(asset_class: "equity", asset_sub_class: "stock"),
                     date: Date.current, qty: 1, price: 500, amount: 500, currency: "USD")
 
-    [ false, true ].each do |look_through|
-      parent = @statement.allocation_children("asset_class", "liquidity", look_through: look_through).find { |r| r.id == "cash" }
-      rows = @statement.allocation_children("asset_sub_class", "cash", look_through: look_through, parent: "liquidity")
+    parent = @statement.allocation_children("asset_class", "liquidity").find { |r| r.id == "cash" }
+    rows = @statement.allocation_children("asset_sub_class", "cash", parent: "liquidity")
 
-      assert_equal 1000, parent.amount.amount, "look_through=#{look_through}: precondition, the parent counts positive cash only"
-      assert_equal [ 1000 ], rows.map { |r| r.amount.amount },
-                   "look_through=#{look_through}: the child cash row disagreed with its parent"
-    end
+    assert_equal 1000, parent.amount.amount, "precondition: the parent counts positive cash only"
+    assert_equal [ 1000 ], rows.map { |r| r.amount.amount }, "the child cash row disagreed with its parent"
   end
 
-  # Account cash sits on Liquidity/Cash only. Opening another asset class's
-  # sub-class that happens to share no name with it must not pick it up.
+  # Account cash sits on Liquidity/Cash only.
   test "account cash is not listed under a cash sub-class reached from another asset class" do
     create_investment_account(balance: 1000, cash_balance: 1000)
+    assert_not_empty @statement.allocation_children("asset_sub_class", "cash", parent: "liquidity"),
+                     "precondition: the cash is listed under Liquidity/Cash"
 
-    [ false, true ].each do |look_through|
-      assert_empty @statement.allocation_children("asset_sub_class", "cash", look_through: look_through, parent: "equity"),
-                   "look_through=#{look_through}: account cash was filed under equity"
-      assert_empty @statement.allocation_children("asset_sub_class", "stock", look_through: look_through, parent: "liquidity"),
-                   "look_through=#{look_through}: account cash was listed outside the cash sub-class"
-    end
+    assert_empty @statement.allocation_children("asset_sub_class", "cash", parent: "equity"),
+                 "account cash was filed under equity"
+    assert_empty @statement.allocation_children("asset_sub_class", "stock", parent: "liquidity"),
+                 "account cash was listed outside the cash sub-class"
   end
 
   # One security held in a USD and a EUR account is one position of its whole
@@ -2083,18 +2911,15 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     Holding.create!(account: usd, security: etf, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
     Holding.create!(account: eur, security: etf, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "EUR")
 
-    [ false, true ].each do |look_through|
-      rows = @statement.allocation_children("asset_sub_class", "etf", look_through: look_through, parent: "equity")
+    rows = @statement.allocation_children("asset_sub_class", "etf", parent: "equity")
 
-      assert_equal [ etf.id ], rows.map(&:id), "look_through=#{look_through}: the security was listed once per account"
-      assert_in_delta 2100, rows.first.amount.amount, 0.0001,
-                      "look_through=#{look_through}: 1,000 USD plus 1,000 EUR at 1.1 is 2,100"
-      assert_in_delta 100, rows.first.weight, 0.01
-    end
+    assert_equal [ etf.id ], rows.map(&:id), "the security was listed once per account"
+    assert_in_delta 2100, rows.first.amount.amount, 0.0001, "1,000 USD plus 1,000 EUR at 1.1 is 2,100"
+    assert_in_delta 100, rows.first.weight, 0.01
   end
 
-  # At every level, each bucket's children add up to the bucket. Asserted from
-  # both entry points of the ladder, on a portfolio with every kind of row the
+  # At every level, each bucket's children add up to the bucket, from both
+  # entry points of the ladder, on a portfolio with every kind of row the
   # bottom level can hold: account cash in several accounts (one negative), a
   # cash security, and one security across two accounts.
   test "every allocation level sums to the bucket above it" do
@@ -2109,26 +2934,22 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     Holding.create!(account: first, security: bond, date: Date.current, qty: 1, price: 800, amount: 800, currency: "USD")
     Holding.create!(account: first, security: cash_security, date: Date.current, qty: 1, price: 300, amount: 300, currency: "USD")
 
-    [ false, true ].each do |look_through|
-      @statement.allocation_by("asset_class", look_through: look_through).each do |klass|
-        subs = @statement.allocation_children("asset_class", klass.id, look_through: look_through)
-        assert_in_delta klass.amount.amount, subs.sum { |s| s.amount.amount }, 0.0001,
-                        "look_through=#{look_through}: #{klass.id}'s sub-classes did not sum to it"
+    @statement.allocation_by("asset_class").each do |klass|
+      subs = @statement.allocation_children("asset_class", klass.id)
+      assert_in_delta klass.amount.amount, subs.sum { |s| s.amount.amount }, 0.0001, "#{klass.id}'s sub-classes did not sum to it"
 
-        subs.each do |sub|
-          positions = @statement.allocation_children("asset_sub_class", sub.id, look_through: look_through, parent: klass.id)
-          assert_in_delta sub.amount.amount, positions.sum { |p| p.amount.amount }, 0.0001,
-                          "look_through=#{look_through}: #{klass.id}/#{sub.id}'s positions did not sum to it"
-          assert_equal positions.map(&:id).uniq, positions.map(&:id),
-                       "look_through=#{look_through}: #{klass.id}/#{sub.id} listed a position twice"
-        end
-      end
-
-      @statement.allocation_by("asset_sub_class", look_through: look_through).each do |sub|
-        positions = @statement.allocation_children("asset_sub_class", sub.id, look_through: look_through)
+      subs.each do |sub|
+        positions = @statement.allocation_children("asset_sub_class", sub.id, parent: klass.id)
         assert_in_delta sub.amount.amount, positions.sum { |p| p.amount.amount }, 0.0001,
-                        "look_through=#{look_through}: #{sub.id}'s positions did not sum to it from the sub-class grouping"
+                        "#{klass.id}/#{sub.id}'s positions did not sum to it"
+        assert_equal positions.map(&:id).uniq, positions.map(&:id), "#{klass.id}/#{sub.id} listed a position twice"
       end
+    end
+
+    @statement.allocation_by("asset_sub_class").each do |sub|
+      positions = @statement.allocation_children("asset_sub_class", sub.id)
+      assert_in_delta sub.amount.amount, positions.sum { |p| p.amount.amount }, 0.0001,
+                      "#{sub.id}'s positions did not sum to it from the sub-class grouping"
     end
   end
 
@@ -2141,15 +2962,12 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     Holding.create!(account: account, security: big, date: Date.current, qty: 1, price: 2000, amount: 2000, currency: "USD")
     Holding.create!(account: account, security: small, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
 
-    [ false, true ].each do |look_through|
-      rows = @statement.allocation_children("asset_sub_class", "stock", look_through: look_through, parent: "equity")
+    rows = @statement.allocation_children("asset_sub_class", "stock", parent: "equity")
 
-      assert_equal [ [ big.id, "Big", 2000, BigDecimal("66.67") ], [ small.id, "Small", 1000, BigDecimal("33.33") ] ],
-                   rows.map { |r| [ r.id, r.name, r.amount.amount, r.weight ] },
-                   "look_through=#{look_through}"
-      assert_empty @statement.allocation_children("asset_sub_class", "cash", look_through: look_through, parent: "liquidity"),
-                   "look_through=#{look_through}: a cash position appeared with no cash to show"
-    end
+    assert_equal [ [ big.id, "Big", 2000, BigDecimal("66.67") ], [ small.id, "Small", 1000, BigDecimal("33.33") ] ],
+                 rows.map { |r| [ r.id, r.name, r.amount.amount, r.weight ] }
+    assert_empty @statement.allocation_children("asset_sub_class", "cash", parent: "liquidity"),
+                 "a cash position appeared with no cash to show"
   end
 
   # A sector has no sub-sector here, and inventing one would be a different
@@ -2164,184 +2982,10 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     end
   end
 
-  # #201 shipped this level FLAT, because the parents came from the constituents
-  # while the children read the fund's own columns and the two contradicted each
-  # other. #217 settled the product question -- show the constituents -- so both
-  # levels now slice `look_through_rows` and the ladder opens again.
-  #
-  # This test asserted `assert_empty` until #217. It was right for the interim
-  # state and is wrong for the decided one, so it is rewritten rather than
-  # deleted: the guarantee it protects is not "no children" but "the children
-  # belong to the parent above them".
-  test "a looked-through asset class opens onto its constituents' sub-classes" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    create_classified_security(ticker: "SHR9", asset_class: "equity", asset_sub_class: "stock")
-    create_classified_security(ticker: "BND9", asset_class: "fixed_income", asset_sub_class: "bond")
-    fund = create_classified_security(ticker: "MIX9", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "SHR9", name: "A share", weight: 60)
-    fund.constituents.create!(ticker: "BND9", name: "A bond", weight: 40)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    equity = @statement.allocation_children("asset_class", "equity", look_through: true).index_by(&:id)
-    fixed = @statement.allocation_children("asset_class", "fixed_income", look_through: true).index_by(&:id)
-
-    assert_equal [ "stock" ], equity.keys, "the equity portion opened onto the fund's own sub-class"
-    assert_equal 600, equity["stock"].amount.amount.to_i
-    assert_equal [ "bond" ], fixed.keys, "the bond portion had no children of its own"
-    assert_equal 400, fixed["bond"].amount.amount.to_i
-  end
-
-  # The bottom of the ladder, which is the level look-through exists for: the
-  # sub-class opens onto the CONSTITUENTS, named from the constituent row.
-  test "a looked-through sub-class opens onto the constituents themselves" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    share = create_classified_security(ticker: "SHR8", asset_class: "equity", asset_sub_class: "stock")
-    fund = create_classified_security(ticker: "MIX8", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "SHR8", name: "A share", weight: 100)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    rows = @statement.allocation_children("asset_sub_class", "stock", look_through: true)
-
-    # Keyed on the security the constituent RESOLVED to, not on its ticker, so
-    # it can merge with the same security held directly. The label still comes
-    # from the constituent row.
-    assert_equal [ share.id ], rows.map(&:id), "the bottom row was the fund, not what it holds"
-    assert_equal "A share", rows.first.name, "the row was not named from the constituent"
-    assert_equal 1000, rows.first.amount.amount.to_i
-  end
-
-  # One exposure is one row however it is reached. Holding a share directly AND
-  # inside a fund used to render it twice -- the direct row keyed on
-  # `security_id`, the constituent row on its ticker -- which is the one case
-  # none of the tests above covered, and it made the bottom level overstate the
-  # number of positions while each row understated the exposure.
-  test "a security held directly and through a fund is one row, not two" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    share = create_classified_security(ticker: "SHR9", asset_class: "equity", asset_sub_class: "stock")
-    fund = create_classified_security(ticker: "MIX9", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "SHR9", name: "A share", weight: 100)
-    Holding.create!(account: account, security: share, date: Date.current, qty: 1, price: 400, amount: 400, currency: "USD")
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 600, amount: 600, currency: "USD")
-
-    rows = @statement.allocation_children("asset_sub_class", "stock", look_through: true)
-
-    assert_equal [ share.id ], rows.map(&:id), "the same exposure rendered as two rows"
-    assert_equal 1000, rows.first.amount.amount.to_i,
-                 "400 held directly plus 600 through the fund is one 1,000 exposure"
-    assert_equal share.name.presence || share.ticker, rows.first.name,
-                 "a position held directly is named by its own security, not by a fund's label for it"
-  end
-
-  # A directly held position must not vanish when the toggle goes on.
-  test "a non-fund holding still appears in the looked-through ladder" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    direct = create_classified_security(ticker: "DIR1", asset_class: "equity", asset_sub_class: "stock")
-    Holding.create!(account: account, security: direct, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    rows = @statement.allocation_children("asset_sub_class", "stock", look_through: true)
-
-    assert_equal [ direct.id ], rows.map(&:id), "a directly held position was dropped by look-through"
-    assert_equal 1000, rows.first.amount.amount.to_i
-  end
-
-  # A fund whose constituent weights sum to zero has no usable split, so
-  # `constituent_weights_for` returns nothing and the fund falls back to ONE row
-  # for itself, from its own columns -- at the bottom level as well as above it.
-  # The rows are present, so this is not the "no constituents" path the non-fund
-  # test above already covers.
-  test "a fund whose constituent weights sum to zero is its own bottom row" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    create_classified_security(ticker: "ZSH1", asset_class: "equity", asset_sub_class: "stock")
-    fund = create_classified_security(ticker: "ZFND1", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "ZSH1", name: "A share", weight: 0)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    stock = @statement.allocation_children("asset_sub_class", "stock", look_through: true, parent: "equity")
-    etf = @statement.allocation_children("asset_sub_class", "etf", look_through: true, parent: "equity")
-
-    assert_empty stock, "a zero-weight constituent was given a share of the fund"
-    assert_equal [ fund.id ], etf.map(&:id), "the fund did not fall back to a row for itself"
-    assert_equal 1000, etf.first.amount.amount.to_i
-  end
-
-  # A "top holdings" feed can stop at 80. The unlisted 20 is not the listed
-  # names' to carry: spreading it pro rata showed each of them at 1.25 times its
-  # real share (#269). It is the fund's unlisted remainder, so it is filed as
-  # unclassified at every level, and each level still adds up to the fund.
-  test "a fund listing 80% of its holdings shows the other 20% as unclassified at every level" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    first = create_classified_security(ticker: "PSH1", asset_class: "equity", asset_sub_class: "stock")
-    second = create_classified_security(ticker: "PSH2", asset_class: "equity", asset_sub_class: "stock")
-    fund = create_classified_security(ticker: "PFND1", name: "Partial Fund", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "PSH1", name: "First share", weight: 50)
-    fund.constituents.create!(ticker: "PSH2", name: "Second share", weight: 30)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    classes = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
-    assert_equal 800, classes["equity"].amount.amount.to_i, "the listed 80% is 800 of the fund, not all of it"
-    assert_equal 200, classes[InvestmentStatement::UNCLASSIFIED].amount.amount.to_i,
-                 "the unlisted 20% was spread over the listed names instead of shown"
-
-    equity_subs = @statement.allocation_children("asset_class", "equity", look_through: true).index_by(&:id)
-    unclassified_subs = @statement.allocation_children("asset_class", InvestmentStatement::UNCLASSIFIED, look_through: true).index_by(&:id)
-    assert_equal 800, equity_subs["stock"].amount.amount.to_i
-    assert_equal 200, unclassified_subs[InvestmentStatement::UNCLASSIFIED].amount.amount.to_i
-
-    stock = @statement.allocation_children("asset_sub_class", "stock", look_through: true, parent: "equity").index_by(&:id)
-    assert_equal 500, stock[first.id].amount.amount.to_i, "50 of the fund is 500, not 50/80 of it"
-    assert_equal 300, stock[second.id].amount.amount.to_i, "30 of the fund is 300, not 30/80 of it"
-
-    remainder = @statement.allocation_children(
-      "asset_sub_class", InvestmentStatement::UNCLASSIFIED, look_through: true, parent: InvestmentStatement::UNCLASSIFIED
-    )
-    assert_equal 1, remainder.size, "the remainder is one row for the fund"
-    assert_equal 200, remainder.first.amount.amount.to_i
-    assert_equal I18n.t("models.investment_statement.unlisted_constituents", fund: "Partial Fund"), remainder.first.name
-
-    assert_equal 1000, classes.values.sum { |s| s.amount.amount }.to_i, "the levels no longer add up to the fund"
-  end
-
-  # Where "short of 100" starts. Rounding drift is not a remainder: a list at
-  # 99.00 or above is the whole fund and is normalised against its own sum, as
-  # before. Below it, the shortfall is shown.
-  test "a list summing to 99.00 is the whole fund, with no remainder" do
-    classes = asset_classes_for_listed_weights(60, BigDecimal("39.00"))
-
-    assert_nil classes[InvestmentStatement::UNCLASSIFIED], "rounding drift at 99.00 was shown as a remainder"
-    assert_equal 1000, classes["equity"].amount.amount.to_i
-  end
-
-  test "a list summing to 98.99 leaves 1.01% of the fund unlisted" do
-    classes = asset_classes_for_listed_weights(60, BigDecimal("38.99"))
-
-    assert_equal BigDecimal("10.10"), classes[InvestmentStatement::UNCLASSIFIED].amount.amount
-    assert_equal BigDecimal("989.90"), classes["equity"].amount.amount
-  end
-
-  # Out of scope for #269, and pinned so it stays that way: a list over 100
-  # (overlapping share classes, leverage) is still divided by its own sum, so
-  # the listed names are scaled down and nothing is left over.
-  test "a list over 100 is still divided by its own sum" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    first = create_classified_security(ticker: "OVR1", asset_class: "equity", asset_sub_class: "stock")
-    second = create_classified_security(ticker: "OVR2", asset_class: "equity", asset_sub_class: "stock")
-    fund = create_classified_security(ticker: "OVRF", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "OVR1", name: "First", weight: 60)
-    fund.constituents.create!(ticker: "OVR2", name: "Second", weight: 60)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    stock = @statement.allocation_children("asset_sub_class", "stock", look_through: true, parent: "equity").index_by(&:id)
-    classes = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
-
-    assert_equal 500, stock[first.id].amount.amount.to_i
-    assert_equal 500, stock[second.id].amount.amount.to_i
-    assert_nil classes[InvestmentStatement::UNCLASSIFIED], "an over-100 list left a remainder"
-  end
-
-  # A sub-class NAME is not unique across asset classes -- `unclassified` is
-  # reachable from every one of them -- so the bottom level has to be told which
-  # branch it hangs from. Without it, opening equity's `unclassified` also lists
-  # fixed income's, and the level reports more money than the child above it.
+  # A sub-class name is not unique across asset classes, so the bottom level is
+  # scoped to the branch it hangs from. Without it, opening equity's
+  # `unclassified` also lists fixed income's, and the level reports more money
+  # than the child above it.
   test "an unclassified sub-class opens onto its own asset class only" do
     account = create_investment_account(balance: 1000, cash_balance: 0)
     # asset_class set, asset_sub_class left blank -> UNCLASSIFIED in both classes.
@@ -2350,17 +2994,12 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     Holding.create!(account: account, security: share, date: Date.current, qty: 1, price: 600, amount: 600, currency: "USD")
     Holding.create!(account: account, security: bond, date: Date.current, qty: 1, price: 400, amount: 400, currency: "USD")
 
-    [ false, true ].each do |look_through|
-      rows = @statement.allocation_children(
-        "asset_sub_class", InvestmentStatement::UNCLASSIFIED,
-        look_through: look_through, parent: "equity"
-      )
+    rows = @statement.allocation_children("asset_sub_class", InvestmentStatement::UNCLASSIFIED, parent: "equity")
 
-      assert_equal [ share.id ], rows.map(&:id),
-                   "look_through=#{look_through}: fixed income's unclassified position leaked into equity's"
-      assert_equal 600, rows.sum { |r| r.amount.amount }.to_i,
-                   "look_through=#{look_through}: the bottom level reported more than its parent holds"
-    end
+    assert_equal [ share.id ], rows.map(&:id),
+                 "fixed income's unclassified position leaked into equity's"
+    assert_equal 600, rows.sum { |r| r.amount.amount }.to_i,
+                 "the bottom level reported more than its parent holds"
   end
 
   # `build_segments` drops a non-positive ROW, which is right for a row but
@@ -2378,260 +3017,70 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     # lands in production: a write that skips validation.
     corrupt.update_columns(amount: -500)
 
-    [ false, true ].each do |look_through|
-      # The TOP level too, not just the two below it. The first pass at this
-      # routed the child paths through the positive filter and left the segment
-      # builders on the unfiltered holdings, so the ladder still disagreed with
-      # itself -- one level up from where the test was looking (CodeRabbit).
-      top = @statement.allocation_by("asset_class", look_through: look_through)
-      equity = top.find { |r| r.id == "equity" }
-      parent = @statement.allocation_children("asset_class", "equity", look_through: look_through)
-      stock = parent.find { |r| r.id == "stock" }
-      bottom = @statement.allocation_children(
-        "asset_sub_class", "stock", look_through: look_through, parent: "equity"
-      )
+    top = @statement.allocation_by("asset_class")
+    equity = top.find { |r| r.id == "equity" }
+    parent = @statement.allocation_children("asset_class", "equity")
+    stock = parent.find { |r| r.id == "stock" }
+    bottom = @statement.allocation_children("asset_sub_class", "stock", parent: "equity")
 
-      assert_equal 1000, equity.amount.amount.to_i,
-                   "look_through=#{look_through}: the top-level segment netted the corrupt row in"
-      assert_equal 1000, stock.amount.amount.to_i,
-                   "look_through=#{look_through}: the negative row netted against the good one a level up"
-      assert_equal 1000, bottom.sum { |r| r.amount.amount }.to_i,
-                   "look_through=#{look_through}: the bottom level disagreed with its parent"
-      assert_equal [ good.id ], bottom.map(&:id),
-                   "look_through=#{look_through}: the corrupt position was still listed"
+    assert_equal 1000, equity.amount.amount.to_i, "the top-level segment netted the corrupt row in"
+    assert_equal 1000, stock.amount.amount.to_i, "the negative row netted against the good one a level up"
+    assert_equal 1000, bottom.sum { |r| r.amount.amount }.to_i, "the bottom level disagreed with its parent"
+    assert_equal [ good.id ], bottom.map(&:id), "the corrupt position was still listed"
+  end
+
+  test "every allocation grouping measures the same portfolio" do
+    # One account holding securities plus cash, one all-cash: the shape the
+    # groupings could disagree on, since each reads the holdings plus each
+    # account's cash.
+    mixed = create_investment_account(balance: 10_000, cash_balance: 2_000)
+    create_investment_account(balance: 3_000, cash_balance: 3_000)
+    security = create_portfolio_security
+    Holding.create!(account: mixed, security: security, date: Date.current, qty: 80, price: 100, amount: 8_000, currency: "USD")
+
+    totals = InvestmentStatement::ALLOCATION_GROUPINGS.to_h do |by|
+      segments = @statement.allocation_by(by)
+      assert_in_delta 100.0, segments.sum(&:weight), 0.01, "#{by} weights must sum to 100"
+      [ by, segments.sum { |segment| segment.amount.amount } ]
     end
+
+    assert_equal [ @statement.portfolio_value ], totals.values.uniq,
+      "every grouping must add up to the portfolio value: #{totals.inspect}"
   end
 
-  # The property #201's defect actually broke: a level accounts for all of the
-  # level above it.
-  test "looked-through children sum to their parent" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    create_classified_security(ticker: "SHR7", asset_class: "equity", asset_sub_class: "stock")
-    create_classified_security(ticker: "ETF7", asset_class: "equity", asset_sub_class: "etf")
-    fund = create_classified_security(ticker: "MIX7", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "SHR7", name: "A share", weight: 70)
-    fund.constituents.create!(ticker: "ETF7", name: "A nested fund", weight: 30)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    parent = @statement.allocation_by("asset_class", look_through: true).find { |s| s.id == "equity" }
-    children = @statement.allocation_children("asset_class", "equity", look_through: true)
-
-    assert_equal parent.amount.amount, children.sum { |c| c.amount.amount },
-                 "the sub-class level did not account for all of its parent"
-  end
-
-  # An ambiguous constituent (#214) has no resolved Security, so it is
-  # UNCLASSIFIED at both levels -- but it is still NAMED, because the label comes
-  # from the constituent row rather than from the listing we could not choose.
-  test "an ambiguous constituent is unclassified at both levels and still named" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    create_classified_security(ticker: "DUAL7", exchange_operating_mic: "XLON", asset_class: "equity")
-    create_classified_security(ticker: "DUAL7", exchange_operating_mic: "XNAS", asset_class: "fixed_income")
-    fund = create_classified_security(ticker: "AMB7", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "DUAL7", name: "Dual listing", weight: 100)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    children = @statement.allocation_children("asset_class", InvestmentStatement::UNCLASSIFIED, look_through: true)
-    rows = @statement.allocation_children("asset_sub_class", InvestmentStatement::UNCLASSIFIED, look_through: true)
-
-    assert_equal [ InvestmentStatement::UNCLASSIFIED ], children.map(&:id)
-    assert_equal 1000, children.first.amount.amount.to_i, "an ambiguous constituent lost its value"
-    assert_equal "Dual listing", rows.first.name,
-                 "the row fell back to the ticker instead of the constituent's own name"
-  end
-
-  # The design claim of #217 is that no ladder level costs a query: every level
-  # slices one memoised row set, built from reads the parent segments already
-  # paid for. Measured as ONE fund against THREE so the comparison isolates fund
-  # count rather than a dozen unrelated first-call costs.
-  test "opening the looked-through ladder does not add a query per fund" do
-    account = create_investment_account(balance: 5000, cash_balance: 0)
-    add_laddered_fund(account, 0)
-
-    one = capture_sql_queries { drill_whole_ladder(InvestmentStatement.new(@family)) }.size
-
-    add_laddered_fund(account, 1)
-    add_laddered_fund(account, 2)
-
-    statement = InvestmentStatement.new(@family)
-    three = capture_sql_queries { drill_whole_ladder(statement) }.size
-
-    assert_not_empty statement.allocation_children("asset_class", "equity", look_through: true),
-                     "the ladder returned nothing, so the query count means nothing"
-    assert_equal one, three,
-                 "tripling the funds changed the query count, so a level is deriving per fund"
-  end
-
-  # ---------------------------------------- #214 ambiguous constituent tickers
-
-  # `securities` allows one ticker on several exchanges, and the resolver used
-  # `index_by`, which keeps whichever row Postgres returned last. The surviving
-  # row supplied the asset class the fund's slice was filed under, so the same
-  # portfolio could classify the same money differently on two runs while the
-  # total stayed right.
+  # ------------------------------------------ one cash rule for every grouping
   #
-  # The household's own position is the best evidence of which listing is meant.
-  test "a colliding ticker resolves to the listing the family holds" do
-    account = create_investment_account(balance: 2000, cash_balance: 0)
-    held = create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON",
-                                      asset_class: "fixed_income", asset_sub_class: "bond")
-    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS",
-                               asset_class: "equity", asset_sub_class: "stock")
-    fund = create_classified_security(ticker: "FUND1", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "DUAL", name: "Dual listing", weight: 100)
+  # Account cash is each account's balance less its allocatable holdings, in
+  # the family currency, positive only. Every grouping, and every level of the
+  # asset-class drill-down, files that one figure, so all of them sum to
+  # T = sum over accounts of max(balance, holdings).
 
-    Holding.create!(account: account, security: held, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+  # A balance no holding accounts for and no cash_balance explains -- a manual
+  # crypto account, an account never synced -- is cash in every grouping.
+  test "every grouping sums to the same total when an account has a balance and no holdings" do
+    coherent = create_investment_account(balance: 3000, cash_balance: 1000)
+    create_crypto_account(balance: 10_000, cash_balance: 0)
+    stock = create_classified_security(asset_class: "equity", asset_sub_class: "stock")
+    Holding.create!(account: coherent, security: stock, date: Date.current, qty: 1, price: 2000, amount: 2000, currency: "USD")
 
-    segments = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
-
-    assert_equal 2000, segments["fixed_income"].amount.amount.to_i,
-                 "the fund's slice was not filed under the listing the family holds"
-    assert_nil segments["equity"], "the fund's own class survived a look-through"
+    assert_every_grouping_and_level_sums_to 13_000
   end
 
-  # No held position to decide it, so the honest answer is no answer. Asserts
-  # UNCLASSIFIED rather than "not equity", so the test does not depend on which
-  # row Postgres happens to return.
-  test "a colliding ticker the family does not hold is left unclassified" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON",
-                               asset_class: "fixed_income", asset_sub_class: "bond")
-    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS",
-                               asset_class: "equity", asset_sub_class: "stock")
-    fund = create_classified_security(ticker: "FUND2", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "DUAL", name: "Dual listing", weight: 100)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+  # The adapter default writes cash_balance = balance for a provider that sends
+  # no cash figure. The holdings must not then be counted a second time.
+  test "a cash_balance that is the whole balance is not counted twice" do
+    account = create_investment_account(balance: 1500, cash_balance: 0)
+    account.update_columns(cash_balance: 1500)
+    stock = create_classified_security(asset_class: "equity", asset_sub_class: "stock")
+    Holding.create!(account: account, security: stock, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
 
-    segments = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
-
-    assert_equal 1000, segments[InvestmentStatement::UNCLASSIFIED].amount.amount.to_i,
-                 "an ambiguous constituent was filed under one of the candidates"
-    assert_nil segments["fixed_income"]
-    assert_nil segments["equity"]
+    assert_every_grouping_and_level_sums_to 1500
   end
 
-  # The guard against reading "exclude" as "drop". Excluding the value would
-  # shrink the portfolio by the weight of every colliding ticker.
-  test "an ambiguous constituent still counts toward the total" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON", asset_class: "fixed_income")
-    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS", asset_class: "equity")
-    fund = create_classified_security(ticker: "FUND3", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "DUAL", name: "Dual listing", weight: 100)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    with_lt = @statement.allocation_by("asset_class", look_through: true).sum { |seg| seg.amount.amount }
-    without = @statement.allocation_by("asset_class").sum { |seg| seg.amount.amount }
-
-    assert_equal without, with_lt, "look-through changed the portfolio total"
-    assert_equal 1000, with_lt.to_i
-  end
-
-  # Holding BOTH candidates is still ambiguous: owning the London and the New
-  # York line says nothing about which one the fund reported.
-  test "holding both candidates does not resolve the ambiguity" do
-    account = create_investment_account(balance: 3000, cash_balance: 0)
-    a = create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON", asset_class: "fixed_income")
-    b = create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS", asset_class: "equity")
-    fund = create_classified_security(ticker: "FUND4", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "DUAL", name: "Dual listing", weight: 100)
-    [ a, b ].each { |sec| Holding.create!(account: account, security: sec, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD") }
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    segments = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
-
-    assert_equal 1000, segments[InvestmentStatement::UNCLASSIFIED].amount.amount.to_i,
-                 "the fund's slice was resolved although both listings are held"
-  end
-
-  # A single match is untouched, so the fix is not "never resolve".
-  test "a constituent with one listing still resolves" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    create_classified_security(ticker: "SOLO", exchange_operating_mic: "XNAS", asset_class: "fixed_income")
-    fund = create_classified_security(ticker: "FUND5", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "SOLO", name: "Only listing", weight: 100)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    segments = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
-
-    assert_equal 1000, segments["fixed_income"].amount.amount.to_i
-  end
-
-  # The two cases stay distinct: a ticker we have never heard of is not the same
-  # as one we have heard of twice, and only the second is worth telling the user.
-  test "a constituent with no security row is unclassified and raises no issue" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    fund = create_classified_security(ticker: "FUND6", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "NOSUCH", name: "Unknown", weight: 100)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    segments = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
-
-    assert_equal 1000, segments[InvestmentStatement::UNCLASSIFIED].amount.amount.to_i
-    assert_empty @statement.data_quality_issues.select { |i| i.kind == :ambiguous_constituent },
-                 "an unknown ticker was reported as an ambiguity"
-  end
-
-  test "an ambiguous constituent is named in data quality" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON", asset_class: "fixed_income")
-    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS", asset_class: "equity")
-    fund = create_classified_security(ticker: "FUND7", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "DUAL", name: "Dual listing", weight: 100)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    issue = @statement.data_quality_issues.find { |i| i.kind == :ambiguous_constituent }
-
-    assert_not_nil issue, "an ambiguous constituent was resolved silently"
-    assert_equal fund, issue.security, "the row does not name the fund the user actually holds"
-    assert_equal [ "DUAL" ], issue.detail
-  end
-
-  # `current_holdings` returns a row per (account, security), so a fund held in
-  # two accounts produced two identical rows naming the same fund and the same
-  # tickers. The ambiguity belongs to the fund's constituents -- resolved once
-  # for the whole portfolio -- not to the position (CodeRabbit, #220).
-  #
-  # Asserts the DELTA: the same fund in ONE account already yields one row, so
-  # the count is only meaningful measured against the two-account case.
-  test "a fund held in two accounts is reported once, not once per position" do
-    first = create_investment_account(balance: 1000, cash_balance: 0)
-    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON", asset_class: "fixed_income")
-    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS", asset_class: "equity")
-    fund = create_classified_security(ticker: "TWICE", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "DUAL", name: "Dual listing", weight: 100)
-    Holding.create!(account: first, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    one_account = InvestmentStatement.new(@family).data_quality_issues.count { |i| i.kind == :ambiguous_constituent }
-    assert_equal 1, one_account, "the single-account case is not one row, so the assertion below means nothing"
-
-    second = create_investment_account(balance: 1000, cash_balance: 0)
-    Holding.create!(account: second, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    issues = InvestmentStatement.new(@family).data_quality_issues.select { |i| i.kind == :ambiguous_constituent }
-
-    assert_equal 1, issues.size, "the same fund was reported once per account position"
-    assert_equal fund, issues.first.security
-    assert_nil issues.first.holding,
-               "an ambiguity is a property of the fund, so it should name no single position"
-  end
-
-  # A fund reporting the same ticker in two cases is one ambiguous ticker.
-  test "a constituent ticker differing only in case is reported once" do
-    account = create_investment_account(balance: 1000, cash_balance: 0)
-    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON", asset_class: "fixed_income")
-    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS", asset_class: "equity")
-    fund = create_classified_security(ticker: "CASED", asset_class: "equity", asset_sub_class: "etf")
-    fund.constituents.create!(ticker: "dual", name: "Lower case", weight: 50)
-    fund.constituents.create!(ticker: "DUAL", name: "Upper case", weight: 50)
-    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    issue = InvestmentStatement.new(@family).data_quality_issues.find { |i| i.kind == :ambiguous_constituent }
-
-    assert_equal [ "DUAL" ], issue.detail, "the same ticker was listed twice because of its case"
-  end
-
+  # 1,000 EUR at 1.1 is 1,100 USD, less a 550 USD position: 550 USD of cash.
+  # Subtracting before converting gives 495; reading cash_balance gives 0. The
+  # position is provider-held, since a manual holding in another currency than
+  # its account's is not a current holding.
   test "account cash is the residual, converted per account" do
     account = create_investment_account(balance: 1000, cash_balance: 0, currency: "EUR")
     ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: Date.current, rate: 1.1)
@@ -2673,137 +3122,122 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     end
   end
 
+  # Margin in one account cannot net against cash in another: A is 200 below
+  # its holdings, B is 500 above, so the cash is 500, not 300, and T is 2,500.
+  test "an account below its holdings contributes no cash and offsets no other account's cash" do
+    margin_case_accounts
+
+    assert_equal 500, @statement.allocation_by("asset_sub_class").find { |s| s.id == "cash" }&.amount&.amount
+    assert_equal 500, @statement.allocation_by("security").find { |s| s.id == "cash" }&.amount&.amount
+    assert_every_grouping_and_level_sums_to 2500
+
+    InvestmentStatement::ALLOCATION_GROUPINGS.each do |by|
+      assert @statement.allocation_by(by).all? { |s| s.amount.amount.positive? }, "#{by} has a non-positive segment"
+    end
+  end
+
+  # The control: balances equal holdings plus cash_balance everywhere, so
+  # balance less holdings and cash_balance are the same figure and every
+  # grouping, weight and top_holdings weight is what either source gives.
+  test "a coherent portfolio is unchanged" do
+    first = create_investment_account(balance: 3000, cash_balance: 1000)
+    second = create_investment_account(balance: 500, cash_balance: 500)
+    stock = create_classified_security(ticker: "STK646", name: "Stock", asset_class: "equity", asset_sub_class: "stock", sector: "Technology", region: "north_america")
+    bond = create_classified_security(ticker: "BND646", name: "Bond", asset_class: "fixed_income", asset_sub_class: "bond")
+    Holding.create!(account: first, security: stock, date: Date.current, qty: 1, price: 1200, amount: 1200, currency: "USD")
+    Holding.create!(account: first, security: bond, date: Date.current, qty: 1, price: 800, amount: 800, currency: "USD")
+
+    figures = ->(by) { @statement.allocation_by(by).map { |s| [ s.id, s.amount.amount.to_i, s.weight.to_f ] } }
+
+    # The security grouping ranks its Cash row by value with the securities.
+    assert_equal [ [ "cash", 1500, 42.86 ], [ stock.id, 1200, 34.29 ], [ bond.id, 800, 22.86 ] ], figures.("security")
+    assert_equal [ [ "liquidity", 1500, 42.86 ], [ "equity", 1200, 34.29 ], [ "fixed_income", 800, 22.86 ] ], figures.("asset_class")
+    assert_equal [ [ "unclassified", 2300, 65.71 ], [ "Technology", 1200, 34.29 ] ], figures.("sector")
+    assert_equal [ [ first.id, 3000, 85.71 ], [ second.id, 500, 14.29 ] ], figures.("account")
+    assert_equal [ [ "standard", 2000, 57.14 ], [ "cash", 1500, 42.86 ] ], figures.("kind")
+    assert_equal [ [ "USD", 3500, 100.0 ] ], figures.("currency")
+    assert_equal [ [ "STK646", 34.29 ], [ "BND646", 22.86 ] ], @statement.top_holdings.map { |h| [ h.ticker, h.weight.to_f ] }
+    assert_every_grouping_and_level_sums_to 3500
+  end
+
+  # A stale zero balance beside real holdings: the account shows its holdings
+  # rather than dropping out of the account grouping, and there is no cash.
+  test "a stale zero balance keeps the account in the account grouping" do
+    account = create_investment_account(balance: 0, cash_balance: 0)
+    stock = create_classified_security(asset_class: "equity", asset_sub_class: "stock")
+    Holding.create!(account: account, security: stock, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    assert_equal [ [ account.id.to_s, 1000 ] ], @statement.allocation_by("account").map { |s| [ s.id, s.amount.amount ] }
+    assert_nil @statement.allocation_by("kind").find { |s| s.id == "cash" }
+    assert_nil @statement.allocation_by("security").find { |s| s.id == "cash" }
+    assert_every_grouping_and_level_sums_to 1000
+  end
+
+  # The mixed case again: a security's weight is its share of T, in
+  # top_holdings and in the allocation alike -- 1,000 of 2,500 is 40%.
+  test "top_holdings and allocation share the denominator in the mixed case" do
+    first, = margin_case_accounts
+
+    top = @statement.top_holdings.find { |h| h.ticker == first.ticker }
+    allocated = @statement.allocation_by("security").find { |s| s.id == first.id }
+
+    assert_in_delta 40.0, top.weight, 0.001
+    assert_equal top.weight, allocated.weight
+  end
+
+  # Each grouping must answer from its own column. One security with all four
+  # columns set, and a different value in each, so a grouping that is missing
+  # (and returns []) or that reads another grouping's column fails here.
   test "every classification grouping is reachable through allocation_by" do
-    %w[asset_class asset_sub_class sector region].each do |grouping|
-      assert_includes InvestmentStatement::ALLOCATION_GROUPINGS, grouping
-      assert_nothing_raised { @statement.allocation_by(grouping) }
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    security = create_classified_security(asset_class: "equity", asset_sub_class: "stock",
+                                          sector: "Technology", region: "north_america")
+    Holding.create!(account: account, security: security, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    expected = { "asset_class" => "equity", "asset_sub_class" => "stock", "sector" => "Technology", "region" => "north_america" }
+    assert_empty expected.keys - InvestmentStatement::ALLOCATION_GROUPINGS
+
+    expected.each do |grouping, bucket|
+      assert_equal [ bucket ], @statement.allocation_by(grouping).map(&:id), "#{grouping} did not group by its own column"
     end
   end
 
-  test "totals cache invalidates when family currency changes" do
-    create_investment_account(balance: 500)
-    period = Period.last_30_days
-
-    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
-    dummy_result = { contributions: 0, withdrawals: 0, buys: 0, sells: 0, dividends: 0, interest: 0, fees: 0, trades_count: 0 }
-    InvestmentStatement::Totals.expects(:new).twice.returns(stub(call: dummy_result))
-
-    statement = InvestmentStatement.new(@family)
-    statement.totals(period: period)
-
-    @family.update!(currency: "EUR")
-    InvestmentStatement.new(@family.reload).totals(period: period)
-  end
-
-  # Two parcels of one security, materialised the way a sync does: 60 bought on
-  # 2024-01-10 at $12 and 40 on 2024-03-05 at $20 (blended $15.20), then 40 sold
-  # on 2024-06-01 at $25 and priced at $30 the day after. Average cost relieves
-  # the sale at the blend, so every figure below follows from $15.20, not from
-  # either parcel's own price.
-  test "investment statement figures on the two-parcel fixture" do
-    travel_to Time.zone.local(2024, 6, 2, 12) do
-      account, security, sale = materialize_two_parcel_example(first_parcel_label: "Buy")
-
-      assert_equal 12, cost_basis_on(account, security, Date.new(2024, 3, 4)), "the first parcel alone"
-      assert_equal BigDecimal("15.2"), cost_basis_on(account, security, Date.new(2024, 5, 31)), "both parcels, before the sale"
-      assert_equal BigDecimal("15.2"), cost_basis_on(account, security, Date.new(2024, 6, 1)), "the sale relieves at the blend"
-
-      row = @statement.holdings_table_rows.first
-      assert_equal 60, row.qty
-      assert_equal Money.new(BigDecimal("15.2"), "USD"), row.avg_cost
-      assert_not row.missing_cost_basis
-      # 60 x $30 = $1,800 against 60 x $15.20 = $912.
-      assert_equal Money.new(1800, "USD"), row.unrealized.current
-      assert_equal Money.new(912, "USD"), row.unrealized.previous
-      assert_equal 888, @statement.unrealized_gains
-
-      # 40 x $25 = $1,000 against 40 x $15.20 = $608.
-      gain = sale.realized_gain_loss
-      assert_equal Money.new(1000, "USD"), gain.current
-      assert_equal Money.new(608, "USD"), gain.previous
-      assert_equal Money.new(392, "USD"), gain.value
-
-      realized = @statement.realized_gains(period: Period.custom(start_date: Date.new(2024, 6, 1), end_date: Date.new(2024, 6, 30)))
-      assert_equal 1, realized.trade_count
-      assert_equal 392, realized.net
-      assert_equal({}, realized.excluded_trades)
-    end
-  end
-
-  # The same fixture with the first parcel transferred in rather than bought.
-  # Its cost is unknown, and today that makes the whole position unknown on
-  # every date it is held: the $20 parcel's own price is not applied to the
-  # transferred units, and the sale is excluded rather than measured.
-  test "investment statement figures on the two-parcel fixture with the first parcel transferred in" do
-    travel_to Time.zone.local(2024, 6, 2, 12) do
-      account, security, sale = materialize_two_parcel_example(first_parcel_label: Trade::TRANSFER_LABEL)
-
-      assert_nil cost_basis_on(account, security, Date.new(2024, 3, 4))
-      assert_nil cost_basis_on(account, security, Date.new(2024, 5, 31)), "not the $20 parcel's price"
-      assert_nil cost_basis_on(account, security, Date.new(2024, 6, 2))
-
-      row = @statement.holdings_table_rows.first
-      assert_equal 60, row.qty
-      assert_nil row.avg_cost
-      assert_nil row.unrealized
-      assert row.missing_cost_basis
-      assert_equal 0, @statement.unrealized_gains
-
-      assert_nil sale.realized_gain_loss
-      assert_equal :missing_cost_basis, sale.realized_gain_loss_unavailable_reason
-
-      realized = @statement.realized_gains(period: Period.custom(start_date: Date.new(2024, 6, 1), end_date: Date.new(2024, 6, 30)))
-      assert_equal 0, realized.trade_count
-      assert_equal({ missing_cost_basis: 1 }, realized.excluded_trades)
-    end
-  end
-
-  # A margin balance or an unsettled buy puts portfolio value (960) below the
-  # holdings (1000): the residual is negative, so there is no cash row.
-  test "allocation shows no cash row when cash is negative" do
-    account = create_investment_account(balance: 960, cash_balance: -40, currency: "USD")
-    security = Security.create!(ticker: "VOO", name: "Vanguard S&P 500")
-    Holding.create!(account: account, security: security, date: Date.current, qty: 5, price: 200, amount: 1000, currency: "USD")
-
-    allocation = @statement.allocation
-
-    assert_equal %w[VOO], allocation.map(&:ticker), "negative cash must not produce a cash row"
-    assert_in_delta 100.0, allocation.first.weight, 0.01
-  end
-
-  # A portfolio of cash alone is all cash, as every other grouping reports it,
-  # rather than an empty allocation.
-  test "allocation of a portfolio holding only cash is one cash row" do
-    create_investment_account(balance: 2000, cash_balance: 2000, currency: "USD")
-
-    allocation = @statement.allocation
-
-    assert_equal [ [ "CASH", Money.new(2000, "USD"), BigDecimal("100") ] ], allocation.map { |row| [ row.ticker, row.amount, row.weight ] }
-    assert_equal @statement.allocation_by("asset_class").map(&:amount), allocation.map(&:amount)
-  end
-
-  # Characterisation: every field the dashboard's investment summary, the
-  # Reports investment section and the printed report read from a top_holdings
-  # row, on a portfolio with account cash and one security in two accounts and
-  # two currencies. Allocation's own cash row must leave all of it unchanged.
-  test "top_holdings reports the same rows to its callers whatever allocation adds" do
+  test "allocation_by groups the portfolio by account, currency and kind with weights summing to 100" do
     usd = create_investment_account(balance: 3000, cash_balance: 1000, currency: "USD")
-    eur = create_investment_account(balance: 1000, cash_balance: 0, currency: "EUR")
+    eur = create_investment_account(balance: 2000, cash_balance: -50, currency: "EUR")
     ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: Date.current, rate: 1.1)
-    voo = Security.create!(ticker: "VOO", name: "Vanguard S&P 500")
-    nameless = Security.create!(ticker: "NONAME")
-    Holding.create!(account: usd, security: voo, date: Date.current, qty: 5, price: 200, amount: 1000, currency: "USD")
-    Holding.create!(account: eur, security: voo, date: Date.current, qty: 5, price: 200, amount: 1000, currency: "EUR")
-    Holding.create!(account: usd, security: nameless, date: Date.current, qty: 10, price: 100, amount: 1000, currency: "USD")
+    stock = Security.create!(ticker: "AAPL", name: "Apple")
+    coin = Security.create!(ticker: "BTCUSD", name: "Bitcoin", exchange_operating_mic: Provider::BinancePublic::BINANCE_MIC)
+    cash_security = Security.cash_for(eur)
 
-    top = @statement.top_holdings(limit: 5)
+    Holding.create!(account: usd, security: stock, date: Date.current, qty: 10, price: 100, amount: 1000, currency: "USD")
+    Holding.create!(account: usd, security: coin, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+    Holding.create!(account: eur, security: stock, date: Date.current, qty: 5, price: 200, amount: 1000, currency: "EUR")
+    Holding.create!(account: eur, security: cash_security, date: Date.current, qty: 500, price: 1, amount: 500, currency: "EUR")
 
-    # Portfolio 3000 + 1100 = 4100. VOO 1000 + 1100 = 2100 (51.22%); NONAME 1000 (24.39%).
-    assert_equal [ [ voo, "VOO", "Vanguard S&P 500", Money.new(2100, "USD"), BigDecimal("51.22") ],
-                   [ nameless, "NONAME", "NONAME", Money.new(1000, "USD"), BigDecimal("24.39") ] ],
-                 top.map { |row| [ row.security, row.ticker, row.name, row.amount_money, row.weight ] }
-    assert_equal top.map(&:weight), @statement.allocation.first(2).map(&:weight),
-                 "allocation's security rows carry the weights top_holdings reports"
+    by_account = @statement.allocation_by(:account)
+    assert_equal [ usd.id, eur.id ].map(&:to_s), by_account.map(&:id)
+    assert_equal Money.new(3000, "USD"), by_account.first.amount
+    assert_in_delta 100.0, by_account.sum(&:weight), 0.01
+
+    by_currency = @statement.allocation_by("currency")
+    # Account cash is balance less holdings, not cash_balance: the EUR account's
+    # 2,000 balance less its 1,500 of holdings is 500 EUR of cash, whatever its
+    # cash_balance of -50 says. USD: 1000 + 1000 holdings + 1000 cash = 3000;
+    # EUR: (1000 + 500 + 500) * 1.1 = 2200.
+    assert_equal %w[USD EUR], by_currency.map(&:id)
+    assert_equal Money.new(3000, "USD"), by_currency.first.amount
+    assert_in_delta 2200, by_currency.last.amount.amount, 0.001
+    assert_in_delta 100.0, by_currency.sum(&:weight), 0.01
+
+    by_kind = @statement.allocation_by(:kind).index_by(&:id)
+    # standard: 1000 + 1100; cash: 1000 USD account cash + 550 EUR cash
+    # security + 550 EUR account cash; crypto: 1000
+    assert_equal %w[cash crypto standard], by_kind.keys.sort
+    assert_in_delta 2100, by_kind["standard"].amount.amount, 0.001
+    assert_in_delta 2100, by_kind["cash"].amount.amount, 0.001
+    assert_in_delta 1000, by_kind["crypto"].amount.amount, 0.001
+    assert_in_delta 100.0, by_kind.values.sum(&:weight), 0.01
   end
 
   # The position groupings cut one portfolio three ways, so each must add up to
@@ -2936,6 +3370,120 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_equal "cash", by_security.last.id
   end
 
+  test "previous_holdings loads the prior snapshot of every holding in one query" do
+    ira = create_investment_account(balance: 5000)
+    taxable = create_investment_account(balance: 3000)
+    aapl = Security.create!(ticker: "AAPL", name: "Apple")
+    msft = Security.create!(ticker: "MSFT", name: "Microsoft")
+
+    [ [ ira, aapl, 10 ], [ ira, msft, 5 ], [ taxable, aapl, 4 ] ].each do |account, security, qty|
+      Holding.create!(account: account, security: security, date: 2.days.ago.to_date, qty: qty, price: 100, amount: qty * 100, currency: "USD")
+      Holding.create!(account: account, security: security, date: 1.day.ago.to_date, qty: qty, price: 110, amount: qty * 110, currency: "USD")
+      Holding.create!(account: account, security: security, date: Date.current, qty: qty, price: 120, amount: qty * 120, currency: "USD")
+    end
+    # A holding with no prior snapshot has no day change.
+    only_today = Security.create!(ticker: "NEW", name: "New")
+    Holding.create!(account: taxable, security: only_today, date: Date.current, qty: 1, price: 50, amount: 50, currency: "USD")
+
+    @statement.current_holdings.to_a
+    queries = capture_sql_queries { @statement.previous_holdings; @statement.day_change }
+    holdings_queries = queries.grep(/FROM "?holdings"?\b/)
+
+    assert_equal 1, holdings_queries.size, "previous snapshots must come from one query, not one per holding"
+
+    previous = @statement.previous_holdings
+    current = @statement.current_holdings.index_by { |holding| [ holding.account_id, holding.security_id ] }
+    assert_equal 3, previous.size
+    assert_equal 1.day.ago.to_date, previous[current[[ ira.id, aapl.id ]].id].date
+    assert_nil previous[current[[ taxable.id, only_today.id ]].id]
+
+    # Same answer as the per-holding lookup, summed in family currency:
+    # today 19 * 120 = 2280 vs yesterday 19 * 110 = 2090.
+    day_change = @statement.day_change
+    assert_equal Money.new(2280, "USD"), day_change.current
+    assert_equal Money.new(2090, "USD"), day_change.previous
+    per_holding = @statement.current_holdings.filter_map { |h| h.day_change }
+    assert_equal per_holding.sum { |t| t.current.amount }, day_change.current.amount
+  end
+
+  test "holdings_table_rows measures a row's return over the positions whose cost basis is known" do
+    ira = create_investment_account(balance: 5000, cash_balance: 500)
+    taxable = create_investment_account(balance: 3000)
+    aapl = Security.create!(ticker: "AAPL", name: "Apple")
+    msft = Security.create!(ticker: "MSFT", name: "Microsoft")
+
+    Holding.create!(account: ira, security: aapl, date: 1.day.ago.to_date, qty: 10, price: 190, amount: 1900, currency: "USD", cost_basis: 150, cost_basis_locked: true)
+    Holding.create!(account: ira, security: aapl, date: Date.current, qty: 10, price: 200, amount: 2000, currency: "USD", cost_basis: 150, cost_basis_locked: true)
+    # No stored basis and no trades in the second account, so Holding#avg_cost
+    # is nil there and that position is outside the row's return.
+    Holding.create!(account: taxable, security: aapl, date: Date.current, qty: 5, price: 200, amount: 1000, currency: "USD")
+    Holding.create!(account: ira, security: msft, date: Date.current, qty: 4, price: 500, amount: 2000, currency: "USD", cost_basis: 400, cost_basis_locked: true)
+
+    rows = @statement.holdings_table_rows
+
+    assert_equal %w[AAPL MSFT], rows.map(&:ticker)
+    aapl_row, msft_row = rows
+
+    assert_equal 2, aapl_row.accounts_count
+    assert_equal 15, aapl_row.qty
+    assert_equal Money.new(3000, "USD"), aapl_row.amount_money
+    assert aapl_row.missing_cost_basis, "one position has no known basis, so the row still warns"
+    # Partial credit, the rule unrealized_gains and combined_holding_trend
+    # already use: cost and return cover the 10 shares whose basis is known
+    # (2000 now against 1500 cost), not the 5 that have none.
+    assert_equal Money.new(150, "USD"), aapl_row.avg_cost
+    assert_equal Money.new(2000, "USD"), aapl_row.unrealized.current
+    assert_equal Money.new(1500, "USD"), aapl_row.unrealized.previous
+    assert_equal Money.new(500, "USD"), aapl_row.unrealized.value
+    # Day change from the one position with a prior snapshot: 2000 vs 1900.
+    assert_equal Money.new(100, "USD"), aapl_row.day_change.value
+
+    assert_not msft_row.missing_cost_basis
+    assert_equal Money.new(400, "USD"), msft_row.avg_cost
+    assert_equal Money.new(400, "USD"), msft_row.unrealized.value
+    assert_nil msft_row.day_change
+    # Weights use the same denominator as top_holdings: max(8000, 5000).
+    assert_in_delta 37.5, aapl_row.weight, 0.01
+    assert_in_delta 25.0, msft_row.weight, 0.01
+  end
+
+  test "holdings_table_rows sorts by a whitelisted key and puts rows without the figure last" do
+    account = create_investment_account(balance: 6000)
+    with_basis = Security.create!(ticker: "BBB", name: "Beta")
+    without_basis = Security.create!(ticker: "AAA", name: "Alpha")
+    big = Security.create!(ticker: "CCC", name: "Gamma")
+
+    Holding.create!(account: account, security: with_basis, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD", cost_basis: 800, cost_basis_locked: true)
+    Holding.create!(account: account, security: without_basis, date: Date.current, qty: 1, price: 2000, amount: 2000, currency: "USD")
+    Holding.create!(account: account, security: big, date: Date.current, qty: 1, price: 3000, amount: 3000, currency: "USD", cost_basis: 3500, cost_basis_locked: true)
+
+    assert_equal %w[CCC AAA BBB], @statement.holdings_table_rows.map(&:ticker), "default is value desc"
+    assert_equal %w[BBB AAA CCC], @statement.holdings_table_rows(sort: "value", dir: "asc").map(&:ticker)
+    assert_equal %w[AAA BBB CCC], @statement.holdings_table_rows(sort: "name", dir: "asc").map(&:ticker)
+    assert_equal %w[CCC BBB AAA], @statement.holdings_table_rows(sort: "name", dir: "desc").map(&:ticker)
+    # Return: BBB +200, CCC -500, AAA unknown and therefore last both ways.
+    assert_equal %w[BBB CCC AAA], @statement.holdings_table_rows(sort: "return", dir: "desc").map(&:ticker)
+    assert_equal %w[CCC BBB AAA], @statement.holdings_table_rows(sort: "return", dir: "asc").map(&:ticker)
+    assert_equal %w[CCC AAA BBB], @statement.holdings_table_rows(sort: "drop table", dir: "sideways").map(&:ticker), "unknown keys fall back to the default"
+    assert_equal %w[BBB AAA CCC], @statement.holdings_table_rows(sort: "drop table", dir: "asc").map(&:ticker), "an unknown sort keeps a valid dir"
+    assert_equal %w[CCC BBB AAA], @statement.holdings_table_rows(sort: "name", dir: "sideways").map(&:ticker), "an unknown dir keeps a valid sort"
+  end
+
+  test "holdings_table_rows issues no query per holding" do
+    account = create_investment_account(balance: 10_000)
+    5.times do |i|
+      security = Security.create!(ticker: "S#{i}", name: "Security #{i}")
+      Holding.create!(account: account, security: security, date: 1.day.ago.to_date, qty: 1, price: 90, amount: 90, currency: "USD")
+      Holding.create!(account: account, security: security, date: Date.current, qty: 1, price: 100, amount: 100, currency: "USD", cost_basis: 80)
+    end
+    @statement.current_holdings.to_a
+
+    queries = capture_sql_queries { @statement.holdings_table_rows(sort: "day_change", dir: "desc") }
+
+    assert_equal 1, queries.grep(/FROM "?holdings"?\b/).size, "only the previous-snapshot query may run"
+    assert_empty queries.grep(/FROM "trades"|FROM "security_prices"/), "no cost-basis fallback or price lookups per row"
+  end
+
   # Positions with no stored basis take their cost from the trade history,
   # which the table reads for every holding in one query rather than two per
   # row (Holding.preload_avg_costs).
@@ -3007,6 +3555,100 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     full = InvestmentStatement.new(@family, user: nil).holdings_table_rows.find { |r| r.ticker == "HALF" }
     assert_not full.day_change_partial?, "every position has a snapshot"
   end
+
+  # A provider can report one security in two currencies in the same account on
+  # the same day, and both rows are current. Each compares against its own
+  # currency's previous snapshot, as Holding#day_change does, and the portfolio
+  # day change counts both. Read through the real current_holdings, not a stub,
+  # so a selection that kept one row per account and security would fail here.
+  test "a security held in two currencies in one account keeps a day change per currency" do
+    account = create_investment_account(balance: 10_000)
+    coinstats_item = @family.coinstats_items.create!(name: "CoinStats", api_key: "test-key")
+    provider = AccountProvider.create!(account: account, provider: coinstats_item.coinstats_accounts.create!(name: "Brokerage", currency: "USD"))
+    security = Security.create!(ticker: "DUAL", name: "Dual listed")
+    ExchangeRate.create!(from_currency: "CAD", to_currency: "USD", date: Date.current, rate: 0.5)
+    # The USD snapshot is older than the CAD one, so a lookup that ignored
+    # currency would hand the USD row the newer CAD snapshot.
+    { "USD" => [ 100, 130, 2 ], "CAD" => [ 200, 210, 1 ] }.each do |currency, (before, now, days_ago)|
+      Holding.create!(account: account, account_provider: provider, security: security, date: days_ago.days.ago.to_date, qty: 1, price: before, amount: before, currency: currency)
+        .update_columns(updated_at: days_ago.days.ago) # imported that day, not today
+      Holding.create!(account: account, account_provider: provider, security: security, date: Date.current, qty: 1, price: now, amount: now, currency: currency)
+    end
+
+    current = @statement.current_holdings.sort_by(&:currency)
+    assert_equal %w[CAD USD], current.map(&:currency), "both currencies' rows are current"
+
+    changes = current.to_h { |holding| [ holding.currency, @statement.holding_day_change(holding) ] }
+
+    assert_equal Money.new(100, "USD"), changes["USD"].previous
+    assert_equal Money.new(30, "USD"), changes["USD"].value
+    assert_equal Money.new(200, "CAD"), changes["CAD"].previous
+    assert_equal Money.new(10, "CAD"), changes["CAD"].value
+    current.each do |holding|
+      assert_equal holding.day_change.value, @statement.holding_day_change(holding).value, "#{holding.currency} must match Holding#day_change"
+    end
+
+    # 130 + 210 CAD at 0.5 against 100 + 200 CAD at 0.5
+    assert_equal Money.new(235), @statement.day_change.current
+    assert_equal Money.new(200), @statement.day_change.previous
+  end
+
+  test "day_change_coverage counts the current holdings day_change sums against all of them" do
+    account = create_investment_account(balance: 1000)
+    covered = Security.create!(ticker: "COV", name: "Covered")
+    uncovered = Security.create!(ticker: "UNCOV", name: "Uncovered")
+    Holding.create!(account: account, security: covered, date: 1.day.ago.to_date, qty: 1, price: 100, amount: 100, currency: "USD")
+    Holding.create!(account: account, security: covered, date: Date.current, qty: 1, price: 110, amount: 110, currency: "USD")
+    Holding.create!(account: account, security: uncovered, date: Date.current, qty: 1, price: 50, amount: 50, currency: "USD")
+
+    assert_equal [ 1, 2 ], @statement.day_change_coverage
+    assert_equal Money.new(10, "USD"), @statement.day_change.value
+  end
+
+  test "unrealized_missing_cost_basis_count counts non-cash holdings with no cost basis" do
+    account = create_investment_account(balance: 1000)
+    assert_equal 0, @statement.unrealized_missing_cost_basis_count
+
+    Holding.create!(account: account, security: Security.create!(ticker: "KNOWN", name: "Known"), date: Date.current,
+                    qty: 1, price: 10, amount: 10, cost_basis: 8, currency: "USD")
+    Holding.create!(account: account, security: Security.create!(ticker: "NOBASIS", name: "No basis"), date: Date.current,
+                    qty: 1, price: 10, amount: 10, currency: "USD")
+    Holding.create!(account: account, security: Security.create!(ticker: "CASHX", name: "Cash", kind: "cash"), date: Date.current,
+                    qty: 5, price: 1, amount: 5, currency: "USD")
+
+    assert_equal 1, InvestmentStatement.new(@family, user: nil).unrealized_missing_cost_basis_count
+  end
+
+  test "unrealized_gains_trend has no figure when every holding with a cost basis has no rate" do
+    usd = create_investment_account(balance: 1000)
+    Holding.create!(account: usd, security: Security.create!(ticker: "NOBASIS", name: "No basis"), date: Date.current,
+                    qty: 1, price: 10, amount: 10, currency: "USD")
+    yen = create_investment_account(balance: 1200, currency: "JPY")
+    assert_nil ExchangeRate.find_by(from_currency: "JPY", to_currency: "USD"), "the premise: JPY has no rate into USD"
+    Holding.create!(account: yen, security: Security.create!(ticker: "YENX", name: "Yen listed"), date: Date.current,
+                    qty: 1, price: 1_200, amount: 1_200, cost_basis: 1_000, currency: "JPY")
+
+    statement = InvestmentStatement.new(@family, user: nil)
+    assert_equal 1, statement.unrealized_unconvertible_count
+    assert_nil statement.unrealized_gains_trend
+
+    ExchangeRate.create!(from_currency: "JPY", to_currency: "USD", rate: 0.0067, date: Date.current)
+    assert_in_delta 1_200 * 0.0067, InvestmentStatement.new(@family, user: nil).unrealized_gains_trend.current.amount, 0.001
+  end
+
+  test "portfolio_value_unconvertible_count counts accounts whose currency has no rate" do
+    create_investment_account(balance: 1000, currency: "USD")
+    assert_equal 0, @statement.portfolio_value_unconvertible_count
+
+    create_investment_account(balance: 500, currency: "EUR")
+    statement = InvestmentStatement.new(@family, user: nil)
+    assert_equal 1, statement.portfolio_value_unconvertible_count
+    assert_equal 1000, statement.portfolio_value
+
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", rate: 1.1, date: Date.current)
+    assert_equal 0, InvestmentStatement.new(@family, user: nil).portfolio_value_unconvertible_count
+  end
+
   test "holdings table rows with the same figure keep a fixed order in both directions" do
     account = create_investment_account(balance: 10_000)
     %w[Beta Alpha Gamma].each_with_index do |name, i|
@@ -3055,641 +3697,6 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_equal expected, figures.call(InvestmentStatement.new(@family, user: nil).top_holdings)
     assert_equal expected.first(2), figures.call(InvestmentStatement.new(@family, user: nil).top_holdings(limit: 2))
     assert_equal expected + [ [ "CASH", 4300, 47.78, nil, nil ] ], figures.call(InvestmentStatement.new(@family, user: nil).allocation)
-  end
-
-
-  test "gains series cache key changes when a holding's cost basis is edited by hand" do
-    account = create_investment_account(balance: 1000)
-    security = Security.create!(ticker: "AAPL", name: "Apple")
-    holding = Holding.create!(
-      account: account, security: security, date: Date.current,
-      qty: 10, price: 100, amount: 1000, currency: "USD"
-    )
-    period = Period.last_30_days
-
-    gains_before = InvestmentStatement.new(@family).send(:series_cache_key, :gains, period)
-
-    # HoldingsController#update writes the holding alone: no sync completes
-    # and the account row is untouched, so the family key does not move.
-    travel 1.second do
-      holding.set_manual_cost_basis!(90)
-    end
-
-    gains_after = InvestmentStatement.new(@family).send(:series_cache_key, :gains, period)
-
-    # The value series used to keep its key here, because it reads balances.
-    # It no longer does: every series is trimmed by provider holdings (P30),
-    # so every key carries the holdings version, and a manual cost-basis
-    # edit, rare and made by hand, costs the value charts one cache miss.
-    assert_not_equal gains_before, gains_after, "a cost-basis edit must not keep serving the gains built before it"
-  end
-
-  test "every series cache key changes with the history trim, and the series is trimmed by it" do
-    create_investment_account(balance: 1000)
-    period = Period.last_30_days
-    kinds = %i[value holdings_value gains]
-
-    earliest = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
-    common_statement = InvestmentStatement.new(@family)
-    common_statement.stubs(:series_history_start).returns(:common)
-    common = kinds.index_with { |kind| common_statement.send(:series_cache_key, kind, period) }
-
-    kinds.each { |kind| assert_not_equal earliest[kind], common[kind], "#{kind} key must carry the trim" }
-
-    Balance::LinkedInvestmentSeriesNormalizer.expects(:trim_to_supported_history)
-      .with(anything, has_entries(history_start: :common)).returns(:trimmed)
-    Rails.cache.stubs(:fetch).yields
-    common_statement.send(:fetch_series, :value, period) { |builder| builder.balance_series }
-  end
-
-  test "every series cache key changes when a provider is unlinked" do
-    account = create_investment_account(balance: 1000)
-    coinstats_item = @family.coinstats_items.create!(name: "CoinStats", api_key: "test-key")
-    provider = AccountProvider.create!(account: account, provider: coinstats_item.coinstats_accounts.create!(name: "Brokerage", currency: "USD"))
-    Holding.create!(account: account, account_provider: provider, security: Security.create!(ticker: "LNK", name: "Linked"),
-                    date: Date.current, qty: 1, price: 10, amount: 10, currency: "USD")
-    period = Period.last_30_days
-    kinds = %i[value holdings_value gains]
-
-    before = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
-    travel 1.second do
-      Holding.where(account_provider_id: provider.id).update_all(account_provider_id: nil)
-      account.account_providers.reload.destroy_all
-      account.update!(plaid_account_id: nil, simplefin_account_id: nil)
-    end
-    after = kinds.index_with { |kind| InvestmentStatement.new(@family.reload).send(:series_cache_key, kind, period) }
-
-    kinds.each { |kind| assert_not_equal before[kind], after[kind], "#{kind} key must move on unlink" }
-  end
-
-  test "gains series cache key changes when a holding is deleted" do
-    account = create_investment_account(balance: 1000)
-    security = Security.create!(ticker: "AAPL", name: "Apple")
-    holding = Holding.create!(
-      account: account, security: security, date: Date.current,
-      qty: 10, price: 100, amount: 1000, currency: "USD"
-    )
-    period = Period.last_30_days
-
-    before = InvestmentStatement.new(@family).send(:series_cache_key, :gains, period)
-    holding.destroy!
-    after = InvestmentStatement.new(@family).send(:series_cache_key, :gains, period)
-
-    assert_not_equal before, after
-  end
-
-  test "every series cache key changes when a holding is deleted" do
-    # Every series is trimmed to the supported-history start, which provider
-    # holdings decide (P30), so the value and holdings-value charts depend on
-    # holding rows too, not only the gains series.
-    account = create_investment_account(balance: 1000)
-    security = Security.create!(ticker: "MSFT", name: "Microsoft")
-    holding = Holding.create!(
-      account: account, security: security, date: Date.current,
-      qty: 10, price: 100, amount: 1000, currency: "USD"
-    )
-    period = Period.last_30_days
-    kinds = %i[value holdings_value gains]
-
-    before = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
-    holding.destroy!
-    after = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
-
-    kinds.each do |kind|
-      assert_not_equal before[kind], after[kind], "the #{kind} series must not keep its pre-deletion start date"
-    end
-  end
-
-  test "a security whose holdings carry no value is omitted from top_holdings and allocation" do
-    account = create_investment_account(balance: 1000, cash_balance: 0, currency: "USD")
-    priced = Security.create!(ticker: "AAPL", name: "Apple")
-    unpriced = Security.create!(ticker: "NOPX", name: "Not Yet Priced")
-
-    Holding.create!(
-      account: account, security: priced, date: Date.current,
-      qty: 10, price: 100, amount: 1000, currency: "USD"
-    )
-    # A position with no price yet: qty is real, amount is 0.
-    Holding.create!(
-      account: account, security: unpriced, date: Date.current,
-      qty: 10, price: 0, amount: 0, currency: "USD"
-    )
-
-    assert_equal %w[AAPL], @statement.top_holdings(limit: 5).map(&:ticker)
-    assert_equal %w[AAPL], @statement.allocation.map(&:ticker)
-    assert_in_delta 100.0, @statement.allocation.sum(&:weight), 0.01
-  end
-
-  test "a negative row does not net against the same security held in another account" do
-    # current_holdings is DISTINCT ON (account_id, security_id), so one security
-    # held in two accounts yields two rows. A corrupt negative row in one must
-    # not net against the good row in the other before the value is taken.
-    ira = create_investment_account(balance: 1000, cash_balance: 0, currency: "USD")
-    taxable = create_investment_account(balance: 0, cash_balance: 0, currency: "USD")
-    security = Security.create!(ticker: "AAPL", name: "Apple")
-
-    Holding.create!(
-      account: ira, security: security, date: Date.current,
-      qty: 5, price: 200, amount: 1000, currency: "USD"
-    )
-    Holding.insert_all([ {
-      account_id: taxable.id, security_id: security.id, date: Date.current,
-      qty: -2, price: 250, amount: -500, currency: "USD",
-      created_at: Time.current, updated_at: Time.current
-    } ])
-
-    # Trades give both rows a cost basis. Without them Holding#trend is nil,
-    # and the trend half of the filtering would go unexercised.
-    create_trade_for(account: ira, security: security, qty: 5, price: 200)
-    create_trade_for(account: taxable, security: security, qty: 2, price: 250)
-
-    top = @statement.top_holdings(limit: 5)
-
-    assert_equal %w[AAPL], top.map(&:ticker)
-    assert_equal Money.new(1000, "USD"), top.first.amount_money
-    assert_in_delta 100.0, top.first.weight, 0.01
-    # Netting the bad row in would give current 500 against previous 1500.
-    assert_equal Money.new(1000, "USD"), top.first.trend.current
-    assert_equal Money.new(1000, "USD"), top.first.trend.previous
-    assert_equal Money.new(1000, "USD"), @statement.allocation.first.amount
-  end
-
-  test "a rolled-up return is measured over the holdings whose cost basis is known" do
-    ira = create_investment_account(balance: 1000, currency: "USD")
-    taxable = create_investment_account(balance: 2000, currency: "USD")
-    aapl = Security.create!(ticker: "AAPL", name: "Apple")
-    msft = Security.create!(ticker: "MSFT", name: "Microsoft")
-
-    Holding.create!(
-      account: ira, security: aapl, date: Date.current,
-      qty: 10, price: 100, amount: 1000, currency: "USD",
-      cost_basis: 80, cost_basis_locked: true
-    )
-    # Same security, no stored cost basis and no trades: avg_cost is nil.
-    Holding.create!(
-      account: taxable, security: aapl, date: Date.current,
-      qty: 10, price: 100, amount: 1000, currency: "USD"
-    )
-    Holding.create!(
-      account: taxable, security: msft, date: Date.current,
-      qty: 10, price: 100, amount: 1000, currency: "USD"
-    )
-
-    aapl_row, msft_row = @statement.top_holdings(limit: 2)
-
-    assert_equal "AAPL", aapl_row.ticker
-    assert_equal Money.new(2000, "USD"), aapl_row.amount_money, "the amount counts every holding"
-    assert_equal Money.new(1000, "USD"), aapl_row.trend.current, "the return covers only the holding with a known cost"
-    assert_equal Money.new(800, "USD"), aapl_row.trend.previous
-    assert_in_delta 25.0, aapl_row.trend.percent, 0.01
-
-    assert_equal "MSFT", msft_row.ticker
-    assert_nil msft_row.trend, "no known cost basis, no return"
-  end
-
-  test "allocation issues no per-holding trade queries when cost basis is stored" do
-    account = create_investment_account(balance: 3000, currency: "USD")
-    3.times do |i|
-      Holding.create!(
-        account: account, security: Security.create!(ticker: "STK#{i}", name: "Stock #{i}"),
-        date: Date.current, qty: 10, price: 100, amount: 1000, currency: "USD",
-        cost_basis: 90, cost_basis_locked: true
-      )
-    end
-
-    queries = capture_sql_queries { @statement.allocation }
-
-    assert_equal 3, @statement.allocation.size
-    assert_empty queries.grep(/FROM "trades"/), "Holding#trend must read the stored cost basis, not fall back to trades"
-  end
-
-  test "previous_holdings loads the prior snapshot of every holding in one query" do
-    ira = create_investment_account(balance: 5000)
-    taxable = create_investment_account(balance: 3000)
-    aapl = Security.create!(ticker: "AAPL", name: "Apple")
-    msft = Security.create!(ticker: "MSFT", name: "Microsoft")
-
-    [ [ ira, aapl, 10 ], [ ira, msft, 5 ], [ taxable, aapl, 4 ] ].each do |account, security, qty|
-      Holding.create!(account: account, security: security, date: 2.days.ago.to_date, qty: qty, price: 100, amount: qty * 100, currency: "USD")
-      Holding.create!(account: account, security: security, date: 1.day.ago.to_date, qty: qty, price: 110, amount: qty * 110, currency: "USD")
-      Holding.create!(account: account, security: security, date: Date.current, qty: qty, price: 120, amount: qty * 120, currency: "USD")
-    end
-    # A holding with no prior snapshot has no day change.
-    only_today = Security.create!(ticker: "NEW", name: "New")
-    Holding.create!(account: taxable, security: only_today, date: Date.current, qty: 1, price: 50, amount: 50, currency: "USD")
-
-    @statement.current_holdings.to_a
-    queries = capture_sql_queries { @statement.previous_holdings; @statement.day_change }
-    holdings_queries = queries.grep(/FROM "?holdings"?\b/)
-
-    assert_equal 1, holdings_queries.size, "previous snapshots must come from one query, not one per holding"
-
-    previous = @statement.previous_holdings
-    current = @statement.current_holdings.index_by { |holding| [ holding.account_id, holding.security_id ] }
-    assert_equal 3, previous.size
-    assert_equal 1.day.ago.to_date, previous[current[[ ira.id, aapl.id ]].id].date
-    assert_nil previous[current[[ taxable.id, only_today.id ]].id]
-
-    # Same answer as the per-holding lookup, summed in family currency:
-    # today 19 * 120 = 2280 vs yesterday 19 * 110 = 2090.
-    day_change = @statement.day_change
-    assert_equal Money.new(2280, "USD"), day_change.current
-    assert_equal Money.new(2090, "USD"), day_change.previous
-    per_holding = @statement.current_holdings.filter_map { |h| h.day_change }
-    assert_equal per_holding.sum { |t| t.current.amount }, day_change.current.amount
-  end
-
-  test "value_series does not chart leading zeros before a linked account's first supported history" do
-    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
-    account = create_investment_account(balance: 1000)
-    first_synced = 4.days.ago.to_date
-
-    # Balance rows exist for every day (zeros before the connection), and the
-    # first provider-sourced entry dates the real history.
-    (0..10).each { |offset| create_balance(account, date: 10.days.ago.to_date + offset, amount: offset >= 6 ? 1000 : 0) }
-    account.entries.create!(date: first_synced, name: "Deposit", amount: -1000, currency: "USD", source: "plaid", entryable: Transaction.new)
-
-    series = @statement.value_series(period: period)
-
-    assert_equal first_synced, series.values.first.date
-    assert series.values.none? { |v| v.date < first_synced }
-    assert_equal 1000, series.values.first.value.amount
-  end
-
-  test "a closed broker keeps its history before a newer broker's first activity" do
-    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
-    older_start = 8.days.ago.to_date
-    newer_start = 2.days.ago.to_date
-
-    older = create_investment_account(balance: 500)
-    newer = create_investment_account(balance: 1000)
-    (0..10).each do |offset|
-      date = 10.days.ago.to_date + offset
-      create_balance(older, date: date, amount: date >= older_start ? 500 : 0)
-      create_balance(newer, date: date, amount: date >= newer_start ? 1000 : 0)
-    end
-    older.entries.create!(date: older_start, name: "Deposit", amount: -500, currency: "USD", source: "plaid", entryable: Transaction.new)
-    newer.entries.create!(date: newer_start, name: "Deposit", amount: -1000, currency: "USD", source: "plaid", entryable: Transaction.new)
-
-    # Closed before the newer broker's first activity: its cut-off is 4 days ago.
-    older.update!(status: "disabled", disabled_at: 3.days.ago)
-
-    [ :value_series, :holdings_value_series ].each do |kind|
-      series = InvestmentStatement.new(@family).public_send(kind, period: period)
-      by_date = series.values.index_by(&:date)
-
-      assert_equal older_start, series.values.first.date, "#{kind} starts at the closed broker's first history"
-      (older_start..4.days.ago.to_date).each do |date|
-        assert_in_delta 500, by_date.fetch(date).value.amount, 0.001, "#{kind} on #{date} keeps the closed broker"
-      end
-      assert_in_delta 0, by_date.fetch(3.days.ago.to_date).value.amount, 0.001, "#{kind} after the cut-off"
-      assert_in_delta 1000, by_date.fetch(Date.current).value.amount, 0.001
-      # Dates before any broker's history are still trimmed.
-      assert series.values.none? { |v| v.date < older_start }, "#{kind} charts no leading zeros"
-    end
-  end
-
-  test "an open older broker keeps its history when a newer broker links" do
-    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
-    older_start = 6.days.ago.to_date
-    newer_start = 2.days.ago.to_date
-
-    older = create_investment_account(balance: 500)
-    newer = create_investment_account(balance: 1000)
-    (0..10).each do |offset|
-      date = 10.days.ago.to_date + offset
-      create_balance(older, date: date, amount: date >= older_start ? 500 : 0)
-      create_balance(newer, date: date, amount: date >= newer_start ? 1000 : 0)
-    end
-    older.entries.create!(date: older_start, name: "Deposit", amount: -500, currency: "USD", source: "plaid", entryable: Transaction.new)
-    newer.entries.create!(date: newer_start, name: "Deposit", amount: -1000, currency: "USD", source: "plaid", entryable: Transaction.new)
-
-    series = @statement.value_series(period: period)
-    by_date = series.values.index_by(&:date)
-
-    assert_equal older_start, series.values.first.date
-    assert_in_delta 500, by_date.fetch(3.days.ago.to_date).value.amount, 0.001, "before the newer broker linked"
-    assert_in_delta 1500, by_date.fetch(Date.current).value.amount, 0.001
-    assert series.values.none? { |v| v.date < older_start }
-  end
-
-  test "value, holdings value and gains series all trim at the earliest supported start" do
-    period = Period.custom(start_date: 10.days.ago.to_date, end_date: Date.current)
-    older = create_investment_account(balance: 0)
-    newer = create_investment_account(balance: 0)
-    older.entries.create!(date: 6.days.ago.to_date, name: "Deposit", amount: -1, currency: "USD", source: "plaid", entryable: Transaction.new)
-    newer.entries.create!(date: 2.days.ago.to_date, name: "Deposit", amount: -1, currency: "USD", source: "plaid", entryable: Transaction.new)
-
-    values = (0..10).map do |offset|
-      date = 10.days.ago.to_date + offset
-      Series::Value.new(date: date, date_formatted: date.to_s, value: Money.new(offset, "USD"),
-        trend: Trend.new(current: Money.new(offset, "USD"), previous: Money.new(offset, "USD"), favorable_direction: "up"))
-    end
-    built = Series.new(start_date: values.first.date, end_date: values.last.date, interval: "1 day", values: values, favorable_direction: "up")
-    Balance::ChartSeriesBuilder.stubs(:new).returns(stub(balance_series: built, holdings_balance_series: built, gains_series: built))
-
-    [ :value_series, :holdings_value_series, :gains_series ].each do |kind|
-      series = InvestmentStatement.new(@family).public_send(kind, period: period)
-
-      assert_equal 6.days.ago.to_date, series.start_date, kind
-      assert_equal (6.days.ago.to_date..Date.current).to_a, series.values.map(&:date), kind
-    end
-  end
-
-  test "holdings_table_rows measures a row's return over the positions whose cost basis is known" do
-    ira = create_investment_account(balance: 5000, cash_balance: 500)
-    taxable = create_investment_account(balance: 3000)
-    aapl = Security.create!(ticker: "AAPL", name: "Apple")
-    msft = Security.create!(ticker: "MSFT", name: "Microsoft")
-
-    Holding.create!(account: ira, security: aapl, date: 1.day.ago.to_date, qty: 10, price: 190, amount: 1900, currency: "USD", cost_basis: 150, cost_basis_locked: true)
-    Holding.create!(account: ira, security: aapl, date: Date.current, qty: 10, price: 200, amount: 2000, currency: "USD", cost_basis: 150, cost_basis_locked: true)
-    # No stored basis and no trades in the second account, so Holding#avg_cost
-    # is nil there and that position is outside the row's return.
-    Holding.create!(account: taxable, security: aapl, date: Date.current, qty: 5, price: 200, amount: 1000, currency: "USD")
-    Holding.create!(account: ira, security: msft, date: Date.current, qty: 4, price: 500, amount: 2000, currency: "USD", cost_basis: 400, cost_basis_locked: true)
-
-    rows = @statement.holdings_table_rows
-
-    assert_equal %w[AAPL MSFT], rows.map(&:ticker)
-    aapl_row, msft_row = rows
-
-    assert_equal 2, aapl_row.accounts_count
-    assert_equal 15, aapl_row.qty
-    assert_equal Money.new(3000, "USD"), aapl_row.amount_money
-    assert aapl_row.missing_cost_basis, "one position has no known basis, so the row still warns"
-    # Partial credit, the rule the unrealised-gains KPI and combined_holding_trend
-    # already use (P28): cost and return cover the 10 shares whose basis is
-    # known (2000 now against 1500 cost), not the 5 that have none.
-    assert_equal Money.new(150, "USD"), aapl_row.avg_cost
-    assert_equal Money.new(2000, "USD"), aapl_row.unrealized.current
-    assert_equal Money.new(1500, "USD"), aapl_row.unrealized.previous
-    assert_equal Money.new(500, "USD"), aapl_row.unrealized.value
-    # Day change from the one position with a prior snapshot: 2000 vs 1900.
-    assert_equal Money.new(100, "USD"), aapl_row.day_change.value
-
-    assert_not msft_row.missing_cost_basis
-    assert_equal Money.new(400, "USD"), msft_row.avg_cost
-    assert_equal Money.new(400, "USD"), msft_row.unrealized.value
-    assert_nil msft_row.day_change
-    # Weights use the same denominator as top_holdings: max(8000, 5000).
-    assert_in_delta 37.5, aapl_row.weight, 0.01
-    assert_in_delta 25.0, msft_row.weight, 0.01
-  end
-
-  test "holdings_table_rows sorts by a whitelisted key and puts rows without the figure last" do
-    account = create_investment_account(balance: 6000)
-    with_basis = Security.create!(ticker: "BBB", name: "Beta")
-    without_basis = Security.create!(ticker: "AAA", name: "Alpha")
-    big = Security.create!(ticker: "CCC", name: "Gamma")
-
-    Holding.create!(account: account, security: with_basis, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD", cost_basis: 800, cost_basis_locked: true)
-    Holding.create!(account: account, security: without_basis, date: Date.current, qty: 1, price: 2000, amount: 2000, currency: "USD")
-    Holding.create!(account: account, security: big, date: Date.current, qty: 1, price: 3000, amount: 3000, currency: "USD", cost_basis: 3500, cost_basis_locked: true)
-
-    assert_equal %w[CCC AAA BBB], @statement.holdings_table_rows.map(&:ticker), "default is value desc"
-    assert_equal %w[BBB AAA CCC], @statement.holdings_table_rows(sort: "value", dir: "asc").map(&:ticker)
-    assert_equal %w[AAA BBB CCC], @statement.holdings_table_rows(sort: "name", dir: "asc").map(&:ticker)
-    assert_equal %w[CCC BBB AAA], @statement.holdings_table_rows(sort: "name", dir: "desc").map(&:ticker)
-    # Return: BBB +200, CCC -500, AAA unknown and therefore last both ways.
-    assert_equal %w[BBB CCC AAA], @statement.holdings_table_rows(sort: "return", dir: "desc").map(&:ticker)
-    assert_equal %w[CCC BBB AAA], @statement.holdings_table_rows(sort: "return", dir: "asc").map(&:ticker)
-    assert_equal %w[CCC AAA BBB], @statement.holdings_table_rows(sort: "drop table", dir: "sideways").map(&:ticker), "unknown keys fall back to the default"
-    assert_equal %w[BBB AAA CCC], @statement.holdings_table_rows(sort: "drop table", dir: "asc").map(&:ticker), "an unknown sort keeps a valid dir"
-    assert_equal %w[CCC BBB AAA], @statement.holdings_table_rows(sort: "name", dir: "sideways").map(&:ticker), "an unknown dir keeps a valid sort"
-  end
-
-  test "holdings_table_rows issues no query per holding" do
-    account = create_investment_account(balance: 10_000)
-    5.times do |i|
-      security = Security.create!(ticker: "S#{i}", name: "Security #{i}")
-      Holding.create!(account: account, security: security, date: 1.day.ago.to_date, qty: 1, price: 90, amount: 90, currency: "USD")
-      Holding.create!(account: account, security: security, date: Date.current, qty: 1, price: 100, amount: 100, currency: "USD", cost_basis: 80)
-    end
-    @statement.current_holdings.to_a
-
-    queries = capture_sql_queries { @statement.holdings_table_rows(sort: "day_change", dir: "desc") }
-
-    assert_equal 1, queries.grep(/FROM "?holdings"?\b/).size, "only the previous-snapshot query may run"
-    assert_empty queries.grep(/FROM "trades"|FROM "security_prices"/), "no cost-basis fallback or price lookups per row"
-  end
-
-  test "a security held in two currencies in one account keeps a day change per currency" do
-    account = create_investment_account(balance: 10_000)
-    coinstats_item = @family.coinstats_items.create!(name: "CoinStats", api_key: "test-key")
-    provider = AccountProvider.create!(account: account, provider: coinstats_item.coinstats_accounts.create!(name: "Brokerage", currency: "USD"))
-    security = Security.create!(ticker: "DUAL", name: "Dual listed")
-    ExchangeRate.create!(from_currency: "CAD", to_currency: "USD", date: Date.current, rate: 0.5)
-    # The USD snapshot is older than the CAD one, so a lookup that ignored
-    # currency would hand the USD row the newer CAD snapshot.
-    { "USD" => [ 100, 130, 2 ], "CAD" => [ 200, 210, 1 ] }.each do |currency, (before, now, days_ago)|
-      Holding.create!(account: account, account_provider: provider, security: security, date: days_ago.days.ago.to_date, qty: 1, price: before, amount: before, currency: currency)
-        .update_columns(updated_at: days_ago.days.ago) # imported that day, not today
-      Holding.create!(account: account, account_provider: provider, security: security, date: Date.current, qty: 1, price: now, amount: now, currency: currency)
-    end
-
-    current = @statement.current_holdings.sort_by(&:currency)
-    assert_equal %w[CAD USD], current.map(&:currency), "both currencies' rows are current"
-
-    changes = current.to_h { |holding| [ holding.currency, @statement.holding_day_change(holding) ] }
-
-    assert_equal Money.new(100, "USD"), changes["USD"].previous
-    assert_equal Money.new(30, "USD"), changes["USD"].value
-    assert_equal Money.new(200, "CAD"), changes["CAD"].previous
-    assert_equal Money.new(10, "CAD"), changes["CAD"].value
-    current.each do |holding|
-      assert_equal holding.day_change.value, @statement.holding_day_change(holding).value, "#{holding.currency} must match Holding#day_change"
-    end
-
-    # 130 + 210 CAD at 0.5 against 100 + 200 CAD at 0.5
-    assert_equal Money.new(235), @statement.day_change.current
-    assert_equal Money.new(200), @statement.day_change.previous
-  end
-
-  test "allocation_by groups the portfolio by account, currency and kind with weights summing to 100" do
-    usd = create_investment_account(balance: 3000, cash_balance: 1000, currency: "USD")
-    eur = create_investment_account(balance: 2000, cash_balance: -50, currency: "EUR")
-    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: Date.current, rate: 1.1)
-    stock = Security.create!(ticker: "AAPL", name: "Apple")
-    coin = Security.create!(ticker: "BTCUSD", name: "Bitcoin", exchange_operating_mic: Provider::BinancePublic::BINANCE_MIC)
-    cash_security = Security.cash_for(eur)
-
-    Holding.create!(account: usd, security: stock, date: Date.current, qty: 10, price: 100, amount: 1000, currency: "USD")
-    Holding.create!(account: usd, security: coin, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-    Holding.create!(account: eur, security: stock, date: Date.current, qty: 5, price: 200, amount: 1000, currency: "EUR")
-    Holding.create!(account: eur, security: cash_security, date: Date.current, qty: 500, price: 1, amount: 500, currency: "EUR")
-
-    by_account = @statement.allocation_by(:account)
-    assert_equal [ usd.id, eur.id ].map(&:to_s), by_account.map(&:id)
-    assert_equal Money.new(3000, "USD"), by_account.first.amount
-    assert_in_delta 100.0, by_account.sum(&:weight), 0.01
-
-    by_currency = @statement.allocation_by("currency")
-    # Account cash is balance less holdings, not cash_balance: the EUR account's
-    # 2,000 balance less its 1,500 of holdings is 500 EUR of cash, whatever its
-    # cash_balance of -50 says. USD: 1000 + 1000 holdings + 1000 cash = 3000;
-    # EUR: (1000 + 500 + 500) * 1.1 = 2200.
-    assert_equal %w[USD EUR], by_currency.map(&:id)
-    assert_equal Money.new(3000, "USD"), by_currency.first.amount
-    assert_in_delta 2200, by_currency.last.amount.amount, 0.001
-    assert_in_delta 100.0, by_currency.sum(&:weight), 0.01
-
-    by_kind = @statement.allocation_by(:kind).index_by(&:id)
-    # standard: 1000 + 1100; cash: 1000 USD account cash + 550 EUR cash
-    # security + 550 EUR account cash; crypto: 1000
-    assert_equal %w[cash crypto standard], by_kind.keys.sort
-    assert_in_delta 2100, by_kind["standard"].amount.amount, 0.001
-    assert_in_delta 2100, by_kind["cash"].amount.amount, 0.001
-    assert_in_delta 1000, by_kind["crypto"].amount.amount, 0.001
-    assert_in_delta 100.0, by_kind.values.sum(&:weight), 0.01
-
-    by_security = @statement.allocation_by("nonsense")
-    assert_includes by_security.map(&:id), "cash", "an unknown grouping is the security roll-up, cash row included"
-    assert_in_delta 100.0, by_security.sum(&:weight), 0.01
-  end
-
-  test "every allocation grouping measures the same portfolio" do
-    # One account holding securities plus cash, one all-cash: the shape the
-    # groupings could disagree on, since account grouping reads balances and
-    # currency and kind read holdings plus each account's cash.
-    mixed = create_investment_account(balance: 10_000, cash_balance: 2_000)
-    create_investment_account(balance: 3_000, cash_balance: 3_000)
-    security = create_portfolio_security
-    Holding.create!(account: mixed, security: security, date: Date.current, qty: 80, price: 100, amount: 8_000, currency: "USD")
-
-    totals = InvestmentStatement::ALLOCATION_GROUPINGS.to_h do |by|
-      segments = @statement.allocation_by(by)
-      assert_in_delta 100.0, segments.sum(&:weight), 0.01, "#{by} weights must sum to 100"
-      [ by, segments.sum { |segment| segment.amount.amount } ]
-    end
-
-    assert_equal [ @statement.portfolio_value ], totals.values.uniq,
-      "every grouping must add up to the portfolio value: #{totals.inspect}"
-  end
-
-  test "every grouping sums to the same total when an account has a balance and no holdings" do
-    coherent = create_investment_account(balance: 3000, cash_balance: 1000)
-    create_crypto_account(balance: 10_000, cash_balance: 0)
-    stock = create_classified_security(asset_class: "equity", asset_sub_class: "stock")
-    Holding.create!(account: coherent, security: stock, date: Date.current, qty: 1, price: 2000, amount: 2000, currency: "USD")
-
-    assert_every_grouping_and_level_sums_to 13_000
-  end
-
-  test "a cash_balance that is the whole balance is not counted twice" do
-    account = create_investment_account(balance: 1500, cash_balance: 0)
-    account.update_columns(cash_balance: 1500)
-    stock = create_classified_security(asset_class: "equity", asset_sub_class: "stock")
-    Holding.create!(account: account, security: stock, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    assert_every_grouping_and_level_sums_to 1500
-  end
-
-  test "account cash is the residual, converted per account, in both views and the account grouping" do
-    account = create_investment_account(balance: 1000, cash_balance: 0, currency: "EUR")
-    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: Date.current, rate: 1.1)
-    item = @family.coinstats_items.create!(name: "CoinStats", api_key: "test-key")
-    provider = AccountProvider.create!(account: account, provider: item.coinstats_accounts.create!(name: "Brokerage", currency: "EUR"))
-    stock = create_classified_security(asset_class: "equity", asset_sub_class: "stock")
-    Holding.create!(account: account, security: stock, date: Date.current, qty: 1, price: 550, amount: 550, currency: "USD",
-                    account_provider: provider)
-
-    [ false, true ].each do |look_through|
-      liquidity = @statement.allocation_by("asset_class", look_through: look_through).find { |s| s.id == "liquidity" }
-      cash_sub = @statement.allocation_children("asset_class", "liquidity", look_through: look_through).find { |s| s.id == "cash" }
-      position = @statement.allocation_children("asset_sub_class", "cash", look_through: look_through, parent: "liquidity").find { |s| s.id == "cash" }
-
-      [ liquidity, cash_sub, position ].each_with_index do |segment, level|
-        assert_in_delta 550, segment&.amount&.amount.to_f, 0.0001, "look_through=#{look_through} level #{level}"
-      end
-    end
-
-    assert_in_delta 1100, @statement.allocation_by("account").sole.amount.amount, 0.0001
-  end
-
-  test "an account below its holdings contributes no cash and offsets no other account's cash" do
-    margin_case_accounts
-
-    assert_equal 500, @statement.allocation_by("security").find { |s| s.id == "cash" }&.amount&.amount
-    assert_every_grouping_and_level_sums_to 2500
-
-    InvestmentStatement::ALLOCATION_GROUPINGS.each do |by|
-      assert @statement.allocation_by(by).all? { |s| s.amount.amount.positive? }, "#{by} has a non-positive segment"
-    end
-  end
-
-  test "a corrupt negative holding does not inflate the account's cash" do
-    account = create_investment_account(balance: 2000, cash_balance: 0)
-    good = create_classified_security(ticker: "POS646", asset_class: "equity", asset_sub_class: "stock")
-    bad = create_classified_security(ticker: "NEG646", asset_class: "equity", asset_sub_class: "stock")
-    Holding.create!(account: account, security: good, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-    corrupt = Holding.create!(account: account, security: bad, date: Date.current, qty: 1, price: 500, amount: 500, currency: "USD")
-    corrupt.update_columns(amount: -500)
-
-    assert_equal 1000, @statement.send(:account_cash_total)
-    assert_equal 1000, @statement.allocation_by("security").find { |s| s.id == "cash" }&.amount&.amount
-    assert_equal 2000, @statement.allocation_by("currency").sum { |s| s.amount.amount }
-    assert_equal 2000, @statement.allocation_by("account").sole.amount.amount
-    assert_every_grouping_and_level_sums_to 2000
-  end
-
-  test "a coherent portfolio is unchanged" do
-    first = create_investment_account(balance: 3000, cash_balance: 1000)
-    second = create_investment_account(balance: 500, cash_balance: 500)
-    stock = create_classified_security(ticker: "STK646", name: "Stock", asset_class: "equity", asset_sub_class: "stock", sector: "Technology", region: "north_america")
-    bond = create_classified_security(ticker: "BND646", name: "Bond", asset_class: "fixed_income", asset_sub_class: "bond")
-    Holding.create!(account: first, security: stock, date: Date.current, qty: 1, price: 1200, amount: 1200, currency: "USD")
-    Holding.create!(account: first, security: bond, date: Date.current, qty: 1, price: 800, amount: 800, currency: "USD")
-
-    figures = ->(by) { @statement.allocation_by(by).map { |s| [ s.id, s.amount.amount.to_i, s.weight.to_f ] } }
-
-    # The security grouping sorts its Cash row by value with the securities.
-    assert_equal [ [ "cash", 1500, 42.86 ], [ stock.id, 1200, 34.29 ], [ bond.id, 800, 22.86 ] ], figures.("security")
-    assert_equal [ [ "liquidity", 1500, 42.86 ], [ "equity", 1200, 34.29 ], [ "fixed_income", 800, 22.86 ] ], figures.("asset_class")
-    assert_equal [ [ "unclassified", 2300, 65.71 ], [ "Technology", 1200, 34.29 ] ], figures.("sector")
-    assert_equal [ [ first.id, 3000, 85.71 ], [ second.id, 500, 14.29 ] ], figures.("account")
-    assert_equal [ [ "standard", 2000, 57.14 ], [ "cash", 1500, 42.86 ] ], figures.("kind")
-    assert_equal [ [ "USD", 3500, 100.0 ] ], figures.("currency")
-    assert_equal [ [ "STK646", 34.29 ], [ "BND646", 22.86 ] ], @statement.top_holdings.map { |h| [ h.ticker, h.weight.to_f ] }
-    assert_every_grouping_and_level_sums_to 3500
-  end
-
-  test "a stale zero balance keeps the account in the account grouping" do
-    account = create_investment_account(balance: 0, cash_balance: 0)
-    stock = create_classified_security(asset_class: "equity", asset_sub_class: "stock")
-    Holding.create!(account: account, security: stock, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-    assert_equal [ [ account.id.to_s, 1000 ] ], @statement.allocation_by("account").map { |s| [ s.id, s.amount.amount ] }
-    assert_nil @statement.allocation_by("security").find { |s| s.id == "cash" }
-    assert_every_grouping_and_level_sums_to 1000
-  end
-
-  test "top_holdings and allocation share the denominator in the mixed case" do
-    first, = margin_case_accounts
-
-    top = @statement.top_holdings.find { |h| h.ticker == first.ticker }
-    allocated = @statement.allocation_by("security").find { |s| s.id == first.id }
-
-    assert_in_delta 40.0, top.weight, 0.001
-    assert_equal top.weight, allocated.weight
-  end
-
-  test "constituent resolution does not add a query per fund" do
-    account = create_investment_account(balance: 5000)
-    add_colliding_fund(account, 0)
-
-    one_fund = capture_sql_queries { InvestmentStatement.new(@family).data_quality_issues(as_of: Date.current) }.size
-
-    add_colliding_fund(account, 1)
-    add_colliding_fund(account, 2)
-
-    statement = InvestmentStatement.new(@family)
-    three_funds = capture_sql_queries { statement.data_quality_issues(as_of: Date.current) }.size
-
-    assert_equal 3, statement.data_quality_issues.count { |i| i.kind == :ambiguous_constituent },
-                 "the three colliding funds were not all reported, so the query count means nothing"
-    assert_equal one_fund, three_funds,
-                 "tripling the funds changed the query count, so resolution is still per fund"
   end
 
   test "data_quality_issues flags missing cost basis, stale prices and unhealthy providers" do
@@ -3768,27 +3775,6 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_empty @statement.current_holdings
 
     assert_equal [ [ :negative_position, security ] ], @statement.data_quality_issues.map { |i| [ i.kind, i.security ] }
-  end
-
-  # The batch reads every investment account at once; it must answer as
-  # Account#negative_positions does for each, a linked account included.
-  test "data_quality_issues reads negative positions as each account does, skipping linked accounts" do
-    manual = create_investment_account(balance: 5000)
-    other = create_investment_account(balance: 5000)
-    linked = create_investment_account(balance: 5000)
-    item = @family.coinstats_items.create!(name: "CoinStats", api_key: "test-key")
-    AccountProvider.create!(account: linked, provider: item.coinstats_accounts.create!(name: "Linked", currency: "USD"))
-    security = create_portfolio_security
-    [ manual, other, linked ].each_with_index do |account, i|
-      Holding.create!(account: account, security: security, date: (3 + i).days.ago.to_date, qty: 1, price: 10, amount: 10, currency: "USD")
-        .update_columns(qty: -(i + 1), amount: -10 * (i + 1))
-    end
-
-    issues = InvestmentStatement.new(@family).data_quality_issues.select { |i| i.kind == :negative_position }
-
-    expected = [ manual, other, linked ].flat_map { |account| account.negative_positions.map { |position| [ account, position ] } }
-    assert_equal 2, expected.size, "the linked account reports none of its own"
-    assert_equal expected.sort_by { |account, _| account.id }, issues.map { |i| [ i.account, i.detail ] }.sort_by { |account, _| account.id }
   end
 
   test "data_quality_issues issues a bounded number of queries" do
@@ -4027,6 +4013,1062 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_equal [ accounts_in_order, dups_in_order ], backward
   end
 
+  # #300 sentinel: `all_time_totals` reaches `Period.all_time`, whose anchor
+  # changed from "oldest entry of any kind" to "one month before the earliest
+  # Transaction or Trade". The family's only old entry here is a Valuation, so
+  # the anchor must come from the Trade. Pinning the range start is what makes
+  # this fail if the anchor widens back to the Valuation or drops to the 5-year
+  # guard; comparing totals alone could not, since the trade sits inside all
+  # three ranges.
+  test "total_contributions anchors all_time one month before the earliest Trade, ignoring an older Valuation" do
+    establish_family_context
+    account = family_account
+    account.entries.create!(
+      date: Date.new(2000, 8, 7), amount: 100_000, currency: "USD",
+      name: "Opening valuation", entryable: Valuation.new(kind: "opening_anchor")
+    )
+    trade_date = Date.new(2025, 3, 15)
+    security = create_portfolio_security
+    create_portfolio_trade(account: account, security: security, qty: 10, price: 50, date: trade_date, label: "Buy")
+
+    all_time = Period.all_time
+    assert_equal trade_date - 1.month, all_time.date_range.begin,
+      "all_time must anchor one month before the earliest Trade, ignoring the stray Valuation"
+    # total_contributions is the public reader over the private all_time_totals.
+    assert_equal @statement.totals(period: all_time).contributions.amount,
+                 @statement.total_contributions
+    assert_operator @statement.totals(period: all_time).buys.amount, :>, 0,
+      "the trade must be counted, not excluded by the new anchor"
+  ensure
+    Current.session = nil
+  end
+
+  test "a holding with a negative value cannot push another security's weight over 100" do
+    # Holding validates amount >= 0, but Holding::Materializer writes through
+    # upsert_all, which skips validations, so an over-sell can land a negative
+    # row. Written the same way here.
+    account = create_investment_account(balance: 0, cash_balance: 0, currency: "USD")
+    good = Security.create!(ticker: "GOOD", name: "Good")
+    bad = Security.create!(ticker: "BAD", name: "Bad")
+    Holding.create!(account: account, security: good, date: Date.current, qty: 10, price: 100, amount: 1000, currency: "USD")
+    Holding.insert_all([ {
+      account_id: account.id, security_id: bad.id, date: Date.current,
+      qty: -5, price: 100, amount: -500, currency: "USD",
+      created_at: Time.current, updated_at: Time.current
+    } ])
+
+    top = @statement.top_holdings(limit: 5)
+
+    assert_equal %w[GOOD], top.map(&:ticker), "the corrupt row is left out, not listed at a negative weight"
+    assert_in_delta 100.0, top.first.weight, 0.01
+    assert_operator top.map(&:weight).max, :<=, 100.0
+    assert_in_delta 100.0, @statement.allocation.sum(&:weight), 0.01
+  end
+
+  test "weights never exceed 100 when cash is negative" do
+    # A margin balance or an unsettled buy makes cash negative, so the
+    # portfolio value (960) is below the holdings total (1000). Dividing by
+    # portfolio value would report the single holding at 104.17%.
+    account = create_investment_account(balance: 960, cash_balance: -40, currency: "USD")
+    security = Security.create!(ticker: "VOO", name: "Vanguard S&P 500")
+
+    Holding.create!(
+      account: account, security: security, date: Date.current,
+      qty: 5, price: 200, amount: 1000, currency: "USD"
+    )
+
+    top = @statement.top_holdings(limit: 5)
+    allocation = @statement.allocation
+
+    assert_in_delta 100.0, top.first.weight, 0.01
+    assert_equal 1, allocation.size, "negative cash must not produce a cash row"
+    assert_in_delta 100.0, allocation.first.weight, 0.01
+  end
+
+  test "rolls up the same security held in a foreign-currency account in family currency" do
+    usd_account = create_investment_account(balance: 2000, currency: "USD")
+    eur_account = create_investment_account(balance: 1000, currency: "EUR")
+    security = Security.create!(ticker: "AAPL", name: "Apple")
+
+    Holding.create!(
+      account: usd_account, security: security, date: Date.current,
+      qty: 10, price: 200, amount: 2000, currency: "USD"
+    )
+    Holding.create!(
+      account: eur_account, security: security, date: Date.current,
+      qty: 5, price: 200, amount: 1000, currency: "EUR"
+    )
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: Date.current, rate: 1.1)
+
+    top = @statement.top_holdings(limit: 5)
+
+    assert_equal 1, top.size
+    # 2000 USD + 1000 EUR * 1.1
+    assert_equal Money.new(3100, "USD"), top.first.amount_money
+    assert_in_delta 100.0, top.first.weight, 0.01
+  end
+
+  test "a holding in an account shared without include_in_finances is not rolled in" do
+    shared_user = users(:new_email)
+    owned = create_investment_account(balance: 1000, currency: "USD")
+    shared_excluded = create_investment_account(balance: 1000, currency: "USD")
+    owned.update!(owner: shared_user)
+    shared_excluded.share_with!(shared_user, permission: "read_only", include_in_finances: false)
+    security = Security.create!(ticker: "AAPL", name: "Apple")
+
+    Holding.create!(
+      account: owned, security: security, date: Date.current,
+      qty: 5, price: 200, amount: 1000, currency: "USD"
+    )
+    Holding.create!(
+      account: shared_excluded, security: security, date: Date.current,
+      qty: 5, price: 200, amount: 1000, currency: "USD"
+    )
+
+    statement = InvestmentStatement.new(@family, user: shared_user)
+    top = statement.top_holdings(limit: 5)
+
+    assert_equal 1, top.size
+    assert_equal Money.new(1000, "USD"), top.first.amount_money,
+      "the excluded shared account's holding must not be summed into the user's row"
+  end
+
+  # The defect this replaces. A EUR balance with no EUR->USD rate was counted
+  # as though 1 EUR were 1 USD, so the KPI reported a number that was part
+  # accurate and part nonsense, with nothing saying so.
+  test "an account whose currency has no rate at all is left out, not converted at parity" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
+    usd = create_investment_account(balance: 10_500)
+    eur = create_investment_account(balance: 5000, currency: "EUR")
+
+    [ [ usd, "USD" ], [ eur, "EUR" ] ].each do |account, currency|
+      account.balances.create!(date: period.date_range.begin - 1.day, balance: 10_000,
+                               currency: currency, start_non_cash_balance: 10_000, net_market_flows: 0)
+      account.balances.create!(date: period.date_range.end, balance: 10_000,
+                               currency: currency, start_non_cash_balance: 10_000, net_market_flows: 500)
+    end
+    # No EUR->USD rate anywhere.
+
+    trend = @statement.period_return_trend(period: period)
+
+    assert_equal 10_000, trend.previous.amount, "the EUR start value was converted at parity"
+    assert_equal 10_500, trend.current.amount, "the EUR flows were converted at parity"
+    assert_equal 1, @statement.period_return_unconvertible_count(period: period)
+  end
+
+  # Why the account is dropped whole rather than leaving the SQL to return NULL
+  # per row. The two legs select different rows: the flows leg takes every row
+  # in the period, the start-value leg takes the last row BEFORE it. An account
+  # that changed currency has an anchor that converts and in-period rows that
+  # do not, so row-level NULL would count its start value and silently discard
+  # the flows measured against it -- understating the return with no disclosure.
+  test "an account whose rows are only partly convertible is dropped whole" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
+    account = create_investment_account(balance: 5000)
+    # Anchor in the family currency: converts on its own.
+    account.balances.create!(date: period.date_range.begin - 1.day, balance: 4000,
+                             currency: "USD", start_non_cash_balance: 4000, net_market_flows: 0)
+    # In-period rows after a currency change, with no rate anywhere.
+    account.balances.create!(date: period.date_range.end, balance: 4000,
+                             currency: "EUR", start_non_cash_balance: 4000, net_market_flows: 300)
+
+    assert_equal 1, @statement.period_return_unconvertible_count(period: period),
+                 "the account was not recognised as partly unconvertible"
+    assert_nil @statement.period_return_trend(period: period),
+               "its start value was counted while its flows were discarded"
+  end
+
+  test "an account whose currency has a rate is converted with it" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
+    eur = create_investment_account(balance: 5000, currency: "EUR")
+    eur.balances.create!(date: period.date_range.begin - 1.day, balance: 1000,
+                         currency: "EUR", start_non_cash_balance: 1000, net_market_flows: 0)
+    eur.balances.create!(date: period.date_range.end, balance: 1000,
+                         currency: "EUR", start_non_cash_balance: 1000, net_market_flows: 100)
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: period.date_range.begin, rate: 2)
+
+    trend = @statement.period_return_trend(period: period)
+
+    assert_equal 2000, trend.previous.amount, "1000 EUR at 2.0 is 2000 USD"
+    assert_equal 2200, trend.current.amount
+    assert_equal 0, @statement.period_return_unconvertible_count(period: period)
+  end
+
+  # The lookup carries forward, so a weekend or a holiday with no rate row of
+  # its own does not suppress an account.
+  test "a rate from before the date is carried forward rather than suppressing the account" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
+    eur = create_investment_account(balance: 5000, currency: "EUR")
+    eur.balances.create!(date: period.date_range.begin - 1.day, balance: 1000,
+                         currency: "EUR", start_non_cash_balance: 1000, net_market_flows: 0)
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: period.date_range.begin - 30, rate: 2)
+
+    assert_equal 0, @statement.period_return_unconvertible_count(period: period)
+    assert_equal 2000, @statement.period_return_trend(period: period).previous.amount
+  end
+
+  # And backward, matching Portfolio::DailyReturns rather than inventing a
+  # stricter rule: a pair whose only rate is later still resolves.
+  test "a rate that exists only after the date is used rather than withheld" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
+    eur = create_investment_account(balance: 5000, currency: "EUR")
+    eur.balances.create!(date: period.date_range.begin - 1.day, balance: 1000,
+                         currency: "EUR", start_non_cash_balance: 1000, net_market_flows: 0)
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: Date.current + 5, rate: 3)
+
+    assert_equal 0, @statement.period_return_unconvertible_count(period: period)
+    assert_equal 3000, @statement.period_return_trend(period: period).previous.amount
+  end
+
+  # The SQL pattern R13 names, so it cannot come back by a different route.
+  #
+  # Scoped to the SQL conversions deliberately, and the scope is worth stating:
+  # this model ALSO converts at parity in Ruby, at
+  # `convert_to_family_currency` -> `exchange_rates[from_currency] || 1`, which
+  # reads the `ExchangeRate.rates_for` batch helper -- documented as
+  # "defaulting to 1 when unavailable" and shared with the balance sheet and
+  # `Accountable`. That is a wider defect than this fix, tracked by #167, and
+  # this test does not claim to cover it.
+  # The behavioural half of the guard below. The regex catches one spelling;
+  # this catches the effect however it is spelled -- `1::numeric`, a CASE with
+  # an ELSE 1, different whitespace. If a parity default returns in any form,
+  # the unconvertible account stops being excluded and this fails.
+  test "an unconvertible account is excluded however a parity default might be spelled" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
+    usd = create_investment_account(balance: 10_500)
+    eur = create_investment_account(balance: 5000, currency: "EUR")
+
+    [ [ usd, "USD" ], [ eur, "EUR" ] ].each do |account, currency|
+      account.balances.create!(date: period.date_range.begin - 1.day, balance: 10_000,
+                               currency: currency, start_non_cash_balance: 10_000, net_market_flows: 0)
+    end
+
+    trend = @statement.period_return_trend(period: period)
+
+    assert_equal 10_000, trend.previous.amount,
+                 "the EUR account contributed, so something converted it without a rate"
+    assert_equal 1, @statement.period_return_unconvertible_count(period: period)
+  end
+
+  # Holding.preload_avg_costs is this model's average-cost SQL, moved, so
+  # the guard reads it where it now lives as well as where it was.
+  test "no COALESCE parity conversion survives in this model's SQL" do
+    %w[app/models/investment_statement.rb app/models/holding.rb].each do |path|
+      source = File.read(Rails.root.join(path))
+
+      assert_nil source[/COALESCE\(\s*\w+\.rate\s*,\s*1\s*\)/],
+                 "a COALESCE(<alias>.rate, 1) parity conversion is back in #{path}"
+    end
+  end
+
+  # The Cash account is often the user's current account, so a fee booked
+  # there (a bank charge, or a transfer's fee leg to their bank) is not an
+  # investment fee. Fees are read from the investment accounts only.
+  test "fees on the Trade Republic Cash account are not investment fees" do
+    portfolio, cash = create_split_trade_republic_connection
+    bank = @family.accounts.create!(name: "Bank", balance: 5000, currency: "EUR", accountable: Depository.new)
+    sync_trade_republic(portfolio, [ trade_republic_order(id: "evt_buy", quantity: "2.0", signed_amount: -800, date: "2026-07-15") ])
+    sync_trade_republic(cash, [])
+    create_labelled_transaction(account: cash.current_account, label: "Fee", amount: 3, date: Date.new(2026, 7, 16))
+    create_linked_transfer(family: @family, from: cash.current_account, to: bank, amount: 100, date: Date.new(2026, 7, 17), source_fee_amount: 2)
+    create_labelled_transaction(account: portfolio.current_account, label: "Fee", amount: 1.5, date: Date.new(2026, 7, 16))
+
+    totals = InvestmentStatement.new(@family.reload).totals(period: july_2026)
+
+    assert_equal Money.new(1.5, "EUR"), totals.fees
+  end
+
+  test "buys and sells are the cash the trade entry records" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
+    account = create_investment_account(balance: 500)
+
+    # Trade::CreateForm shape: amount = qty * price + fee = 1005, the cash out.
+    create_portfolio_trade(account: account, qty: 10, price: 100, fee: 5, date: period.start_date)
+    # Kraken / Binance-spot shape: amount = qty * price = 1000, fee reported
+    # separately, so the cash out was 1005 and the entry records 1000.
+    create_portfolio_trade(account: account, qty: 10, price: 100, fee: 5, date: period.start_date, fee_in_amount: false)
+
+    totals = @statement.totals(period: period)
+
+    assert_equal Money.new(2005, "USD"), totals.buys
+    assert_equal Money.new(10, "USD"), totals.fees
+  end
+
+  test "a stale, zero or foreign-currency price cannot move buys or sells" do
+    # Each of these shapes broke an earlier version of this aggregation that
+    # measured the cash against qty * price: a price far above the amount
+    # doubled a contribution, a price that rounds to zero erased a sale, and a
+    # sell whose quantity is already net of its fee (Binance P2P) had the fee
+    # charged twice. The cash on the entry is the only figure reported now.
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
+    account = create_investment_account(balance: 500)
+
+    # A buy whose stored price is stale (or quoted in another currency).
+    create_portfolio_trade(account: account, qty: 10, price: 200, fee: 0, date: period.start_date, fee_in_amount: false)
+      .update!(amount: 1000)
+    # A sale of a sub-1e-10 crypto: trades.price is numeric(19,10), so the
+    # price stores as 0 while the cash is real.
+    create_portfolio_trade(account: account, qty: -100_000_000_000, price: 0, fee: 0, date: period.start_date, fee_in_amount: false)
+      .update!(amount: -1000)
+    # Binance P2P sell: amount is the gross fiat, qty is already net of the
+    # crypto fee, so qty * price is the amount less the fee.
+    create_portfolio_trade(account: account, qty: -99, price: 10, fee: 10, date: period.start_date, fee_in_amount: false)
+      .update!(amount: -1000)
+
+    totals = @statement.totals(period: period)
+
+    assert_equal Money.new(1000, "USD"), totals.buys, "a stale price must not inflate the buy"
+    assert_equal Money.new(2000, "USD"), totals.sells, "neither sale may shrink or vanish"
+    assert_equal Money.new(10, "USD"), totals.fees
+  end
+
+  test "fees sum Fee-labelled entries and transfer fee legs alongside trades.fee" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
+    account = create_investment_account(balance: 500)
+    checking = @family.accounts.create!(name: "Checking", balance: 5000, currency: "USD", accountable: Depository.new)
+
+    create_portfolio_trade(account: account, qty: 1, price: 100, fee: 2, date: period.start_date)
+    # IBKR / Questrade commission: a Fee-labelled Transaction
+    create_labelled_transaction(account: account, label: "Fee", amount: 1.5, date: period.start_date)
+    # A Fee-labelled trade counts its amount, not its (zero) fee column
+    create_portfolio_trade(account: account, qty: 0, price: 0, label: "Fee", date: period.start_date).update!(amount: 9.95)
+    # The fee leg of a transfer into the account, which lands in the source account (not counted here)
+    create_linked_transfer(family: @family, from: checking, to: account, amount: 300, date: period.start_date, source_fee_amount: 4)
+    # An unrelated deposit and buy-labelled cash movement contribute nothing to fees
+    create_labelled_transaction(account: account, label: "Contribution", amount: -300, date: period.start_date)
+
+    totals = @statement.totals(period: period)
+
+    assert_equal Money.new(13.45, "USD"), totals.fees
+    # The buy's amount is 100 + 2 fee, the cash that left; the fee is inside
+    # the buy and in `fees`, which is what P21 says of a writer that folds its
+    # fee in. The transfer in and the labelled deposit are the contributions.
+    assert_equal Money.new(102, "USD"), totals.buys
+    assert_equal Money.new(600, "USD"), totals.contributions
+    assert_equal 2, totals.trades_count
+    assert_equal 13.45, @statement.total_fees
+  end
+
+  # The classifier reads a pending flag without casting it: `::boolean` raises
+  # on a value PostgreSQL cannot parse ("maybe") and disagrees with ActiveModel
+  # on one it can ("no"). Totals used the cast, so a single such flag aborted
+  # the family's whole aggregation -- and every page that reads it -- while the
+  # classifier answered the same entry without complaint.
+  test "totals read a non-boolean pending flag the way the flow classifier does" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
+    account = create_investment_account(balance: 500)
+    entries = { "maybe" => -11, "no" => -13, "false" => -17, "0" => -19 }.map do |flag, amount|
+      create_labelled_transaction(account: account, label: "Dividend", amount: amount, date: period.start_date,
+                                  extra: { "plaid" => { "pending" => flag } })
+    end
+
+    totals = @statement.totals(period: period)
+
+    classifier = Portfolio::FlowClassifier.new(scope_account_ids: [ account.id ])
+    posted = entries.select { |entry| classifier.classify(entry.reload) == :income }
+    assert_equal Money.new(36, "USD"), totals.dividends, "\"false\" and \"0\" have posted; \"maybe\" and \"no\" are pending"
+    assert_equal posted.sum { |entry| entry.amount.abs }, totals.dividends.amount
+  end
+
+  # "Never also its fee column" guards a double count. When the amount is zero
+  # the column is the only record of the fee, and reading the amount alone
+  # dropped it from the total.
+  test "a Fee-labelled trade with no amount counts its fee column, and never both" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
+    account = create_investment_account(balance: 500)
+
+    create_portfolio_trade(account: account, qty: 0, price: 0, label: "Fee", fee: 7, fee_in_amount: false, date: period.start_date)
+    create_portfolio_trade(account: account, qty: 0, price: 0, label: "Fee", fee: 5, fee_in_amount: true, date: period.start_date)
+
+    assert_equal Money.new(12, "USD"), @statement.totals(period: period).fees
+  end
+
+  test "totals read their income and fee labels from the flow classifier" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
+    account = create_investment_account(balance: 500)
+    create_portfolio_trade(account: account, qty: 2, price: 60, label: "Other", date: period.start_date)
+
+    assert_equal Money.new(120, "USD"), @statement.totals(period: period).buys
+
+    # Widen the classifier's income set and the same trade leaves the
+    # buy bucket without Totals being edited.
+    Portfolio::FlowClassifier.stubs(:labels_for).with(:income).returns([ "Dividend", "Interest", "Other" ])
+    Portfolio::FlowClassifier.stubs(:labels_for).with(:fee).returns([ "Fee" ])
+
+    assert_equal Money.new(0, "USD"), InvestmentStatement.new(@family, user: nil).totals(period: period).buys
+  end
+
+  test "the income buckets cover every income label the classifier knows" do
+    assert_equal %w[Dividend Interest], Portfolio::FlowClassifier.labels_for(:income),
+      "Totals splits income into dividends and interest by literal label; a new income label needs its own bucket there"
+  end
+
+  test "totals cache key carries the v6 aggregation version" do
+    create_investment_account(balance: 500)
+    seen_keys = []
+    Rails.cache.stubs(:fetch).with { |*args| seen_keys << Array(args.first); true }.returns(
+      { contributions: 0, withdrawals: 0, buys: 0, sells: 0, dividends: 0, interest: 0, fees: 0, trades_count: 0 }
+    )
+
+    @statement.totals(period: Period.current_month)
+
+    assert_equal 1, seen_keys.size
+    assert_includes seen_keys.first, "totals_query/v6"
+  end
+
+  test "average costs are preloaded in one query and agree with Holding#calculate_avg_cost" do
+    account = create_investment_account(balance: 10_000, currency: "USD")
+    plain = create_portfolio_security
+    fx = create_portfolio_security
+    transferred = create_portfolio_security
+    unlabelled = create_portfolio_security
+    tradeless = create_portfolio_security
+    future_only = create_portfolio_security
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: 10.days.ago.to_date, rate: 1.2)
+
+    create_portfolio_trade(account: account, security: plain, qty: 10, price: 100, date: 10.days.ago.to_date)
+    create_portfolio_trade(account: account, security: plain, qty: 10, price: 120, date: 5.days.ago.to_date)
+    create_portfolio_trade(account: account, security: plain, qty: -5, price: 130, date: 3.days.ago.to_date)
+    # A EUR trade in a USD account: converted at the trade date's rate.
+    account.entries.create!(name: "EUR buy", date: 10.days.ago.to_date, amount: 500, currency: "EUR", entryable: Trade.new(qty: 5, price: 100, fee: 0, currency: "EUR", security: fx, investment_activity_label: "Buy"))
+    create_portfolio_trade(account: account, security: transferred, qty: 4, price: 50, date: 8.days.ago.to_date)
+    create_portfolio_trade(account: account, security: transferred, qty: 4, price: 60, date: 6.days.ago.to_date, label: "Transfer")
+    create_portfolio_trade(account: account, security: unlabelled, qty: 2, price: 30, date: 9.days.ago.to_date).entryable.update!(investment_activity_label: nil)
+    create_portfolio_trade(account: account, security: future_only, qty: 1, price: 999, date: Date.current)
+
+    [ plain, fx, transferred, unlabelled, tradeless, future_only ].each do |security|
+      Holding.create!(account: account, security: security, date: 1.day.ago.to_date, qty: 1, price: 100, amount: 100, currency: "USD")
+    end
+
+    holdings = nil
+    queries = capture_sql_queries { holdings = @statement.holdings_with_avg_costs }
+    assert_equal 1, queries.grep(/FROM "trades"|JOIN trades/).size, "the fallback must be one query for every holding"
+
+    holdings.each do |holding|
+      expected = Holding.find(holding.id).send(:calculate_avg_cost)
+      actual = holding.avg_cost
+      if expected.nil?
+        assert_nil actual, holding.security.ticker
+      else
+        assert_in_delta expected.amount, actual.amount, 0.0001, holding.security.ticker
+        assert_equal expected.currency, actual.currency
+      end
+    end
+
+    by_ticker = holdings.index_by { |h| h.security.ticker }
+    assert_in_delta 110, by_ticker[plain.ticker].avg_cost.amount, 0.0001
+    assert_in_delta 120, by_ticker[fx.ticker].avg_cost.amount, 0.0001
+    assert_nil by_ticker[transferred.ticker].avg_cost, "a transfer makes the position's cost unknown"
+    assert_in_delta 30, by_ticker[unlabelled.ticker].avg_cost.amount, 0.0001
+    assert_nil by_ticker[tradeless.ticker].avg_cost
+    assert_nil by_ticker[future_only.ticker].avg_cost, "a trade after the holding date does not count"
+
+    # The KPI readers use the preloaded answers: no trades query of their own.
+    kpi_queries = capture_sql_queries { @statement.unrealized_gains; @statement.unrealized_gains_trend; @statement.top_holdings(limit: 5) }
+    assert_empty kpi_queries.grep(/FROM "trades"|JOIN trades/)
+  end
+
+  # #201 shipped this level FLAT, because the parents came from the constituents
+  # while the children read the fund's own columns and the two contradicted each
+  # other. #217 settled the product question -- show the constituents -- so both
+  # levels now slice `look_through_rows` and the ladder opens again.
+  #
+  # This test asserted `assert_empty` until #217. It was right for the interim
+  # state and is wrong for the decided one, so it is rewritten rather than
+  # deleted: the guarantee it protects is not "no children" but "the children
+  # belong to the parent above them".
+  test "a looked-through asset class opens onto its constituents' sub-classes" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    create_classified_security(ticker: "SHR9", asset_class: "equity", asset_sub_class: "stock")
+    create_classified_security(ticker: "BND9", asset_class: "fixed_income", asset_sub_class: "bond")
+    fund = create_classified_security(ticker: "MIX9", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "SHR9", name: "A share", weight: 60)
+    fund.constituents.create!(ticker: "BND9", name: "A bond", weight: 40)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    equity = @statement.allocation_children("asset_class", "equity", look_through: true).index_by(&:id)
+    fixed = @statement.allocation_children("asset_class", "fixed_income", look_through: true).index_by(&:id)
+
+    assert_equal [ "stock" ], equity.keys, "the equity portion opened onto the fund's own sub-class"
+    assert_equal 600, equity["stock"].amount.amount.to_i
+    assert_equal [ "bond" ], fixed.keys, "the bond portion had no children of its own"
+    assert_equal 400, fixed["bond"].amount.amount.to_i
+  end
+
+  # The bottom of the ladder, which is the level look-through exists for: the
+  # sub-class opens onto the CONSTITUENTS, named from the constituent row.
+  test "a looked-through sub-class opens onto the constituents themselves" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    share = create_classified_security(ticker: "SHR8", asset_class: "equity", asset_sub_class: "stock")
+    fund = create_classified_security(ticker: "MIX8", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "SHR8", name: "A share", weight: 100)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    rows = @statement.allocation_children("asset_sub_class", "stock", look_through: true)
+
+    # Keyed on the security the constituent RESOLVED to, not on its ticker, so
+    # it can merge with the same security held directly. The label still comes
+    # from the constituent row.
+    assert_equal [ share.id ], rows.map(&:id), "the bottom row was the fund, not what it holds"
+    assert_equal "A share", rows.first.name, "the row was not named from the constituent"
+    assert_equal 1000, rows.first.amount.amount.to_i
+  end
+
+  # One exposure is one row however it is reached. Holding a share directly AND
+  # inside a fund used to render it twice -- the direct row keyed on
+  # `security_id`, the constituent row on its ticker -- which is the one case
+  # none of the tests above covered, and it made the bottom level overstate the
+  # number of positions while each row understated the exposure.
+  test "a security held directly and through a fund is one row, not two" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    share = create_classified_security(ticker: "SHR9", asset_class: "equity", asset_sub_class: "stock")
+    fund = create_classified_security(ticker: "MIX9", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "SHR9", name: "A share", weight: 100)
+    Holding.create!(account: account, security: share, date: Date.current, qty: 1, price: 400, amount: 400, currency: "USD")
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 600, amount: 600, currency: "USD")
+
+    rows = @statement.allocation_children("asset_sub_class", "stock", look_through: true)
+
+    assert_equal [ share.id ], rows.map(&:id), "the same exposure rendered as two rows"
+    assert_equal 1000, rows.first.amount.amount.to_i,
+                 "400 held directly plus 600 through the fund is one 1,000 exposure"
+    assert_equal share.name.presence || share.ticker, rows.first.name,
+                 "a position held directly is named by its own security, not by a fund's label for it"
+  end
+
+  # A directly held position must not vanish when the toggle goes on.
+  test "a non-fund holding still appears in the looked-through ladder" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    direct = create_classified_security(ticker: "DIR1", asset_class: "equity", asset_sub_class: "stock")
+    Holding.create!(account: account, security: direct, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    rows = @statement.allocation_children("asset_sub_class", "stock", look_through: true)
+
+    assert_equal [ direct.id ], rows.map(&:id), "a directly held position was dropped by look-through"
+    assert_equal 1000, rows.first.amount.amount.to_i
+  end
+
+  # A fund whose constituent weights sum to zero has no usable split, so
+  # `constituent_weights_for` returns nothing and the fund falls back to ONE row
+  # for itself, from its own columns -- at the bottom level as well as above it.
+  # The rows are present, so this is not the "no constituents" path the non-fund
+  # test above already covers.
+  test "a fund whose constituent weights sum to zero is its own bottom row" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    create_classified_security(ticker: "ZSH1", asset_class: "equity", asset_sub_class: "stock")
+    fund = create_classified_security(ticker: "ZFND1", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "ZSH1", name: "A share", weight: 0)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    stock = @statement.allocation_children("asset_sub_class", "stock", look_through: true, parent: "equity")
+    etf = @statement.allocation_children("asset_sub_class", "etf", look_through: true, parent: "equity")
+
+    assert_empty stock, "a zero-weight constituent was given a share of the fund"
+    assert_equal [ fund.id ], etf.map(&:id), "the fund did not fall back to a row for itself"
+    assert_equal 1000, etf.first.amount.amount.to_i
+  end
+
+  # A "top holdings" feed can stop at 80. The unlisted 20 is not the listed
+  # names' to carry: spreading it pro rata showed each of them at 1.25 times its
+  # real share (#269). It is the fund's unlisted remainder, so it is filed as
+  # unclassified at every level, and each level still adds up to the fund.
+  test "a fund listing 80% of its holdings shows the other 20% as unclassified at every level" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    first = create_classified_security(ticker: "PSH1", asset_class: "equity", asset_sub_class: "stock")
+    second = create_classified_security(ticker: "PSH2", asset_class: "equity", asset_sub_class: "stock")
+    fund = create_classified_security(ticker: "PFND1", name: "Partial Fund", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "PSH1", name: "First share", weight: 50)
+    fund.constituents.create!(ticker: "PSH2", name: "Second share", weight: 30)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    classes = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
+    assert_equal 800, classes["equity"].amount.amount.to_i, "the listed 80% is 800 of the fund, not all of it"
+    assert_equal 200, classes[InvestmentStatement::UNCLASSIFIED].amount.amount.to_i,
+                 "the unlisted 20% was spread over the listed names instead of shown"
+
+    equity_subs = @statement.allocation_children("asset_class", "equity", look_through: true).index_by(&:id)
+    unclassified_subs = @statement.allocation_children("asset_class", InvestmentStatement::UNCLASSIFIED, look_through: true).index_by(&:id)
+    assert_equal 800, equity_subs["stock"].amount.amount.to_i
+    assert_equal 200, unclassified_subs[InvestmentStatement::UNCLASSIFIED].amount.amount.to_i
+
+    stock = @statement.allocation_children("asset_sub_class", "stock", look_through: true, parent: "equity").index_by(&:id)
+    assert_equal 500, stock[first.id].amount.amount.to_i, "50 of the fund is 500, not 50/80 of it"
+    assert_equal 300, stock[second.id].amount.amount.to_i, "30 of the fund is 300, not 30/80 of it"
+
+    remainder = @statement.allocation_children(
+      "asset_sub_class", InvestmentStatement::UNCLASSIFIED, look_through: true, parent: InvestmentStatement::UNCLASSIFIED
+    )
+    assert_equal 1, remainder.size, "the remainder is one row for the fund"
+    assert_equal 200, remainder.first.amount.amount.to_i
+    assert_equal I18n.t("models.investment_statement.unlisted_constituents", fund: "Partial Fund"), remainder.first.name
+
+    assert_equal 1000, classes.values.sum { |s| s.amount.amount }.to_i, "the levels no longer add up to the fund"
+  end
+
+  # Where "short of 100" starts. Rounding drift is not a remainder: a list at
+  # 99.00 or above is the whole fund and is normalised against its own sum, as
+  # before. Below it, the shortfall is shown.
+  test "a list summing to 99.00 is the whole fund, with no remainder" do
+    classes = asset_classes_for_listed_weights(60, BigDecimal("39.00"))
+
+    assert_nil classes[InvestmentStatement::UNCLASSIFIED], "rounding drift at 99.00 was shown as a remainder"
+    assert_equal 1000, classes["equity"].amount.amount.to_i
+  end
+
+  test "a list summing to 98.99 leaves 1.01% of the fund unlisted" do
+    classes = asset_classes_for_listed_weights(60, BigDecimal("38.99"))
+
+    assert_equal BigDecimal("10.10"), classes[InvestmentStatement::UNCLASSIFIED].amount.amount
+    assert_equal BigDecimal("989.90"), classes["equity"].amount.amount
+  end
+
+  # Out of scope for #269, and pinned so it stays that way: a list over 100
+  # (overlapping share classes, leverage) is still divided by its own sum, so
+  # the listed names are scaled down and nothing is left over.
+  test "a list over 100 is still divided by its own sum" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    first = create_classified_security(ticker: "OVR1", asset_class: "equity", asset_sub_class: "stock")
+    second = create_classified_security(ticker: "OVR2", asset_class: "equity", asset_sub_class: "stock")
+    fund = create_classified_security(ticker: "OVRF", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "OVR1", name: "First", weight: 60)
+    fund.constituents.create!(ticker: "OVR2", name: "Second", weight: 60)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    stock = @statement.allocation_children("asset_sub_class", "stock", look_through: true, parent: "equity").index_by(&:id)
+    classes = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
+
+    assert_equal 500, stock[first.id].amount.amount.to_i
+    assert_equal 500, stock[second.id].amount.amount.to_i
+    assert_nil classes[InvestmentStatement::UNCLASSIFIED], "an over-100 list left a remainder"
+  end
+
+  # The property #201's defect actually broke: a level accounts for all of the
+  # level above it.
+  test "looked-through children sum to their parent" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    create_classified_security(ticker: "SHR7", asset_class: "equity", asset_sub_class: "stock")
+    create_classified_security(ticker: "ETF7", asset_class: "equity", asset_sub_class: "etf")
+    fund = create_classified_security(ticker: "MIX7", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "SHR7", name: "A share", weight: 70)
+    fund.constituents.create!(ticker: "ETF7", name: "A nested fund", weight: 30)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    parent = @statement.allocation_by("asset_class", look_through: true).find { |s| s.id == "equity" }
+    children = @statement.allocation_children("asset_class", "equity", look_through: true)
+
+    assert_equal parent.amount.amount, children.sum { |c| c.amount.amount },
+                 "the sub-class level did not account for all of its parent"
+  end
+
+  # An ambiguous constituent (#214) has no resolved Security, so it is
+  # UNCLASSIFIED at both levels -- but it is still NAMED, because the label comes
+  # from the constituent row rather than from the listing we could not choose.
+  test "an ambiguous constituent is unclassified at both levels and still named" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    create_classified_security(ticker: "DUAL7", exchange_operating_mic: "XLON", asset_class: "equity")
+    create_classified_security(ticker: "DUAL7", exchange_operating_mic: "XNAS", asset_class: "fixed_income")
+    fund = create_classified_security(ticker: "AMB7", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "DUAL7", name: "Dual listing", weight: 100)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    children = @statement.allocation_children("asset_class", InvestmentStatement::UNCLASSIFIED, look_through: true)
+    rows = @statement.allocation_children("asset_sub_class", InvestmentStatement::UNCLASSIFIED, look_through: true)
+
+    assert_equal [ InvestmentStatement::UNCLASSIFIED ], children.map(&:id)
+    assert_equal 1000, children.first.amount.amount.to_i, "an ambiguous constituent lost its value"
+    assert_equal "Dual listing", rows.first.name,
+                 "the row fell back to the ticker instead of the constituent's own name"
+  end
+
+  # The design claim of #217 is that no ladder level costs a query: every level
+  # slices one memoised row set, built from reads the parent segments already
+  # paid for. Measured as ONE fund against THREE so the comparison isolates fund
+  # count rather than a dozen unrelated first-call costs.
+  test "opening the looked-through ladder does not add a query per fund" do
+    account = create_investment_account(balance: 5000, cash_balance: 0)
+    add_laddered_fund(account, 0)
+
+    one = capture_sql_queries { drill_whole_ladder(InvestmentStatement.new(@family)) }.size
+
+    add_laddered_fund(account, 1)
+    add_laddered_fund(account, 2)
+
+    statement = InvestmentStatement.new(@family)
+    three = capture_sql_queries { drill_whole_ladder(statement) }.size
+
+    assert_not_empty statement.allocation_children("asset_class", "equity", look_through: true),
+                     "the ladder returned nothing, so the query count means nothing"
+    assert_equal one, three,
+                 "tripling the funds changed the query count, so a level is deriving per fund"
+  end
+
+  # `securities` allows one ticker on several exchanges, and the resolver used
+  # `index_by`, which keeps whichever row Postgres returned last. The surviving
+  # row supplied the asset class the fund's slice was filed under, so the same
+  # portfolio could classify the same money differently on two runs while the
+  # total stayed right.
+  #
+  # The household's own position is the best evidence of which listing is meant.
+  test "a colliding ticker resolves to the listing the family holds" do
+    account = create_investment_account(balance: 2000, cash_balance: 0)
+    held = create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON",
+                                      asset_class: "fixed_income", asset_sub_class: "bond")
+    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS",
+                               asset_class: "equity", asset_sub_class: "stock")
+    fund = create_classified_security(ticker: "FUND1", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "DUAL", name: "Dual listing", weight: 100)
+
+    Holding.create!(account: account, security: held, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    segments = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
+
+    assert_equal 2000, segments["fixed_income"].amount.amount.to_i,
+                 "the fund's slice was not filed under the listing the family holds"
+    assert_nil segments["equity"], "the fund's own class survived a look-through"
+  end
+
+  # No held position to decide it, so the honest answer is no answer. Asserts
+  # UNCLASSIFIED rather than "not equity", so the test does not depend on which
+  # row Postgres happens to return.
+  test "a colliding ticker the family does not hold is left unclassified" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON",
+                               asset_class: "fixed_income", asset_sub_class: "bond")
+    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS",
+                               asset_class: "equity", asset_sub_class: "stock")
+    fund = create_classified_security(ticker: "FUND2", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "DUAL", name: "Dual listing", weight: 100)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    segments = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
+
+    assert_equal 1000, segments[InvestmentStatement::UNCLASSIFIED].amount.amount.to_i,
+                 "an ambiguous constituent was filed under one of the candidates"
+    assert_nil segments["fixed_income"]
+    assert_nil segments["equity"]
+  end
+
+  # The guard against reading "exclude" as "drop". Excluding the value would
+  # shrink the portfolio by the weight of every colliding ticker.
+  test "an ambiguous constituent still counts toward the total" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON", asset_class: "fixed_income")
+    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS", asset_class: "equity")
+    fund = create_classified_security(ticker: "FUND3", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "DUAL", name: "Dual listing", weight: 100)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    with_lt = @statement.allocation_by("asset_class", look_through: true).sum { |seg| seg.amount.amount }
+    without = @statement.allocation_by("asset_class").sum { |seg| seg.amount.amount }
+
+    assert_equal without, with_lt, "look-through changed the portfolio total"
+    assert_equal 1000, with_lt.to_i
+  end
+
+  # Holding BOTH candidates is still ambiguous: owning the London and the New
+  # York line says nothing about which one the fund reported.
+  test "holding both candidates does not resolve the ambiguity" do
+    account = create_investment_account(balance: 3000, cash_balance: 0)
+    a = create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON", asset_class: "fixed_income")
+    b = create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS", asset_class: "equity")
+    fund = create_classified_security(ticker: "FUND4", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "DUAL", name: "Dual listing", weight: 100)
+    [ a, b ].each { |sec| Holding.create!(account: account, security: sec, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD") }
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    segments = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
+
+    assert_equal 1000, segments[InvestmentStatement::UNCLASSIFIED].amount.amount.to_i,
+                 "the fund's slice was resolved although both listings are held"
+  end
+
+  # A single match is untouched, so the fix is not "never resolve".
+  test "a constituent with one listing still resolves" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    create_classified_security(ticker: "SOLO", exchange_operating_mic: "XNAS", asset_class: "fixed_income")
+    fund = create_classified_security(ticker: "FUND5", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "SOLO", name: "Only listing", weight: 100)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    segments = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
+
+    assert_equal 1000, segments["fixed_income"].amount.amount.to_i
+  end
+
+  # The two cases stay distinct: a ticker we have never heard of is not the same
+  # as one we have heard of twice, and only the second is worth telling the user.
+  test "a constituent with no security row is unclassified and raises no issue" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    fund = create_classified_security(ticker: "FUND6", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "NOSUCH", name: "Unknown", weight: 100)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    segments = @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
+
+    assert_equal 1000, segments[InvestmentStatement::UNCLASSIFIED].amount.amount.to_i
+    assert_empty @statement.data_quality_issues.select { |i| i.kind == :ambiguous_constituent },
+                 "an unknown ticker was reported as an ambiguity"
+  end
+
+  test "an ambiguous constituent is named in data quality" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON", asset_class: "fixed_income")
+    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS", asset_class: "equity")
+    fund = create_classified_security(ticker: "FUND7", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "DUAL", name: "Dual listing", weight: 100)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    issue = @statement.data_quality_issues.find { |i| i.kind == :ambiguous_constituent }
+
+    assert_not_nil issue, "an ambiguous constituent was resolved silently"
+    assert_equal fund, issue.security, "the row does not name the fund the user actually holds"
+    assert_equal [ "DUAL" ], issue.detail
+  end
+
+  # `current_holdings` returns a row per (account, security), so a fund held in
+  # two accounts produced two identical rows naming the same fund and the same
+  # tickers. The ambiguity belongs to the fund's constituents -- resolved once
+  # for the whole portfolio -- not to the position (CodeRabbit, #220).
+  #
+  # Asserts the DELTA: the same fund in ONE account already yields one row, so
+  # the count is only meaningful measured against the two-account case.
+  test "a fund held in two accounts is reported once, not once per position" do
+    first = create_investment_account(balance: 1000, cash_balance: 0)
+    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON", asset_class: "fixed_income")
+    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS", asset_class: "equity")
+    fund = create_classified_security(ticker: "TWICE", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "DUAL", name: "Dual listing", weight: 100)
+    Holding.create!(account: first, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    one_account = InvestmentStatement.new(@family).data_quality_issues.count { |i| i.kind == :ambiguous_constituent }
+    assert_equal 1, one_account, "the single-account case is not one row, so the assertion below means nothing"
+
+    second = create_investment_account(balance: 1000, cash_balance: 0)
+    Holding.create!(account: second, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    issues = InvestmentStatement.new(@family).data_quality_issues.select { |i| i.kind == :ambiguous_constituent }
+
+    assert_equal 1, issues.size, "the same fund was reported once per account position"
+    assert_equal fund, issues.first.security
+    assert_nil issues.first.holding,
+               "an ambiguity is a property of the fund, so it should name no single position"
+  end
+
+  # A fund reporting the same ticker in two cases is one ambiguous ticker.
+  test "a constituent ticker differing only in case is reported once" do
+    account = create_investment_account(balance: 1000, cash_balance: 0)
+    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XLON", asset_class: "fixed_income")
+    create_classified_security(ticker: "DUAL", exchange_operating_mic: "XNAS", asset_class: "equity")
+    fund = create_classified_security(ticker: "CASED", asset_class: "equity", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "dual", name: "Lower case", weight: 50)
+    fund.constituents.create!(ticker: "DUAL", name: "Upper case", weight: 50)
+    Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+    issue = InvestmentStatement.new(@family).data_quality_issues.find { |i| i.kind == :ambiguous_constituent }
+
+    assert_equal [ "DUAL" ], issue.detail, "the same ticker was listed twice because of its case"
+  end
+
+  test "every series cache key changes when a provider is unlinked" do
+    account = create_investment_account(balance: 1000)
+    coinstats_item = @family.coinstats_items.create!(name: "CoinStats", api_key: "test-key")
+    provider = AccountProvider.create!(account: account, provider: coinstats_item.coinstats_accounts.create!(name: "Brokerage", currency: "USD"))
+    Holding.create!(account: account, account_provider: provider, security: Security.create!(ticker: "LNK", name: "Linked"),
+                    date: Date.current, qty: 1, price: 10, amount: 10, currency: "USD")
+    period = Period.last_30_days
+    kinds = %i[value holdings_value gains]
+
+    before = kinds.index_with { |kind| InvestmentStatement.new(@family).send(:series_cache_key, kind, period) }
+    travel 1.second do
+      Holding.where(account_provider_id: provider.id).update_all(account_provider_id: nil)
+      account.account_providers.reload.destroy_all
+      account.update!(plaid_account_id: nil, simplefin_account_id: nil)
+    end
+    after = kinds.index_with { |kind| InvestmentStatement.new(@family.reload).send(:series_cache_key, kind, period) }
+
+    kinds.each { |kind| assert_not_equal before[kind], after[kind], "#{kind} key must move on unlink" }
+  end
+
+  test "a security whose holdings carry no value is omitted from top_holdings and allocation" do
+    account = create_investment_account(balance: 1000, cash_balance: 0, currency: "USD")
+    priced = Security.create!(ticker: "AAPL", name: "Apple")
+    unpriced = Security.create!(ticker: "NOPX", name: "Not Yet Priced")
+
+    Holding.create!(
+      account: account, security: priced, date: Date.current,
+      qty: 10, price: 100, amount: 1000, currency: "USD"
+    )
+    # A position with no price yet: qty is real, amount is 0.
+    Holding.create!(
+      account: account, security: unpriced, date: Date.current,
+      qty: 10, price: 0, amount: 0, currency: "USD"
+    )
+
+    assert_equal %w[AAPL], @statement.top_holdings(limit: 5).map(&:ticker)
+    assert_equal %w[AAPL], @statement.allocation.map(&:ticker)
+    assert_in_delta 100.0, @statement.allocation.sum(&:weight), 0.01
+  end
+
+  test "a negative row does not net against the same security held in another account" do
+    # current_holdings is DISTINCT ON (account_id, security_id), so one security
+    # held in two accounts yields two rows. A corrupt negative row in one must
+    # not net against the good row in the other before the value is taken.
+    ira = create_investment_account(balance: 1000, cash_balance: 0, currency: "USD")
+    taxable = create_investment_account(balance: 0, cash_balance: 0, currency: "USD")
+    security = Security.create!(ticker: "AAPL", name: "Apple")
+
+    Holding.create!(
+      account: ira, security: security, date: Date.current,
+      qty: 5, price: 200, amount: 1000, currency: "USD"
+    )
+    Holding.insert_all([ {
+      account_id: taxable.id, security_id: security.id, date: Date.current,
+      qty: -2, price: 250, amount: -500, currency: "USD",
+      created_at: Time.current, updated_at: Time.current
+    } ])
+
+    # Trades give both rows a cost basis. Without them Holding#trend is nil,
+    # and the trend half of the filtering would go unexercised.
+    create_trade_for(account: ira, security: security, qty: 5, price: 200)
+    create_trade_for(account: taxable, security: security, qty: 2, price: 250)
+
+    top = @statement.top_holdings(limit: 5)
+
+    assert_equal %w[AAPL], top.map(&:ticker)
+    assert_equal Money.new(1000, "USD"), top.first.amount_money
+    assert_in_delta 100.0, top.first.weight, 0.01
+    # Netting the bad row in would give current 500 against previous 1500.
+    assert_equal Money.new(1000, "USD"), top.first.trend.current
+    assert_equal Money.new(1000, "USD"), top.first.trend.previous
+    assert_equal Money.new(1000, "USD"), @statement.allocation.first.amount
+  end
+
+  test "a rolled-up return is measured over the holdings whose cost basis is known" do
+    ira = create_investment_account(balance: 1000, currency: "USD")
+    taxable = create_investment_account(balance: 2000, currency: "USD")
+    aapl = Security.create!(ticker: "AAPL", name: "Apple")
+    msft = Security.create!(ticker: "MSFT", name: "Microsoft")
+
+    Holding.create!(
+      account: ira, security: aapl, date: Date.current,
+      qty: 10, price: 100, amount: 1000, currency: "USD",
+      cost_basis: 80, cost_basis_locked: true
+    )
+    # Same security, no stored cost basis and no trades: avg_cost is nil.
+    Holding.create!(
+      account: taxable, security: aapl, date: Date.current,
+      qty: 10, price: 100, amount: 1000, currency: "USD"
+    )
+    Holding.create!(
+      account: taxable, security: msft, date: Date.current,
+      qty: 10, price: 100, amount: 1000, currency: "USD"
+    )
+
+    aapl_row, msft_row = @statement.top_holdings(limit: 2)
+
+    assert_equal "AAPL", aapl_row.ticker
+    assert_equal Money.new(2000, "USD"), aapl_row.amount_money, "the amount counts every holding"
+    assert_equal Money.new(1000, "USD"), aapl_row.trend.current, "the return covers only the holding with a known cost"
+    assert_equal Money.new(800, "USD"), aapl_row.trend.previous
+    assert_in_delta 25.0, aapl_row.trend.percent, 0.01
+
+    assert_equal "MSFT", msft_row.ticker
+    assert_nil msft_row.trend, "no known cost basis, no return"
+  end
+
+  test "allocation issues no per-holding trade queries when cost basis is stored" do
+    account = create_investment_account(balance: 3000, currency: "USD")
+    3.times do |i|
+      Holding.create!(
+        account: account, security: Security.create!(ticker: "STK#{i}", name: "Stock #{i}"),
+        date: Date.current, qty: 10, price: 100, amount: 1000, currency: "USD",
+        cost_basis: 90, cost_basis_locked: true
+      )
+    end
+
+    queries = capture_sql_queries { @statement.allocation }
+
+    assert_equal 3, @statement.allocation.size
+    assert_empty queries.grep(/FROM "trades"/), "Holding#trend must read the stored cost basis, not fall back to trades"
+  end
+
+  test "account cash is the residual, converted per account, in both views and the account grouping" do
+    account = create_investment_account(balance: 1000, cash_balance: 0, currency: "EUR")
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: Date.current, rate: 1.1)
+    item = @family.coinstats_items.create!(name: "CoinStats", api_key: "test-key")
+    provider = AccountProvider.create!(account: account, provider: item.coinstats_accounts.create!(name: "Brokerage", currency: "EUR"))
+    stock = create_classified_security(asset_class: "equity", asset_sub_class: "stock")
+    Holding.create!(account: account, security: stock, date: Date.current, qty: 1, price: 550, amount: 550, currency: "USD",
+                    account_provider: provider)
+
+    [ false, true ].each do |look_through|
+      liquidity = @statement.allocation_by("asset_class", look_through: look_through).find { |s| s.id == "liquidity" }
+      cash_sub = @statement.allocation_children("asset_class", "liquidity", look_through: look_through).find { |s| s.id == "cash" }
+      position = @statement.allocation_children("asset_sub_class", "cash", look_through: look_through, parent: "liquidity").find { |s| s.id == "cash" }
+
+      [ liquidity, cash_sub, position ].each_with_index do |segment, level|
+        assert_in_delta 550, segment&.amount&.amount.to_f, 0.0001, "look_through=#{look_through} level #{level}"
+      end
+    end
+
+    assert_in_delta 1100, @statement.allocation_by("account").sole.amount.amount, 0.0001
+  end
+
+  test "a corrupt negative holding does not inflate the account's cash" do
+    account = create_investment_account(balance: 2000, cash_balance: 0)
+    good = create_classified_security(ticker: "POS646", asset_class: "equity", asset_sub_class: "stock")
+    bad = create_classified_security(ticker: "NEG646", asset_class: "equity", asset_sub_class: "stock")
+    Holding.create!(account: account, security: good, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+    corrupt = Holding.create!(account: account, security: bad, date: Date.current, qty: 1, price: 500, amount: 500, currency: "USD")
+    corrupt.update_columns(amount: -500)
+
+    assert_equal 1000, @statement.send(:account_cash_total)
+    assert_equal 1000, @statement.allocation_by("security").find { |s| s.id == "cash" }&.amount&.amount
+    assert_equal 2000, @statement.allocation_by("currency").sum { |s| s.amount.amount }
+    assert_equal 2000, @statement.allocation_by("account").sole.amount.amount
+    assert_every_grouping_and_level_sums_to 2000
+  end
+
+  test "constituent resolution does not add a query per fund" do
+    account = create_investment_account(balance: 5000)
+    add_colliding_fund(account, 0)
+
+    one_fund = capture_sql_queries { InvestmentStatement.new(@family).data_quality_issues(as_of: Date.current) }.size
+
+    add_colliding_fund(account, 1)
+    add_colliding_fund(account, 2)
+
+    statement = InvestmentStatement.new(@family)
+    three_funds = capture_sql_queries { statement.data_quality_issues(as_of: Date.current) }.size
+
+    assert_equal 3, statement.data_quality_issues.count { |i| i.kind == :ambiguous_constituent },
+                 "the three colliding funds were not all reported, so the query count means nothing"
+    assert_equal one_fund, three_funds,
+                 "tripling the funds changed the query count, so resolution is still per fund"
+  end
+
+  # The batch reads every investment account at once; it must answer as
+  # Account#negative_positions does for each, a linked account included.
+  test "data_quality_issues reads negative positions as each account does, skipping linked accounts" do
+    manual = create_investment_account(balance: 5000)
+    other = create_investment_account(balance: 5000)
+    linked = create_investment_account(balance: 5000)
+    item = @family.coinstats_items.create!(name: "CoinStats", api_key: "test-key")
+    AccountProvider.create!(account: linked, provider: item.coinstats_accounts.create!(name: "Linked", currency: "USD"))
+    security = create_portfolio_security
+    [ manual, other, linked ].each_with_index do |account, i|
+      Holding.create!(account: account, security: security, date: (3 + i).days.ago.to_date, qty: 1, price: 10, amount: 10, currency: "USD")
+        .update_columns(qty: -(i + 1), amount: -10 * (i + 1))
+    end
+
+    issues = InvestmentStatement.new(@family).data_quality_issues.select { |i| i.kind == :negative_position }
+
+    expected = [ manual, other, linked ].flat_map { |account| account.negative_positions.map { |position| [ account, position ] } }
+    assert_equal 2, expected.size, "the linked account reports none of its own"
+    assert_equal expected.sort_by { |account, _| account.id }, issues.map { |i| [ i.account, i.detail ] }.sort_by { |account, _| account.id }
+  end
+
   private
     def materialize_two_parcel_example(first_parcel_label:)
       account = create_investment_account(balance: 1800)
@@ -4046,62 +5088,24 @@ class InvestmentStatementTest < ActiveSupport::TestCase
       account.holdings.find_by!(security: security, date: date).cost_basis
     end
 
-    def establish_family_context
-      Current.session = Session.create!(user: users(:empty))
-    end
-
-    def family_account
-      create_portfolio_account(@family)
-    end
-
-    # A fund whose single constituent's ticker is listed on two exchanges, so
-    # it cannot be resolved and is reported (#214).
-    def add_colliding_fund(account, index)
-      create_classified_security(ticker: "COLL#{index}", exchange_operating_mic: "XLON", asset_class: "equity")
-      create_classified_security(ticker: "COLL#{index}", exchange_operating_mic: "XNAS", asset_class: "fixed_income")
-      fund = create_classified_security(ticker: "MULTI#{index}", asset_class: "equity", asset_sub_class: "etf")
-      fund.constituents.create!(ticker: "COLL#{index}", name: "Collision #{index}", weight: 100)
-      Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 100, amount: 100, currency: "USD")
-      fund
-    end
-
-    # A fund whose constituent sits in a different sub-class from the wrapper, so
-    # the ladder has something to open onto.
-    def add_laddered_fund(account, index)
-      create_classified_security(ticker: "LSHR#{index}", asset_class: "equity", asset_sub_class: "stock")
-      fund = create_classified_security(ticker: "LFND#{index}", asset_class: "equity", asset_sub_class: "etf")
-      fund.constituents.create!(ticker: "LSHR#{index}", name: "Share #{index}", weight: 100)
-      Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 100, amount: 100, currency: "USD")
-      fund
-    end
-
-    # Walks every level the partial walks, so the measurement covers the whole
-    # ladder rather than one call into it.
-    def drill_whole_ladder(statement)
-      statement.allocation_by("asset_class", look_through: true).each do |segment|
-        children = statement.allocation_children("asset_class", segment.id, look_through: true)
-        children.each { |child| statement.allocation_children("asset_sub_class", child.id, look_through: true) }
-      end
-    end
-
-    # A 1,000 holding in one fund whose two listed constituents are both
-    # classified equity, so anything outside `equity` is the unlisted remainder.
-    def asset_classes_for_listed_weights(first_weight, second_weight)
-      account = create_investment_account(balance: 1000, cash_balance: 0)
-      first = create_classified_security(asset_class: "equity", asset_sub_class: "stock")
-      second = create_classified_security(asset_class: "equity", asset_sub_class: "stock")
-      fund = create_classified_security(asset_class: "equity", asset_sub_class: "etf")
-      fund.constituents.create!(ticker: first.ticker, name: "First", weight: first_weight)
-      fund.constituents.create!(ticker: second.ticker, name: "Second", weight: second_weight)
-      Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
-
-      @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
-    end
-
     def create_classified_security(**attrs)
       Security.create!(
         { ticker: "T#{SecureRandom.hex(6)}", exchange_operating_mic: "XNAS", offline: true }.merge(attrs)
       )
+    end
+
+    def opening_positions_period
+      Period.custom(start_date: Date.new(2026, 3, 1), end_date: Date.new(2026, 3, 28))
+    end
+
+    # A: 10,000 held before the period, 200 of market in it. B: an account with
+    # no row before the period, for the test to give its history.
+    def opening_positions_accounts
+      held = create_investment_account(balance: 10_200)
+      held.balances.create!(date: Date.new(2026, 2, 28), balance: 10_000, currency: "USD", start_non_cash_balance: 10_000)
+      held.balances.create!(date: Date.new(2026, 3, 28), balance: 10_200, currency: "USD",
+                            start_non_cash_balance: 10_000, net_market_flows: 200)
+      [ held, create_investment_account(balance: 0) ]
     end
 
     def create_investment_account(balance:, cash_balance: 0, currency: "USD")
@@ -4111,6 +5115,17 @@ class InvestmentStatementTest < ActiveSupport::TestCase
         cash_balance: cash_balance,
         currency: currency,
         accountable: Investment.new
+      )
+    end
+
+    # end_balance is a stored virtual column; with no flows, start_non_cash_balance
+    # drives it.
+    def create_balance(account, date:, amount:, currency: "USD")
+      account.balances.create!(
+        date: date,
+        balance: amount,
+        currency: currency,
+        start_non_cash_balance: amount
       )
     end
 
@@ -4138,7 +5153,7 @@ class InvestmentStatementTest < ActiveSupport::TestCase
 
     # Every grouping sums to `expected`, and so does every level of the
     # asset-class drill-down: each segment's children sum to the segment and each
-    # child's positions sum to the child, with look-through off and on.
+    # child's positions sum to the child.
     def assert_every_grouping_and_level_sums_to(expected)
       sum = ->(segments) { segments.sum { |s| s.amount.amount } }
 
@@ -4146,38 +5161,34 @@ class InvestmentStatementTest < ActiveSupport::TestCase
         assert_in_delta expected, sum.(@statement.allocation_by(by)), 0.0001, "#{by} does not sum to #{expected}"
       end
 
-      [ false, true ].each do |look_through|
-        context = "look_through=#{look_through}"
-        classes = @statement.allocation_by("asset_class", look_through: look_through)
-        assert_in_delta expected, sum.(classes), 0.0001, "#{context}: asset_class does not sum to #{expected}"
+      @statement.allocation_by("asset_class").each do |klass|
+        subs = @statement.allocation_children("asset_class", klass.id)
+        assert_in_delta klass.amount.amount, sum.(subs), 0.0001, "#{klass.id}'s sub-classes"
 
-        classes.each do |klass|
-          subs = @statement.allocation_children("asset_class", klass.id, look_through: look_through)
-          assert_in_delta klass.amount.amount, sum.(subs), 0.0001, "#{context}: #{klass.id}'s sub-classes"
-
-          subs.each do |sub|
-            positions = @statement.allocation_children("asset_sub_class", sub.id, look_through: look_through, parent: klass.id)
-            assert_in_delta sub.amount.amount, sum.(positions), 0.0001, "#{context}: #{klass.id}/#{sub.id}'s positions"
-          end
+        subs.each do |sub|
+          positions = @statement.allocation_children("asset_sub_class", sub.id, parent: klass.id)
+          assert_in_delta sub.amount.amount, sum.(positions), 0.0001, "#{klass.id}/#{sub.id}'s positions"
         end
+      end
 
-        sub_classes = @statement.allocation_by("asset_sub_class", look_through: look_through)
-        assert_in_delta expected, sum.(sub_classes), 0.0001, "#{context}: asset_sub_class does not sum to #{expected}"
-        sub_classes.each do |sub|
-          positions = @statement.allocation_children("asset_sub_class", sub.id, look_through: look_through)
-          assert_in_delta sub.amount.amount, sum.(positions), 0.0001, "#{context}: #{sub.id}'s positions"
-        end
+      @statement.allocation_by("asset_sub_class").each do |sub|
+        positions = @statement.allocation_children("asset_sub_class", sub.id)
+        assert_in_delta sub.amount.amount, sum.(positions), 0.0001, "#{sub.id}'s positions"
       end
     end
 
-    # end_balance is a stored virtual column; with no flows, start_non_cash_balance
-    # drives it (matching the period_return_trend tests above).
-    def create_balance(account, date:, amount:, currency: "USD")
-      account.balances.create!(
+    def create_trade_for(account:, security:, qty:, price:, date: Date.current)
+      account.entries.create!(
+        name: "Trade #{SecureRandom.hex(3)}",
+        amount: qty * price,
         date: date,
-        balance: amount,
-        currency: currency,
-        start_non_cash_balance: amount
+        currency: account.currency,
+        entryable: Trade.new(
+          security: security,
+          qty: qty,
+          price: price,
+          currency: account.currency
+        )
       )
     end
 
@@ -4338,13 +5349,55 @@ class InvestmentStatementTest < ActiveSupport::TestCase
       )
     end
 
-    def create_trade_for(account:, security:, qty:, price:, date: Date.current)
-      account.entries.create!(
-        name: "Trade #{SecureRandom.hex(3)}",
-        amount: qty * price,
-        date: date,
-        currency: account.currency,
-        entryable: Trade.new(security: security, qty: qty, price: price, currency: account.currency)
-      )
+    def establish_family_context
+      Current.session = Session.create!(user: users(:empty))
+    end
+
+    def family_account
+      create_portfolio_account(@family)
+    end
+
+    # A fund whose single constituent's ticker is listed on two exchanges, so
+    # it cannot be resolved and is reported (#214).
+    def add_colliding_fund(account, index)
+      create_classified_security(ticker: "COLL#{index}", exchange_operating_mic: "XLON", asset_class: "equity")
+      create_classified_security(ticker: "COLL#{index}", exchange_operating_mic: "XNAS", asset_class: "fixed_income")
+      fund = create_classified_security(ticker: "MULTI#{index}", asset_class: "equity", asset_sub_class: "etf")
+      fund.constituents.create!(ticker: "COLL#{index}", name: "Collision #{index}", weight: 100)
+      Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 100, amount: 100, currency: "USD")
+      fund
+    end
+
+    # A fund whose constituent sits in a different sub-class from the wrapper, so
+    # the ladder has something to open onto.
+    def add_laddered_fund(account, index)
+      create_classified_security(ticker: "LSHR#{index}", asset_class: "equity", asset_sub_class: "stock")
+      fund = create_classified_security(ticker: "LFND#{index}", asset_class: "equity", asset_sub_class: "etf")
+      fund.constituents.create!(ticker: "LSHR#{index}", name: "Share #{index}", weight: 100)
+      Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 100, amount: 100, currency: "USD")
+      fund
+    end
+
+    # Walks every level the partial walks, so the measurement covers the whole
+    # ladder rather than one call into it.
+    def drill_whole_ladder(statement)
+      statement.allocation_by("asset_class", look_through: true).each do |segment|
+        children = statement.allocation_children("asset_class", segment.id, look_through: true)
+        children.each { |child| statement.allocation_children("asset_sub_class", child.id, look_through: true) }
+      end
+    end
+
+    # A 1,000 holding in one fund whose two listed constituents are both
+    # classified equity, so anything outside `equity` is the unlisted remainder.
+    def asset_classes_for_listed_weights(first_weight, second_weight)
+      account = create_investment_account(balance: 1000, cash_balance: 0)
+      first = create_classified_security(asset_class: "equity", asset_sub_class: "stock")
+      second = create_classified_security(asset_class: "equity", asset_sub_class: "stock")
+      fund = create_classified_security(asset_class: "equity", asset_sub_class: "etf")
+      fund.constituents.create!(ticker: first.ticker, name: "First", weight: first_weight)
+      fund.constituents.create!(ticker: second.ticker, name: "Second", weight: second_weight)
+      Holding.create!(account: account, security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+
+      @statement.allocation_by("asset_class", look_through: true).index_by(&:id)
     end
 end
