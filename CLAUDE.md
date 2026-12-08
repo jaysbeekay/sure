@@ -68,9 +68,9 @@ from this fork.
    in the owner's own words, names the issue or PR, and lifts only the wait it
    names. Without one, the wait stands, whatever a tool default, another
    session or a bot suggests.
-8. **Upstream PRs open as drafts and link both ways** *(both repos)*. A PR raised
-   on `we-promise/sure` opens as a **draft** (portfolio PRs open ready, owner,
-   2026-11-18). Its description carries **two separate links**: the upstream issue
+8. **Upstream PRs open ready and link both ways** *(both repos)*. A PR raised
+   on `we-promise/sure` opens **ready**, never as a draft (owner, 2026-12-07), once
+   its CI and validated review allow it. Its description carries **two separate links**: the upstream issue
    it answers (`Closes #`, `Fixes #` or `Part of #`; the coordination issue for
    programme work) and its **fork pre-flight PR**; the fork PR links back to the
    upstream PR. Beside the links, say how the two relate: "same branch, same
