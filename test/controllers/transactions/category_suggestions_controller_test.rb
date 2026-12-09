@@ -1,7 +1,7 @@
 require "test_helper"
 
 class Transactions::CategorySuggestionsControllerTest < ActionDispatch::IntegrationTest
-  include EntriesTestHelper
+  include EntriesTestHelper, ActiveJob::TestHelper
 
   setup do
     sign_in @user = users(:family_admin)
@@ -24,7 +24,9 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
     get transactions_category_suggestions_url
     assert_redirected_to root_path
 
-    post transactions_category_suggestions_url
+    assert_no_enqueued_jobs(only: Ai::GenerationJob) do
+      post transactions_category_suggestions_url
+    end
     assert_redirected_to root_path
 
     assert_no_difference "DataEnrichment.count" do
@@ -109,95 +111,257 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
 
   # create
 
-  test "create asks the model about 25 of 26 and renders those rows with the remainder" do
-    create_backlog(26)
-    requests = answer_nothing
+  test "create stores a pending request, queues exactly one job and shows a waiting frame" do
+    create_backlog(2)
+    stub_ai(:categorize) { flunk "the model is asked by the job, not the request" }
 
-    post transactions_category_suggestions_url
+    assert_difference "Family::CategorySuggestionRequest.count", 1 do
+      assert_enqueued_jobs 1, only: Ai::GenerationJob do
+        post transactions_category_suggestions_url
+      end
+    end
 
-    assert_equal 25, sent_ids(requests).size
+    suggestion_request = Family::CategorySuggestionRequest.sole
+    assert suggestion_request.pending?
+    assert_equal @user, suggestion_request.user
     assert_response :success
+    assert_match I18n.t("transactions.category_suggestions.waiting.message"), response.body
+    assert_select "turbo-cable-stream-source"
+    assert_select "[data-ai-suggestion-url-value=?]", transactions_category_suggestion_path(suggestion_request)
+    assert_select "form[action=?] input[name=_method][value=delete]", transactions_category_suggestion_path(suggestion_request)
   end
 
-  # The backlog can empty between loading the page and pressing Suggest.
-  test "create on an empty backlog shows the empty state, not a failed suggestion, and does not call the provider" do
-    stub_ai(:categorize) { flunk "the model shouldn't be asked" }
+  test "a second create reuses the pending request" do
+    create_backlog(2)
 
-    post transactions_category_suggestions_url
+    assert_enqueued_jobs 1, only: Ai::GenerationJob do
+      post transactions_category_suggestions_url
+      post transactions_category_suggestions_url
+    end
 
-    assert_response :success
-    assert_select "h3, p", text: /#{Regexp.escape(I18n.t("transactions.category_suggestions.index.empty_title"))}/
-    assert_select "form[action=?]", transactions_category_suggestions_path, count: 0
-    assert_no_match I18n.t("transactions.category_suggestions.suggestions.none"), response.body
+    assert_equal 1, Family::CategorySuggestionRequest.count
   end
 
-  test "the form carries a signed token per suggested row" do
-    txn = create_transaction(account: @account, name: "Starbucks").transaction
-    stub_answers({ transaction_id: txn.id, category_name: @category.name })
+  test "a create that loses the race to a simultaneous one shows the winner's request" do
+    create_backlog(2)
+    winner = Family::CategorySuggestionRequest.create!(family: @family, user: @user)
+    Family::CategorySuggestionRequest.stubs(:find_or_create_by!).raises(ActiveRecord::RecordNotUnique)
 
-    post transactions_category_suggestions_url
-
-    assert_select "input[name='suggestions[0][token]']", count: 1
-  end
-
-  test "create renders one row per suggestion, carrying it in the form, and writes nothing" do
-    one = create_transaction(account: @account, name: "Starbucks").transaction
-    two = create_transaction(account: @account, name: "Shell").transaction
-    stub_answers({ transaction_id: one.id, category_name: @category.name },
-                 { transaction_id: two.id, category_name: @other_category.name })
-
-    assert_no_difference "DataEnrichment.count" do
+    assert_no_enqueued_jobs(only: Ai::GenerationJob) do
       post transactions_category_suggestions_url
     end
 
     assert_response :success
+    assert_equal [ winner ], Family::CategorySuggestionRequest.all.to_a
+    assert_select "[data-ai-suggestion-url-value=?]", transactions_category_suggestion_path(winner)
+  end
+
+  test "index shows the person's pending request instead of a second Suggest button" do
+    create_backlog(2)
+    post transactions_category_suggestions_url
+
+    get transactions_category_suggestions_url
+
+    assert_match I18n.t("transactions.category_suggestions.waiting.message"), response.body
+    assert_select "button", text: I18n.t("transactions.category_suggestions.index.suggest"), count: 0
+  end
+
+  # The backlog can empty between loading the page and pressing Suggest.
+  test "create on an empty backlog shows the empty state and queues nothing" do
+    assert_no_enqueued_jobs(only: Ai::GenerationJob) do
+      post transactions_category_suggestions_url
+    end
+
+    assert_response :success
+    assert_select "h3, p", text: /#{Regexp.escape(I18n.t("transactions.category_suggestions.index.empty_title"))}/
+    assert_equal 0, Family::CategorySuggestionRequest.count
+  end
+
+  test "create with no provider explains and queues nothing" do
+    use_no_ai
+    create_backlog(2)
+
+    assert_no_enqueued_jobs(only: Ai::GenerationJob) do
+      post transactions_category_suggestions_url
+    end
+
+    assert_response :unprocessable_entity
+    assert_match I18n.t("transactions.category_suggestions.index.no_provider"), response.body
+    assert_equal 0, Family::CategorySuggestionRequest.count
+  end
+
+  test "a request whose job could not be queued is failed straight away" do
+    create_backlog(1)
+    Ai::GenerationRun.stubs(:enqueue).raises(StandardError, "queue down")
+
+    post transactions_category_suggestions_url
+
+    assert Family::CategorySuggestionRequest.sole.failed?
+    assert_match I18n.t("transactions.category_suggestions.suggestions.failed"), response.body
+  end
+
+  # show
+
+  test "show renders one row per stored pair, each with a signed token, and writes nothing" do
+    one = create_transaction(account: @account, name: "Starbucks").transaction
+    two = create_transaction(account: @account, name: "Shell").transaction
+    stub_answers({ transaction_id: one.id, category_name: @category.name },
+                 { transaction_id: two.id, category_name: @other_category.name })
+    suggestion_request = start_suggestion
+
+    assert_no_difference "DataEnrichment.count" do
+      get transactions_category_suggestion_url(suggestion_request)
+    end
+
+    assert_response :success
+    assert_select "turbo-frame##{ActionView::RecordIdentifier.dom_id(suggestion_request)}[target=_top]"
     assert_select "input[type=hidden][name$='[transaction_id]']", count: 2
     assert_select "input[type=hidden][name$='[transaction_id]'][value='#{one.id}']", count: 1
     assert_select "input[type=hidden][name$='[category_id]'][value='#{@category.id}']", count: 1
+    assert_select "input[name$='[token]']", count: 2
     assert_select "button[name=only]", count: 2
     assert_nil one.reload.category_id
     assert_nil two.reload.category_id
   end
 
-  test "create drops a category the family does not have" do
+  test "the rows show posts back are accepted" do
+    txn = create_transaction(account: @account, name: "Starbucks").transaction
+    stub_answers({ transaction_id: txn.id, category_name: @category.name })
+    get transactions_category_suggestion_url(start_suggestion)
+    token = css_select("input[name='suggestions[0][token]']").first["value"]
+
+    post accept_transactions_category_suggestions_url,
+         params: { suggestions: { "0" => { transaction_id: txn.id, category_id: @category.id, token: } } }
+
+    assert_equal @category.id, txn.reload.category_id
+  end
+
+  test "show leaves out a pair whose transaction left the backlog since the answer" do
+    one = create_transaction(account: @account, name: "Starbucks").transaction
+    two = create_transaction(account: @account, name: "Shell").transaction
+    stub_answers({ transaction_id: one.id, category_name: @category.name },
+                 { transaction_id: two.id, category_name: @category.name })
+    suggestion_request = start_suggestion
+    one.update!(category: @other_category)
+
+    get transactions_category_suggestion_url(suggestion_request)
+
+    assert_select "input[type=hidden][name$='[transaction_id]']", count: 1
+    assert_select "input[type=hidden][name$='[transaction_id]'][value='#{two.id}']", count: 1
+  end
+
+  test "show says so when the answer named no usable category" do
     txn = create_transaction(account: @account, name: "Starbucks").transaction
     stub_answers({ transaction_id: txn.id, category_name: "Invented by the model" })
 
-    post transactions_category_suggestions_url
+    get transactions_category_suggestion_url(start_suggestion)
 
     assert_response :success
     assert_select "input[type=hidden][name$='[transaction_id]']", count: 0
     assert_match I18n.t("transactions.category_suggestions.suggestions.none"), response.body
   end
 
-  test "create with no provider explains and never calls anything" do
-    use_no_ai
-    create_backlog(2)
-    stub_ai(:categorize) { flunk "the model shouldn't be asked" }
-
-    post transactions_category_suggestions_url
-
-    assert_response :unprocessable_entity
-    assert_match I18n.t("transactions.category_suggestions.index.no_provider"), response.body
-  end
-
-  test "create reports a provider failure instead of raising" do
+  test "a failed job shows the fixed text, never the provider's" do
     create_backlog(1)
     stub_ai(:categorize, raises: Ai::Error::Refused.new("upstream exploded"))
 
-    assert_difference "DebugLogEntry.where(message: 'AI category suggestion failed').count", 1 do
-      post transactions_category_suggestions_url
-    end
+    get transactions_category_suggestion_url(start_suggestion)
 
-    assert_response :unprocessable_entity
+    assert_response :success
     assert_match I18n.t("transactions.category_suggestions.suggestions.failed"), response.body
     assert_no_match(/upstream exploded/, response.body)
+  end
+
+  test "a job that lost consent shows the router's reason" do
+    create_backlog(1)
+    suggestion_request = start_pending_suggestion
+    @family.users.update_all(ai_enabled: false)
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    get transactions_category_suggestion_url(suggestion_request)
+
+    assert_match ERB::Util.html_escape(Ai::Availability.unavailable(:categorize, :no_family_consent).message_for(@user)), response.body
+  end
+
+  test "a status probe answers with only the status" do
+    txn = create_transaction(account: @account, name: "Secret shop").transaction
+    stub_answers({ transaction_id: txn.id, category_name: @category.name })
+
+    get transactions_category_suggestion_url(start_suggestion, format: :json)
+
+    assert_response :success
+    assert_equal({ "status" => "complete" }, response.parsed_body)
+  end
+
+  # destroy
+
+  test "Stop cancels a pending request and a late job cannot revive it" do
+    txn = create_transaction(account: @account, name: "Starbucks").transaction
+    stub_answers({ transaction_id: txn.id, category_name: @category.name })
+    suggestion_request = start_pending_suggestion
+
+    delete transactions_category_suggestion_url(suggestion_request)
+
+    assert_response :success
+    assert suggestion_request.reload.cancelled?
+    assert_match I18n.t("transactions.category_suggestions.show.stopped"), response.body
+    assert_select "turbo-frame##{ActionView::RecordIdentifier.dom_id(suggestion_request)} input[name=_method][value=delete]", count: 0
+
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    assert suggestion_request.reload.cancelled?
+    assert_nil suggestion_request.pairs
+  end
+
+  test "Stop on a finished request changes nothing and reloads show" do
+    txn = create_transaction(account: @account, name: "Starbucks").transaction
+    stub_answers({ transaction_id: txn.id, category_name: @category.name })
+    suggestion_request = start_suggestion
+
+    delete transactions_category_suggestion_url(suggestion_request)
+
+    assert_redirected_to transactions_category_suggestion_path(suggestion_request)
+    assert suggestion_request.reload.complete?
+    assert_equal [ [ txn.id, @category.id ] ], suggestion_request.pairs
+  end
+
+  # Members: account A is the credit card, which family_member may only read.
+
+  test "a member never sees another member's request or a pair for an account they cannot annotate" do
+    on_a = create_transaction(account: accounts(:credit_card), name: "Card shop").transaction
+    on_shared = create_transaction(account: @account, name: "Shared shop").transaction
+    stub_answers({ transaction_id: on_a.id, category_name: @category.name },
+                 { transaction_id: on_shared.id, category_name: @category.name })
+    admins = start_suggestion
+    assert_includes admins.pairs, [ on_a.id, @category.id ]
+
+    member = users(:family_member)
+    member.update!(preferences: (member.preferences || {}).merge("preview_features_enabled" => true))
+    sign_in member
+
+    get transactions_category_suggestion_url(admins)
+    assert_response :not_found
+    delete transactions_category_suggestion_url(admins)
+    assert_response :not_found
+    assert admins.reload.complete?
+
+    get transactions_category_suggestions_url
+    assert_select "[data-ai-suggestion-url-value]", count: 0
+
+    post transactions_category_suggestions_url
+    members = Family::CategorySuggestionRequest.find_by!(user: member)
+    assert_not_equal admins, members
+    perform_enqueued_jobs(only: Ai::GenerationJob)
+
+    get transactions_category_suggestion_url(members)
+    assert_select "input[type=hidden][name$='[transaction_id]'][value='#{on_shared.id}']", count: 1
+    assert_select "input[type=hidden][name$='[transaction_id]'][value='#{on_a.id}']", count: 0
   end
 
   test "the make-this-a-rule link prefills a rule matching the suggestion" do
     txn = create_transaction(account: @account, name: "Starbucks").transaction
     stub_answers({ transaction_id: txn.id, category_name: @category.name })
-    post transactions_category_suggestions_url
+    get transactions_category_suggestion_url(start_suggestion)
 
     link = css_select("a").find { |a| a.text.strip == I18n.t("transactions.category_suggestions.suggestions.make_rule") }
     assert link, "each row offers a make-this-a-rule link"
@@ -290,23 +454,25 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
   end
 
   private
+    def start_pending_suggestion
+      post transactions_category_suggestions_url
+      Family::CategorySuggestionRequest.pending.find_by!(user: @user)
+    end
+
+    # The controller starts the request, then the job stores the answer: exactly
+    # what the browser waits on before the broadcast reloads the frame.
+    def start_suggestion
+      suggestion_request = start_pending_suggestion
+      perform_enqueued_jobs(only: Ai::GenerationJob)
+      suggestion_request.reload
+    end
+
     def create_backlog(count)
       Array.new(count) { |i| create_transaction(account: @account, name: "Backlog #{i}", date: i.days.ago.to_date).transaction }
     end
 
     def stub_answers(*answers)
       stub_ai(:categorize, returns: { categorizations: answers })
-    end
-
-    # Answers every transaction a request carries with no category.
-    def answer_nothing
-      stub_ai(:categorize) { |request| { categorizations: ids_in(request).map { { transaction_id: _1, category_name: nil } } } }
-    end
-
-    def sent_ids(requests) = requests.flat_map { ids_in(_1) }
-
-    def ids_in(request)
-      request.schema.dig(:properties, :categorizations, :items, :properties, :transaction_id, :enum)
     end
 
     def rows_for(transactions, category)

@@ -1,15 +1,19 @@
 # Preview: review AI category suggestions for the uncategorised backlog.
 #
-# Nothing is stored between requests. `create` runs one bounded batch and
-# renders the suggestions into a form; `accept` receives them back and applies
-# the ones posted. See Family::CategorySuggestionReview for the rules.
+# `create` starts (or reuses) the person's Family::CategorySuggestionRequest and
+# renders a waiting frame; the job's broadcast points it at `show`, which renders
+# the stored answer into a form with a fresh authenticity token. `destroy` stops
+# a pending request. `accept` receives the rows back and applies the ones posted.
+# See Family::CategorySuggestionReview for the rules.
 class Transactions::CategorySuggestionsController < ApplicationController
   before_action :require_preview_features!
   before_action :set_review
   before_action :set_breadcrumbs
+  before_action :set_suggestion_request, only: %i[show destroy]
 
   def index
     load_overview
+    @suggestion_request = pending_requests.order(:created_at).last
   end
 
   def create
@@ -20,11 +24,26 @@ class Transactions::CategorySuggestionsController < ApplicationController
       return
     end
 
-    @batch = @review.suggest
+    @suggestion_request = @review.suggest
     render :index
-  rescue Family::AutoCategorizer::Error
-    @failed = true
-    render :index, status: :unprocessable_entity
+  end
+
+  def show
+    respond_to do |format|
+      # The waiting frame probes status so it can navigate only once the answer is
+      # final; it never reads the stored answer from this response.
+      format.json { render json: { status: @suggestion_request.status } }
+      format.html { render_result }
+    end
+  end
+
+  # A finished request has no Stop button, but a stale one just reloads show.
+  def destroy
+    if @suggestion_request.cancel!
+      render_result
+    else
+      redirect_to @suggestion_request.location, status: :see_other
+    end
   end
 
   def accept
@@ -50,6 +69,32 @@ class Transactions::CategorySuggestionsController < ApplicationController
       ]
     end
 
+    # Only the requester's own: another member's answer can carry accounts this person may not annotate.
+    def set_suggestion_request
+      @suggestion_request = Family::CategorySuggestionRequest.where(family: Current.family, user: Current.user).find(params[:id])
+    end
+
+    def pending_requests
+      Family::CategorySuggestionRequest.pending.where(family: Current.family, user: Current.user)
+    end
+
+    def render_result
+      load_overview
+      @batch = @review.batch(@suggestion_request) if @suggestion_request.complete?
+      @failure_message = failure_message if @suggestion_request.failed?
+      render :show
+    end
+
+    # A router reason reads as its availability message; anything else is the fixed text.
+    def failure_message
+      reason = @suggestion_request.error.to_s
+      if I18n.exists?("ai.availability.#{reason}.member", :en)
+        Ai::Availability.unavailable(:categorize, reason).message_for(Current.user)
+      else
+        t("transactions.category_suggestions.suggestions.failed")
+      end
+    end
+
     def load_overview
       @provider_configured = @review.provider_configured?
       @backlog_count = @review.backlog_count
@@ -60,7 +105,7 @@ class Transactions::CategorySuggestionsController < ApplicationController
       end
     end
 
-    # The rows come back from the form exactly as `create` rendered them.
+    # The rows come back from the form exactly as `show` rendered them.
     # Anything that is not a hash of rows is treated as nothing posted.
     def posted_rows
       raw = params[:suggestions]

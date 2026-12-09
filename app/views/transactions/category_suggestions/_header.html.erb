@@ -1,0 +1,14 @@
+<header class="flex flex-wrap items-center justify-between gap-3">
+  <div class="flex items-center gap-2">
+    <h1 class="text-xl font-medium text-primary"><%= t("transactions.category_suggestions.index.title") %></h1>
+    <%= render DS::Pill.new(label: t("shared.preview"), size: :md) %>
+  </div>
+  <%= render DS::Link.new(
+    text: t("transactions.category_suggestions.index.back"),
+    icon: "tag",
+    variant: "outline",
+    href: transactions_categorize_path
+  ) %>
+</header>
+
+<p class="text-sm text-secondary"><%= t("transactions.category_suggestions.index.intro") %></p>

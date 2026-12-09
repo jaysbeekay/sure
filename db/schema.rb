@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_05_005000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_06_120000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pgcrypto"
@@ -925,6 +925,20 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_05_005000) do
     t.check_constraint "default_account_sharing::text = ANY (ARRAY['shared'::character varying::text, 'private'::character varying::text])", name: "chk_families_default_account_sharing"
     t.check_constraint "month_start_day >= 1 AND month_start_day <= 28", name: "month_start_day_range"
     t.check_constraint "stale_valuation_days >= 1 AND stale_valuation_days <= 3650", name: "chk_families_stale_valuation_days"
+  end
+
+  create_table "family_category_suggestion_requests", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+    t.jsonb "asked_transaction_ids"
+    t.datetime "created_at", null: false
+    t.string "error"
+    t.uuid "family_id", null: false
+    t.jsonb "pairs"
+    t.string "status", default: "pending", null: false
+    t.datetime "updated_at", null: false
+    t.uuid "user_id", null: false
+    t.index ["family_id", "user_id"], name: "idx_category_suggestion_requests_pending", unique: true, where: "((status)::text = 'pending'::text)"
+    t.index ["family_id"], name: "index_family_category_suggestion_requests_on_family_id"
+    t.index ["user_id"], name: "index_family_category_suggestion_requests_on_user_id"
   end
 
   create_table "family_documents", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
@@ -3411,6 +3425,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_05_005000) do
   add_foreign_key "event_transactions", "events", on_delete: :cascade
   add_foreign_key "event_transactions", "transactions", on_delete: :cascade
   add_foreign_key "events", "families"
+  add_foreign_key "family_category_suggestion_requests", "families", on_delete: :cascade
+  add_foreign_key "family_category_suggestion_requests", "users", on_delete: :cascade
   add_foreign_key "family_documents", "accounts", on_delete: :nullify
   add_foreign_key "family_documents", "families"
   add_foreign_key "family_documents", "users", column: "uploader_id", on_delete: :nullify
