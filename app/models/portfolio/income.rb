@@ -3,8 +3,8 @@
 #
 # This is a REGROUPING of rows that already exist, not a new measurement. The
 # daily rows carry `income` and `fees` already classified by
-# Portfolio::FlowClassifier -- Trade-shaped (qty 0, since #1311)
-# and Transaction-shaped (Trading212, SimpleFIN) alike -- and already converted
+# Portfolio::FlowClassifier -- Trade-shaped (qty 0) and
+# Transaction-shaped (Trading212, SimpleFIN) alike -- and already converted
 # at the day each was paid. Portfolio::Drivers sums the same fields over the
 # whole period; this groups them by calendar month. The two therefore agree by
 # construction, and the drivers' reconciliation is untouched because nothing here
@@ -13,12 +13,9 @@
 #
 # WHAT THIS DOES NOT DO is attribute income to a security. The daily rows are
 # scope-wide, and a Transaction-shaped dividend carries a security only when the
-# provider recorded one (Transaction#activity_security). Attribution lives in
-# Portfolio::DailyReturns#income_by_security, which reads the same entries
-# through the same fragments, and `to_h` carries its result as `by_security`.
-# Portfolio::IncomeBySecurity turns that into a table, with whatever it cannot
-# name kept as an explicit unattributed remainder so the table adds up to
-# #total by construction.
+# provider recorded one (Transaction#activity_security). `to_h` carries
+# Portfolio::DailyReturns#income_by_security as `by_security`, and
+# Portfolio::IncomeBySecurity keeps what it cannot name as a remainder.
 class Portfolio::Income
   # One calendar month in which income was paid. A month that paid nothing is
   # absent rather than present as a zero: an empty bar and a month that netted
@@ -47,6 +44,7 @@ class Portfolio::Income
   # :fee with a negative amount (Portfolio::FlowClassifier), so a period whose
   # rebates exceed its charges sums negative. A fee is not negative income:
   # folding it into a bar would hide what a payout cost inside the payout.
+  # Fees include commissions recorded on trades (see Portfolio::Drivers#fees).
   def fees
     @fees ||= rows.sum(BigDecimal(0), &:fees)
   end

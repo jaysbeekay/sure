@@ -80,6 +80,54 @@ class Portfolio::ReturnScopeTest < ActiveSupport::TestCase
     assert Portfolio::ReturnScope.resolve_all(accounts: [ @account ], period: @period).fetch(@account.id).trade_tracked?
   end
 
+  # A cash-only contribution written as a trade (qty 0) is a known external
+  # flow: the classifier calls it one on both of its paths. It moved no
+  # quantity, so the trade check skips it, and it is not a Transaction, so the
+  # flow check has to read trades too or the account loses its money-weighted
+  # return for want of a record it has.
+  test "an account whose only flow is a cash-only contribution trade is trade tracked" do
+    lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_000
+    lay_balance account: @account, date: @day_two, opening: 1_000, closing: 1_500, cash_flow: 500
+    income_trade(account: @account, date: @day_two, amount: 500, label: "Contribution")
+
+    direct = Portfolio::ReturnScope.new(account: @account, period: @period)
+    batch = Portfolio::ReturnScope.resolve_all(accounts: [ @account ], period: @period).fetch(@account.id)
+
+    assert direct.trade_tracked?, "a recorded contribution is a known flow"
+    assert batch.trade_tracked?, "and the batch path reads it the same way"
+  end
+
+  # The withdrawal side: money out is stored as a positive amount, so a check
+  # that read only money in would withhold the return from this account.
+  test "an account whose only flow is a cash-only withdrawal trade is trade tracked" do
+    lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_000
+    lay_balance account: @account, date: @day_two, opening: 1_000, closing: 500, cash_flow: -500
+    income_trade(account: @account, date: @day_two, amount: -500, label: "Withdrawal")
+
+    direct = Portfolio::ReturnScope.new(account: @account, period: @period)
+    batch = Portfolio::ReturnScope.resolve_all(accounts: [ @account ], period: @period).fetch(@account.id)
+
+    assert direct.trade_tracked?, "a recorded withdrawal is a known flow"
+    assert batch.trade_tracked?, "and the batch path reads it the same way"
+  end
+
+  # The other side: a zero-quantity trade that moved no cash records nothing
+  # paid in, labelled Contribution or not, and one labelled Other moved cash
+  # but has no rule in FlowClassifier::LABEL_RULES, so the classifier reads it
+  # as internal. Neither earns a money-weighted return.
+  test "a cashless contribution trade or an Other trade does not make an account trade tracked" do
+    lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_000
+    lay_balance account: @account, date: @day_two, opening: 1_000, closing: 1_100, revaluation: 100
+    income_trade(account: @account, date: @day_two, amount: 0, label: "Contribution")
+    income_trade(account: @account, date: @day_two, amount: 50, label: "Other")
+
+    direct = Portfolio::ReturnScope.new(account: @account, period: @period)
+    batch = Portfolio::ReturnScope.resolve_all(accounts: [ @account ], period: @period).fetch(@account.id)
+
+    assert direct.valuation_tracked?
+    assert batch.valuation_tracked?
+  end
+
   test "an account whose only records are external transfers is trade tracked" do
     lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_000
     lay_balance account: @account, date: @day_two, opening: 1_000, closing: 1_500, cash_flow: 500
@@ -141,18 +189,6 @@ class Portfolio::ReturnScopeTest < ActiveSupport::TestCase
     lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_000
     lay_balance account: @account, date: @day_two, opening: 1_000, closing: 1_100, market_flow: 100
     deposit account: @account, date: @day_one - 10.days, amount: 1_000
-
-    scope = Portfolio::ReturnScope.new(account: @account, period: @period)
-
-    assert scope.trade_tracked?
-  end
-
-  # `entries.excluded` is nullable and the flow classifier reads NULL as live. A bare
-  # `excluded = false` drops such a row.
-  test "a deposit with a null excluded flag is a known flow" do
-    lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_000
-    lay_balance account: @account, date: @day_two, opening: 1_000, closing: 1_500, cash_flow: 500
-    deposit(account: @account, date: @day_two, amount: 500).update_column(:excluded, nil)
 
     scope = Portfolio::ReturnScope.new(account: @account, period: @period)
 
@@ -328,12 +364,11 @@ class Portfolio::ReturnScopeTest < ActiveSupport::TestCase
     assert_equal 4, queries.size, "cut-offs are part of the balance query, not one more per account\n#{queries.join("\n")}"
   end
 
-  # The batch path's actual cost, pinned so a claim about it can be settled by
-  # a number. Four round trips: the account load, then the three resolution
-  # queries. The account load is not avoidable here -- `resolve_all` returns
-  # `ReturnScope` objects that hold the record, and `Portfolio::Performance`
-  # carries only ids -- and what the batch path buys is that the four do not
-  # grow with the number of accounts.
+  # The batch path's cost is four round trips: the account load, then the
+  # three resolution queries. The account load is not avoidable here --
+  # `resolve_all` returns `ReturnScope` objects that hold the record, and
+  # `Portfolio::Performance` carries only ids -- and the four do not grow with
+  # the number of accounts.
   test "resolve_all asks the same number of queries however many accounts it is given" do
     second = create_portfolio_account(family: @family)
     third = create_portfolio_account(family: @family)
@@ -385,6 +420,29 @@ class Portfolio::ReturnScopeTest < ActiveSupport::TestCase
 
     assert_kinds :trade_tracked, cut_off: nil, message: "with no cut-off the deposit is a known flow"
     assert_kinds :valuation_tracked, cut_off: @day_two, message: "the deposit falls after the cut-off"
+  end
+
+  # A trade or deposit scheduled after today has not moved the balance, and
+  # Portfolio::DailyReturns leaves it out, so for a period running past today
+  # it does not make the account's flows known.
+  test "a trade dated after today does not make the account trade tracked" do
+    lay_two_days_before_the_cut_off
+    buy_trade account: @account, date: @day_three, qty: 2, price: 100
+
+    travel_to @day_two do
+      assert_kinds :valuation_tracked, cut_off: nil, message: "the trade is scheduled after today"
+    end
+    assert_kinds :trade_tracked, cut_off: nil, message: "once its day has come, the trade is a known flow"
+  end
+
+  test "a deposit dated after today does not make the account trade tracked" do
+    lay_two_days_before_the_cut_off
+    deposit account: @account, date: @day_three, amount: 500
+
+    travel_to @day_two do
+      assert_kinds :valuation_tracked, cut_off: nil, message: "the deposit is scheduled after today"
+    end
+    assert_kinds :trade_tracked, cut_off: nil, message: "once its day has come, the deposit is a known flow"
   end
 
   # A valuation entry explains a balance without recording a flow, so it
@@ -458,6 +516,18 @@ class Portfolio::ReturnScopeTest < ActiveSupport::TestCase
     lay_balance account: @account, date: @day_one, opening: "0.0001", closing: "0.0002", cash_flow: "0.0001"
     assert_equal BigDecimal("0.0002"), @account.balances.reload.sole.end_balance,
                  "four decimal places is the stored scale and is accepted"
+  end
+
+  # `entries.excluded` is nullable and the flow classifier reads NULL as live. A bare
+  # `excluded = false` drops such a row.
+  test "a deposit with a null excluded flag is a known flow" do
+    lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_000
+    lay_balance account: @account, date: @day_two, opening: 1_000, closing: 1_500, cash_flow: 500
+    deposit(account: @account, date: @day_two, amount: 500).update_column(:excluded, nil)
+
+    scope = Portfolio::ReturnScope.new(account: @account, period: @period)
+
+    assert scope.trade_tracked?
   end
 
   private

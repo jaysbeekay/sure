@@ -16,6 +16,8 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
 
     @family_scope = Portfolio::FlowClassifier.new(scope_account_ids: [ @brokerage.id, @ira.id ])
     @brokerage_scope = Portfolio::FlowClassifier.new(scope_account_ids: [ @brokerage.id ])
+    @strict_family_scope = Portfolio::FlowClassifier.new(scope_account_ids: [ @brokerage.id, @ira.id ], strict_leg_pairing: true)
+    @strict_brokerage_scope = Portfolio::FlowClassifier.new(scope_account_ids: [ @brokerage.id ], strict_leg_pairing: true)
   end
 
   test "a Dividend income trade is income" do
@@ -139,10 +141,14 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
     assert_equal :external_inflow, Portfolio::FlowClassifier.new(scope_account_ids: [ @ira.id ]).classify(inflow)
   end
 
+  # A provider that labels both legs of a real transfer used to outrank the
+  # transfer itself, so money moved between two accounts inside the scope read
+  # as money leaving the portfolio and arriving from outside it -- twice over,
+  # once on each leg.
   # Transfer validates each leg as unique, but only the pair is a unique index,
   # so insert_all or two racing matchers can link one leg to two transfers.
   # sql_joins promises one row per entry, which every SUM embedding it relies
-  # on, so it reads one transfer: of two it is the outflow of, the earliest.
+  # on, so it reads one transfer: of two on the leg's sign side, the earliest.
   test "sql_joins gives one row per entry when a leg belongs to two transfers" do
     transfer = create_linked_transfer(family: @family, from: @brokerage, to: @ira, amount: 400)
     outflow = transfer.outflow_transaction.entry
@@ -161,11 +167,10 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
                  "the earliest transfer, to the IRA, is the one read")
   end
 
-  # Transfer validates each leg as unique, but only the pair is a unique index,
-  # so insert_all or two racing matchers can make one transaction the outflow
-  # of one transfer and the inflow of another. The leg's sign picks the side
-  # in both forms (#confirmed_transfer_for and #sql_joins), so they read the
-  # same transfer.
+  # The same corruption can make one transaction the outflow of one transfer
+  # and the inflow of another. Both forms prefer the side the amount's sign
+  # allows -- here the inflow, as the amount is negative -- before the
+  # earliest; otherwise the two forms could read different transfers.
   test "sql_joins reads the transfer a leg is the inflow of, as classify does" do
     transfer = create_linked_transfer(family: @family, from: @ira, to: @brokerage, amount: 400)
     inflow = transfer.inflow_transaction.entry
@@ -184,7 +189,7 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
                  "the transfer the leg is the inflow of, from the IRA, is the one read")
   end
 
-  # Of two transfers a leg is the inflow of, both forms read the earliest. The
+  # Of two transfers on a leg's sign side, both forms read the earliest. The
   # stray one here is inserted second but dated first, so a lookup that takes
   # whichever row the index returns reads the IRA transfer instead.
   test "classify reads the earliest of two transfers a leg is the inflow of, as sql_joins does" do
@@ -223,10 +228,6 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
     assert_equal :external_outflow, @family_scope.classify(outflow.reload)
   end
 
-  # A provider that labels both legs of a real transfer used to outrank the
-  # transfer itself, so money moved between two accounts inside the scope read
-  # as money leaving the portfolio and arriving from outside it -- twice over,
-  # once on each leg.
   test "a Contribution or Withdrawal label does not outrank a linked transfer in scope" do
     transfer = create_linked_transfer(family: @family, from: @brokerage, to: @ira, amount: 100)
     transfer.outflow_transaction.update!(investment_activity_label: "Withdrawal")
@@ -370,6 +371,7 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
     # A Transfer trade with no opposite leg anywhere (position moved in from
     # a broker that is not tracked) is external even at family scope.
     orphan = create_portfolio_trade(account: @brokerage, security: create_portfolio_security, qty: 3, price: 20, label: "Transfer")
+      .tap { |entry| entry.update!(amount: 0) }
     assert_equal :external_inflow, @family_scope.classify(orphan)
   end
 
@@ -501,9 +503,10 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
     assert_equal :external_inflow, including.classify_ids([ excluded.id ])[excluded.id]
   end
 
+  # An in-kind contribution or withdrawal moves units and no cash (amount 0).
   test "direction follows the trade quantity sign or the transaction amount sign" do
-    inflow_trade = create_portfolio_trade(account: @brokerage, qty: 5, price: 10, label: "Contribution")
-    outflow_trade = create_portfolio_trade(account: @brokerage, qty: -5, price: 10, label: "Withdrawal")
+    inflow_trade = create_portfolio_trade(account: @brokerage, qty: 5, price: 10, label: "Contribution").tap { |e| e.update!(amount: 0) }
+    outflow_trade = create_portfolio_trade(account: @brokerage, qty: -5, price: 10, label: "Withdrawal").tap { |e| e.update!(amount: 0) }
     inflow_transaction = create_labelled_transaction(account: @brokerage, label: "Withdrawal", amount: -20)
 
     assert_equal :external_inflow, @family_scope.classify(inflow_trade)
@@ -511,6 +514,117 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
     # The label says withdrawal but money came in: the sign wins, so a
     # mislabelled row cannot flip the direction of a return.
     assert_equal :external_inflow, @family_scope.classify(inflow_transaction)
+  end
+
+  # The trades form and API keep a Contribution or Withdrawal label on a trade
+  # whose amount is qty x price. The balance calculators apply it as a buy or
+  # a sale: cash out, units in at the same value. Nothing crossed the scope,
+  # so it is internal. Read by direction, it was an inflow summed from
+  # -amount as an outflow, and a flat day read as a large return.
+  test "a Contribution or Withdrawal trade that settles in cash is internal in both forms" do
+    bought = create_portfolio_trade(account: @brokerage, qty: 5, price: 100, label: "Contribution")
+    sold = create_portfolio_trade(account: @brokerage, qty: -5, price: 100, label: "Withdrawal")
+    cash_only = create_portfolio_trade(account: @brokerage, qty: 0, price: 0, label: "Contribution").tap { |e| e.update!(amount: -500) }
+
+    [ @family_scope, @brokerage_scope ].each do |scope|
+      assert_equal :internal, scope.classify(bought)
+      assert_equal :internal, scope.classify(sold)
+      assert_equal :external_inflow, scope.classify(cash_only), "a qty 0 cash contribution stays external"
+      assert_equal({ bought.id => :internal, sold.id => :internal, cash_only.id => :external_inflow },
+                   scope.classify_ids([ bought.id, sold.id, cash_only.id ]))
+    end
+  end
+
+  # Balance::SyncCache leaves a pending entry out of the balance, so a
+  # counterpart that is still pending has moved nothing yet: the posted leg is
+  # a flow by its own direction that day, in both forms, until the other
+  # posts.
+  test "a linked transfer whose counterpart is still pending is a flow by direction in both forms" do
+    transfer = create_linked_transfer(family: @family, from: @brokerage, to: @ira, amount: 400)
+    out_leg = transfer.outflow_transaction.entry
+    in_leg = transfer.inflow_transaction.entry
+    pending = { "plaid" => { "pending" => true } }
+
+    transfer.inflow_transaction.update!(extra: pending)
+    assert_equal :external_outflow, @family_scope.classify(out_leg.reload)
+    assert_equal :external_outflow, @family_scope.classify_ids([ out_leg.id ])[out_leg.id]
+
+    transfer.inflow_transaction.update!(extra: {})
+    transfer.outflow_transaction.update!(extra: pending)
+    assert_equal :external_inflow, @family_scope.classify(in_leg.reload)
+    assert_equal :external_inflow, @family_scope.classify_ids([ in_leg.id ])[in_leg.id]
+
+    transfer.outflow_transaction.update!(extra: {})
+    assert_equal :internal, @family_scope.classify(in_leg.reload), "once both legs post the move is internal"
+    assert_equal :internal, @family_scope.classify_ids([ in_leg.id ])[in_leg.id]
+  end
+
+  test "a split child without a label of its own takes its parent's in both forms" do
+    dividend = create_labelled_transaction(account: @brokerage, label: "Dividend", amount: -100)
+    labelled, unlabelled = dividend.split!([ { name: "Part one", amount: -60 }, { name: "Part two", amount: -40 } ])
+    labelled.entryable.update!(investment_activity_label: "Fee")
+    unlabelled.entryable.update!(investment_activity_label: nil)
+
+    assert_equal :income, @brokerage_scope.classify(unlabelled.reload)
+    assert_equal :fee, @brokerage_scope.classify(labelled.reload), "a child's own label still wins"
+    assert_equal({ labelled.id => :fee, unlabelled.id => :income }, @brokerage_scope.classify_ids([ labelled.id, unlabelled.id ]))
+  end
+
+  # A cash-only trade (qty 0) has no quantity sign to read, so its direction
+  # comes from the amount, as a transaction's does. A qty-0 Fee or Interest
+  # trade can be relabelled Withdrawal, Contribution or Transfer from the
+  # activity-label badge.
+  test "a zero-quantity external trade takes its direction from the amount" do
+    withdrawal = cash_only_trade(label: "Withdrawal", amount: 500)
+    contribution = cash_only_trade(label: "Contribution", amount: -500)
+    in_kind = create_portfolio_trade(account: @brokerage, qty: -10, price: 0, label: "Withdrawal")
+
+    sql = @family_scope.classify_ids([ withdrawal.id, contribution.id, in_kind.id ])
+
+    assert_equal :external_outflow, @family_scope.classify(withdrawal)
+    assert_equal :external_outflow, sql[withdrawal.id]
+    assert_equal :external_inflow, @family_scope.classify(contribution)
+    assert_equal :external_inflow, sql[contribution.id]
+    assert_equal :external_outflow, @family_scope.classify(in_kind)
+    assert_equal :external_outflow, sql[in_kind.id]
+  end
+
+  # The legs are in two accounts in scope, so only the security tells them
+  # apart from a pair: dropping the security from the match makes them
+  # internal.
+  test "a zero-quantity Transfer trade with no opposite leg in scope takes its direction from the amount" do
+    out_leg = cash_only_trade(label: "Transfer", amount: 500)
+    in_leg = cash_only_trade(label: "Transfer", amount: -500, security: create_portfolio_security, account: @ira)
+
+    sql = @family_scope.classify_ids([ out_leg.id, in_leg.id ])
+
+    assert_equal :external_outflow, @family_scope.classify(out_leg)
+    assert_equal :external_outflow, sql[out_leg.id]
+    assert_equal :external_inflow, @family_scope.classify(in_leg)
+    assert_equal :external_inflow, sql[in_leg.id]
+  end
+
+  # Zero is not negative, so a zero-quantity external trade with a zero amount reads as an outflow on both paths.
+  test "a zero-quantity external trade with a zero amount is an outflow" do
+    zero = cash_only_trade(label: "Withdrawal", amount: 0)
+
+    assert_equal :external_outflow, @family_scope.classify(zero)
+    assert_equal :external_outflow, @family_scope.classify_ids([ zero.id ])[zero.id]
+  end
+
+  # The opposite-leg match pairs on qty = -qty, which two qty-0 legs of the
+  # same security and day satisfy; they stay one internal movement.
+  test "two zero-quantity Transfer trades of one security on one day in scope are internal" do
+    security = create_portfolio_security
+    out_leg = cash_only_trade(label: "Transfer", amount: 500, security: security)
+    in_leg = cash_only_trade(label: "Transfer", amount: -500, security: security, account: @ira)
+
+    sql = @family_scope.classify_ids([ out_leg.id, in_leg.id ])
+
+    [ out_leg, in_leg ].each do |entry|
+      assert_equal :internal, @family_scope.classify(entry)
+      assert_equal :internal, sql[entry.id]
+    end
   end
 
   test "every activity label has a rule" do
@@ -544,32 +658,6 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
     assert_equal :external_outflow, sql.fetch(security_out.id)
   end
 
-  # A linked transfer's legs can be days apart, and DailyReturns keeps or
-  # drops each leg by its OWN date against its account's cut-off. So whether
-  # the counterpart is still in scope is decided on the counterpart's date,
-  # not this leg's: a leg landing after its account left the scope is dropped,
-  # and the leg that sent it is an external flow; a leg sent while its account
-  # was in scope stays, and the leg receiving it is internal.
-  test "a transfer is resolved against the cut off on the counterpart leg's own date" do
-    cut_off = Date.new(2026, 3, 2)
-    windowed = Portfolio::FlowClassifier.new(scope_account_ids: [ @brokerage.id, @ira.id ], active_until_dates: { @ira.id => cut_off })
-
-    lands_late = create_linked_transfer(family: @family, from: @brokerage, to: @ira, amount: 400, date: cut_off - 3.days)
-    lands_late.inflow_transaction.entry.update!(date: cut_off + 2.days)
-    sent_in_time = create_linked_transfer(family: @family, from: @ira, to: @brokerage, amount: 300, date: cut_off)
-    sent_in_time.inflow_transaction.entry.update!(date: cut_off + 3.days)
-
-    sender = lands_late.outflow_transaction.entry.reload
-    receiver = sent_in_time.inflow_transaction.entry.reload
-
-    assert_equal :external_outflow, windowed.classify(sender), "its counterpart lands after the IRA's cut-off"
-    assert_equal :internal, windowed.classify(receiver), "its counterpart left the IRA on the cut-off date"
-
-    sql = windowed.classify_ids([ sender.id, receiver.id ])
-    assert_equal :external_outflow, sql.fetch(sender.id)
-    assert_equal :internal, sql.fetch(receiver.id)
-  end
-
   test "scope_account_ids is required" do
     assert_raises(ArgumentError) { Portfolio::FlowClassifier.new }
   end
@@ -598,6 +686,45 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
       "the corpus must exercise every class"
   end
 
+  # The same agreement under strict leg pairing, alone and combined with the
+  # other options: an excluded leg read as live, and the IRA past its cut-off
+  # (yesterday) for the corpus dated today.
+  test "the SQL form agrees with the Ruby form on every corpus entry under strict leg pairing" do
+    corpus = build_corpus
+    cut_off = { @ira.id => Date.current - 1.day }
+    classifiers = [
+      @strict_family_scope,
+      @strict_brokerage_scope,
+      Portfolio::FlowClassifier.new(scope_account_ids: [ @checking.id, @brokerage.id ], strict_leg_pairing: true),
+      Portfolio::FlowClassifier.new(scope_account_ids: [ @brokerage.id, @ira.id ], strict_leg_pairing: true, include_excluded: true),
+      Portfolio::FlowClassifier.new(scope_account_ids: [ @brokerage.id, @ira.id ], strict_leg_pairing: true, active_until_dates: cut_off),
+      Portfolio::FlowClassifier.new(scope_account_ids: [ @brokerage.id, @ira.id ], strict_leg_pairing: true, include_excluded: true, active_until_dates: cut_off),
+      Portfolio::FlowClassifier.new(scope_account_ids: [ @brokerage.id, @ira.id ], include_excluded: true, active_until_dates: cut_off)
+    ]
+
+    classifiers.each do |classifier|
+      ruby = corpus.to_h { |entry| [ entry.id, classifier.classify(entry.reload) ] }
+      sql = classifier.classify_ids(corpus.map(&:id))
+
+      assert_equal corpus.size, sql.size
+      options = "strict #{classifier.strict_leg_pairing}, excluded #{classifier.include_excluded}, cut-offs #{classifier.active_until_dates.size}"
+      ruby.each do |id, ruby_class|
+        entry = corpus.find { |e| e.id == id }
+        message = "#{options}, scope #{classifier.scope_account_ids.size} accounts: #{entry.name} " \
+          "(#{entry.entryable_type}, #{entry.entryable.try(:investment_activity_label).inspect}, qty #{entry.entryable.try(:qty).inspect}, amount #{entry.amount})"
+        if ruby_class.nil?
+          assert_nil sql.fetch(id), message
+        else
+          assert_equal ruby_class, sql.fetch(id), message
+        end
+      end
+    end
+
+    strict = classifiers.first
+    assert_not_equal @family_scope.classify_ids(corpus.map(&:id)), strict.classify_ids(corpus.map(&:id)),
+      "the corpus must hold shapes the two modes read differently"
+  end
+
   test "the SQL form only binds the scope ids and never interpolates entry data" do
     sql = @family_scope.sql_case
 
@@ -616,7 +743,130 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
     assert_empty placeholders, "sql_case must be final SQL, not a bind template"
   end
 
+  # A cash-funded Transfer trade is a purchase (#cash_settled?), not the other
+  # leg of a move. Matching it to a journal out of another account hid a real
+  # withdrawal: the shares left the scope while the purchase that happened to
+  # mirror them read as their arrival.
+  test "under strict leg pairing a cash-funded Transfer trade is not the opposite leg of a security journal in both forms" do
+    security = create_portfolio_security
+    journal_out = create_portfolio_trade(account: @brokerage, security: security, qty: -5, price: 100, label: "Transfer")
+      .tap { |entry| entry.update!(amount: 0) }
+    bought = create_portfolio_trade(account: @ira, security: security, qty: 5, price: 100, label: "Transfer")
+
+    assert_equal :external_outflow, @strict_family_scope.classify(journal_out)
+    assert_equal :internal, @strict_family_scope.classify(bought)
+    assert_equal({ journal_out.id => :external_outflow, bought.id => :internal },
+                 @strict_family_scope.classify_ids([ journal_out.id, bought.id ]))
+  end
+
+
+  # One leg out can be the other half of one leg in, not of two. When a day
+  # holds more legs on either side than a one-to-one move explains, there is
+  # no telling which pair moved, so every leg is a flow by direction: the
+  # unmatched units are external capital, and the matched ones net to zero.
+  test "under strict leg pairing a security journal is internal only when it pairs one to one in both forms" do
+    security = create_portfolio_security
+    third = create_portfolio_account(@family, name: "Third")
+    scope = Portfolio::FlowClassifier.new(scope_account_ids: [ @brokerage.id, @ira.id, third.id ], strict_leg_pairing: true)
+    out_leg = create_portfolio_trade(account: @brokerage, security: security, qty: -5, price: 100, label: "Transfer").tap { |e| e.update!(amount: 0) }
+    in_one = create_portfolio_trade(account: @ira, security: security, qty: 5, price: 100, label: "Transfer").tap { |e| e.update!(amount: 0) }
+    in_two = create_portfolio_trade(account: third, security: security, qty: 5, price: 100, label: "Transfer").tap { |e| e.update!(amount: 0) }
+
+    expected = { out_leg.id => :external_outflow, in_one.id => :external_inflow, in_two.id => :external_inflow }
+    assert_equal expected, [ out_leg, in_one, in_two ].index_by(&:id).transform_values { |entry| scope.classify(entry) }
+    assert_equal expected, scope.classify_ids(expected.keys)
+
+    # Without the second arrival the pair is a move again.
+    in_two.update_columns(excluded: true)
+    assert_equal({ out_leg.id => :internal, in_one.id => :internal }, scope.classify_ids([ out_leg.id, in_one.id ]))
+    assert_equal :internal, scope.classify(out_leg)
+  end
+
+
+  # A leg back into the same account still counts as an opposite leg when
+  # judging whether a move is one to one: with A out 5, B in 5 and A in 5, the
+  # out leg has two candidates, so no leg is internal. Pairing A's out with B's
+  # in alone would leave an internal outflow beside an external inflow, since
+  # B's in sees A's in on its own side.
+  test "under strict leg pairing a same-account opposite leg makes a security journal ambiguous in both forms" do
+    security = create_portfolio_security
+    out_leg = create_portfolio_trade(account: @brokerage, security: security, qty: -5, price: 100, label: "Transfer").tap { |e| e.update!(amount: 0) }
+    in_other = create_portfolio_trade(account: @ira, security: security, qty: 5, price: 100, label: "Transfer").tap { |e| e.update!(amount: 0) }
+    in_same = create_portfolio_trade(account: @brokerage, security: security, qty: 5, price: 100, label: "Transfer").tap { |e| e.update!(amount: 0) }
+
+    expected = { out_leg.id => :external_outflow, in_other.id => :external_inflow, in_same.id => :external_inflow }
+    assert_equal expected, [ out_leg, in_other, in_same ].index_by(&:id).transform_values { |entry| @strict_family_scope.classify(entry) }
+    assert_equal expected, @strict_family_scope.classify_ids(expected.keys)
+
+    # The lone pair across two accounts is still a move.
+    in_same.update_columns(excluded: true)
+    assert_equal({ out_leg.id => :internal, in_other.id => :internal }, @strict_family_scope.classify_ids([ out_leg.id, in_other.id ]))
+    assert_equal :internal, @strict_family_scope.classify(out_leg)
+
+    # Read as live, the excluded leg makes the day ambiguous again.
+    including = Portfolio::FlowClassifier.new(scope_account_ids: [ @brokerage.id, @ira.id ], include_excluded: true, strict_leg_pairing: true)
+    assert_equal expected, [ out_leg, in_other, in_same ].index_by(&:id).transform_values { |entry| including.classify(entry) }
+    assert_equal expected, including.classify_ids(expected.keys)
+
+    # A lone pair inside one account is not a move between accounts.
+    in_other.update_columns(excluded: true)
+    in_same.update_columns(excluded: false)
+    assert_equal({ out_leg.id => :external_outflow, in_same.id => :external_inflow }, @strict_family_scope.classify_ids([ out_leg.id, in_same.id ]))
+    assert_equal :external_outflow, @strict_family_scope.classify(out_leg)
+  end
+
+
+  # A Transfer-labelled trade whose amount is signed like its quantity is a
+  # buy or a sale to the balance calculators, cash for units at the same
+  # value, as a Contribution or Withdrawal trade is. Only the zero-amount
+  # journal shape moves a position across the scope.
+  test "under strict leg pairing a Transfer trade that settles in cash is internal in both forms" do
+    bought = create_portfolio_trade(account: @brokerage, qty: 5, price: 100, label: "Transfer")
+    sold = create_portfolio_trade(account: @brokerage, qty: -5, price: 100, label: "Transfer")
+    journal = create_portfolio_trade(account: @brokerage, qty: 3, price: 20, label: "Transfer").tap { |e| e.update!(amount: 0) }
+
+    [ @strict_family_scope, @strict_brokerage_scope ].each do |scope|
+      assert_equal :internal, scope.classify(bought)
+      assert_equal :internal, scope.classify(sold)
+      assert_equal :external_inflow, scope.classify(journal), "the journal shape stays external"
+      assert_equal({ bought.id => :internal, sold.id => :internal, journal.id => :external_inflow },
+                   scope.classify_ids([ bought.id, sold.id, journal.id ]))
+    end
+  end
+
+  # Each leg of a transfer moves its own account's balance on its own date.
+  # Under strict leg pairing a transfer is internal only when both legs land
+  # on one day; across days each leg is a flow on its day, or a daily reader
+  # sees the outflow day as a loss and the inflow day as a gain. By default
+  # the same transfer is one internal move, as a period total reads it.
+  test "a linked transfer whose legs post on different days is a flow on each day only under strict leg pairing" do
+    transfer = create_linked_transfer(family: @family, from: @brokerage, to: @ira, amount: 400, date: Date.new(2026, 3, 2))
+    out_leg = transfer.outflow_transaction.entry
+    in_leg = transfer.inflow_transaction.entry
+    in_leg.update!(date: Date.new(2026, 3, 3))
+
+    assert_equal :external_outflow, @strict_family_scope.classify(out_leg)
+    assert_equal :external_inflow, @strict_family_scope.classify(in_leg)
+    assert_equal({ out_leg.id => :external_outflow, in_leg.id => :external_inflow },
+                 @strict_family_scope.classify_ids([ out_leg.id, in_leg.id ]))
+
+    assert_equal :internal, @family_scope.classify(out_leg), "by default the legs' days do not matter"
+    assert_equal :internal, @family_scope.classify(in_leg)
+    assert_equal({ out_leg.id => :internal, in_leg.id => :internal },
+                 @family_scope.classify_ids([ out_leg.id, in_leg.id ]))
+
+    in_leg.update!(date: out_leg.date)
+    assert_equal :internal, @strict_family_scope.classify(in_leg), "on one day the same transfer is internal"
+    assert_equal :internal, @strict_family_scope.classify_ids([ out_leg.id ])[out_leg.id]
+  end
+
   private
+    # A cash-only trade: qty 0 and price 0, with the money on the entry's
+    # amount (positive is money out).
+    def cash_only_trade(label:, amount:, account: @brokerage, security: create_portfolio_security)
+      create_portfolio_trade(account: account, security: security, qty: 0, price: 0, label: label).tap { |entry| entry.update!(amount: amount) }
+    end
+
     # One entry per contract row plus the shapes each provider writes, at
     # every position the classifier branches on.
     def build_corpus
@@ -642,6 +892,8 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
       entries << create_labelled_transaction(account: @ira, label: "Contribution", amount: -300, kind: "funds_movement")
       entries << create_portfolio_trade(account: @brokerage, qty: 5, price: 10, label: "Contribution")
       entries << create_portfolio_trade(account: @brokerage, qty: -5, price: 10, label: "Withdrawal")
+      entries << create_portfolio_trade(account: @brokerage, qty: 5, price: 10, label: "Contribution").tap { |e| e.update!(amount: 0) }
+      entries << create_portfolio_trade(account: @brokerage, qty: -5, price: 10, label: "Withdrawal").tap { |e| e.update!(amount: 0) }
 
       internal_transfer = create_linked_transfer(family: @family, from: @brokerage, to: @ira, amount: 400, source_fee_amount: 1)
       entries << internal_transfer.outflow_transaction.entry
@@ -652,13 +904,21 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
       entries << contribution.outflow_transaction.entry
       entries << contribution.inflow_transaction.entry
 
+      staggered = create_linked_transfer(family: @family, from: @brokerage, to: @ira, amount: 300)
+      staggered.inflow_transaction.entry.update!(date: 1.day.from_now.to_date)
+      entries << staggered.outflow_transaction.entry
+      entries << staggered.inflow_transaction.entry
+
       entries << create_labelled_transaction(account: @brokerage, label: nil, amount: -800, kind: "funds_movement")
       entries << create_labelled_transaction(account: @ira, label: nil, amount: 200, kind: "investment_contribution")
       entries << create_labelled_transaction(account: @brokerage, label: "Transfer", amount: 60)
 
       entries.concat(create_security_transfer(security: security, from: @brokerage, to: @ira, qty: 10, price: 50))
       entries << create_portfolio_trade(account: @brokerage, security: create_portfolio_security, qty: 3, price: 20, label: "Transfer")
+        .tap { |entry| entry.update!(amount: 0) }
       entries << create_portfolio_trade(account: @brokerage, security: security, qty: -10, price: 50, label: "Transfer", date: 1.day.ago.to_date)
+        .tap { |entry| entry.update!(amount: 0) }
+      entries << create_portfolio_trade(account: @brokerage, security: create_portfolio_security, qty: 4, price: 25, label: "Transfer")
 
       entries << create_portfolio_trade(account: @brokerage, qty: 2, price: 10).tap { |e| e.entryable.update!(investment_activity_label: nil) }
       entries << create_portfolio_trade(account: @brokerage, qty: -2, price: 10, label: "Other")
@@ -674,7 +934,27 @@ class Portfolio::FlowClassifierTest < ActiveSupport::TestCase
       entries << create_labelled_transaction(account: @brokerage, label: "Dividend", amount: -11, extra: { "plaid" => { "pending" => "no" } })
       entries << create_labelled_transaction(account: @brokerage, label: "Dividend", amount: -12, extra: { "plaid" => { "pending" => "maybe" } })
       entries << create_labelled_transaction(account: @brokerage, label: "Dividend", amount: -13, extra: { "plaid" => { "pending" => "false" } })
+      entries.concat(create_labelled_transaction(account: @brokerage, label: "Dividend", amount: -20)
+        .split!([ { name: "Split dividend one", amount: -15 }, { name: "Split dividend two", amount: -5 } ]))
       entries << @brokerage.entries.create!(name: "Valuation", date: Date.current, amount: 1000, currency: "USD", entryable: Valuation.new(kind: "reconciliation"))
+
+      # Shapes the strict pairing reads differently: a cash-only Transfer
+      # trade (qty 0), a journal out with two candidate legs back (one in its
+      # own account), a cash-funded Transfer buy mirroring a journal out, and
+      # a journal pair with one leg excluded.
+      entries << create_portfolio_trade(account: @brokerage, security: create_portfolio_security, qty: 0, price: 0, label: "Transfer")
+        .tap { |entry| entry.update!(amount: -100) }
+      ambiguous = create_portfolio_security
+      entries.concat(create_security_transfer(security: ambiguous, from: @brokerage, to: @ira, qty: 5, price: 10))
+      entries << create_portfolio_trade(account: @brokerage, security: ambiguous, qty: 5, price: 10, label: "Transfer")
+        .tap { |entry| entry.update!(amount: 0) }
+      mirrored = create_portfolio_security
+      entries << create_portfolio_trade(account: @brokerage, security: mirrored, qty: -5, price: 100, label: "Transfer")
+        .tap { |entry| entry.update!(amount: 0) }
+      entries << create_portfolio_trade(account: @ira, security: mirrored, qty: 5, price: 100, label: "Transfer")
+      flagged_out, flagged_in = create_security_transfer(security: create_portfolio_security, from: @brokerage, to: @ira, qty: 2, price: 30)
+      flagged_out.update_columns(excluded: true)
+      entries << flagged_out << flagged_in
       entries
     end
 end

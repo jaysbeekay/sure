@@ -107,7 +107,7 @@ class Portfolio::SectionRegistry
           key: "index_chart",
           title: "portfolios.sections.index_chart",
           partial: "portfolios/index_chart",
-          locals: shared_locals.merge(series: index_chart_series),
+          locals: shared_locals.merge(series: index_chart_series, flows_known: performance.flows_known?),
           visible: index_chart_series.present?,
           collapsible: true
         },
@@ -144,7 +144,7 @@ class Portfolio::SectionRegistry
           key: "value_chart",
           title: "portfolios.sections.value_chart",
           partial: "portfolios/value_chart",
-          locals: shared_locals.merge(series: statement.value_series(period: period)),
+          locals: shared_locals.merge(series: statement.value_series(period: period, require_valued_balance: true)),
           visible: true,
           collapsible: true
         },
@@ -242,15 +242,32 @@ class Portfolio::SectionRegistry
     # The six KPI figures, read from the statement here so the partial only
     # formats them.
     def kpis
-      @kpis ||= {
-        value: statement.portfolio_value_money,
-        day_change: statement.day_change,
-        unrealized: statement.unrealized_gains_trend,
-        period_return: statement.period_return_trend(period: period),
-        period_return_unconvertible: statement.period_return_unconvertible_count(period: period),
-        net_contributions: statement.net_contributions(period: period),
-        income: statement.totals(period: period).total_income
-      }
+      @kpis ||= begin
+        {
+          value: (statement.portfolio_value_money unless value_unavailable?),
+          value_unconvertible: statement.portfolio_value_unconvertible_count,
+          day_change: (statement.day_change unless value_unavailable?),
+          day_change_coverage: statement.day_change_coverage,
+          unrealized: (statement.unrealized_gains_trend unless value_unavailable?),
+          unrealized_missing_cost_basis: statement.unrealized_missing_cost_basis_count,
+          unrealized_unconvertible: statement.unrealized_unconvertible_count,
+          period_return: statement.period_return_trend(period: period),
+          period_return_unconvertible: statement.period_return_unconvertible_count(period: period),
+          period_return_unpriced: statement.period_return_unpriced_count(period: period),
+          net_contributions: (statement.net_contributions(period: period) unless value_unavailable?),
+          income: (statement.totals(period: period).total_income unless value_unavailable?)
+        }
+      end
+    end
+
+    # True when no investment account converts into the family currency.
+    # Every figure built from converted balances is then a zero that reads as
+    # a real one, so the KPI cards based on these accounts
+    # show "not enough data" instead.
+    def value_unavailable?
+      return @value_unavailable if defined?(@value_unavailable)
+
+      @value_unavailable = statement.portfolio_value_unconvertible_count == statement.investment_accounts.size
     end
 
     # One Portfolio::Performance for the request, so the six figures below and
@@ -261,10 +278,10 @@ class Portfolio::SectionRegistry
     end
 
     # The six return figures, read here so the partial only formats. Each may
-    # be nil by contract -- R13 (missing rate), R15 (fewer than two balance
-    # days), R16 (no money-weighted return for a valuation-only scope) -- and
-    # nil is passed through rather than defaulted, because a zero return and no
-    # return are different statements.
+    # be nil -- a missing rate, fewer than two balance days, or no
+    # money-weighted return for a valuation-only scope -- and nil is passed
+    # through rather than defaulted, because a zero return and no return are
+    # different statements.
     def returns
       @returns ||= {
         twr: performance.time_weighted_return,
@@ -278,8 +295,8 @@ class Portfolio::SectionRegistry
 
     # The flow-adjusted index as a Series the time-series chart can draw.
     #
-    # Built here rather than in the partial for the same reason the realised
-    # P&L bars are: the view formats, it does not assemble. Built here rather
+    # Built here rather than in the partial for the same reason the KPI
+    # figures are: the view formats, it does not assemble. Built here rather
     # than on Portfolio::Performance because a Series is a presentation shape,
     # and that class stays free of one.
     #
@@ -308,9 +325,20 @@ class Portfolio::SectionRegistry
           # _extractFormattedValue returns it verbatim. The hover would read
           # every one of those digits. The percentage half is already fine:
           # Trend#percent_formatted rounds it.
-          Series.from_raw_values(
-            levels.map { |date, level| { date: date, value: level.round(2) } }
+          #
+          # The levels start after the first day's return, so the base of 100
+          # is drawn the day before, where the first day's move starts from.
+          base = { date: levels.first.first - 1, value: BigDecimal(100) }
+          series = Series.from_raw_values(
+            [ base, *levels.map { |date, level| { date: date, value: level.round(2) } } ]
           )
+          # from_raw_values measures the first point against zero, which the
+          # tooltip would show as a gain of the whole base. Nothing precedes the
+          # base, so it reads as no change. Not a nil trend: the chart's tooltip
+          # reads every point's trend.
+          first = series.values.first
+          first.trend = Trend.new(current: first.value, previous: first.value)
+          series
         end
     end
 
@@ -482,19 +510,18 @@ class Portfolio::SectionRegistry
       @drivers ||= performance.drivers || {}
     end
 
-    # R12 held, re-derived from the cached hash because Portfolio::Performance
-    # stores `drivers.to_h` and the object's own `reconciles?` does not survive
-    # that. Re-derived at the SAME tolerance the contract defines -- a cent, per
-    # Portfolio::Drivers#reconciles?(tolerance: BigDecimal("0.01")) -- and not
-    # at exact zero.
-    #
-    # Read from Portfolio::Drivers rather than written out again. This was a
-    # second literal, and the two had already drifted once -- exact zero here,
-    # a cent there -- so the section could call a period unreconciled while
-    # `Drivers#reconciles?` called it reconciled. See that constant for what
-    # the cent is for and where it does not hold.
+    # Re-derived from the cached hash because Portfolio::Performance stores
+    # `drivers.to_h` and the object's own `reconciles?` does not survive that.
+    # Read at the tolerance Drivers#reconciles? applies for the statement's
+    # currency (Portfolio::Drivers.tolerance_for), not written out again: two
+    # copies drift, and the section would then call a period unreconciled
+    # while `Drivers#reconciles?` called it reconciled.
     def driver_reconciles?
-      drivers[:unexplained].to_d.abs <= Portfolio::Drivers::RECONCILE_TOLERANCE
+      drivers[:unexplained].to_d.abs <= driver_tolerance
+    end
+
+    def driver_tolerance
+      Portfolio::Drivers.tolerance_for(statement.family.currency)
     end
 
     # The decomposition as SIGNED contributions, in the order they are added.
@@ -534,12 +561,12 @@ class Portfolio::SectionRegistry
         # Dropped when it rounds away as well as when it is exactly zero: an
         # "Unexplained $0.00" row states a gap the figure itself denies, and
         # sub-cent residue is normal in a multi-currency scope. "Rounds away"
-        # is true at two decimal places; see Portfolio::Drivers::RECONCILE_TOLERANCE
-        # for the zero-decimal currencies where it is not.
+        # means within one minor unit of the currency
+        # (Portfolio::Drivers.tolerance_for).
         signed.reject { |key, amount|
           next true if amount.nil? || amount.zero?
 
-          key == :unexplained && amount.abs <= Portfolio::Drivers::RECONCILE_TOLERANCE
+          key == :unexplained && amount.abs <= driver_tolerance
         }
       end
     end

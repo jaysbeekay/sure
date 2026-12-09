@@ -640,21 +640,53 @@ class RulesControllerTest < ActionDispatch::IntegrationTest
     assert_match "jev-latest", response.body
   end
 
-  # Pins the figure and the "no pricing" branch that the batch suggestion page
-  # (#130, 11.4) shares through Family#auto_categorize_estimate.
-  test "confirm quotes the estimated cost, and says so when there is no pricing" do
+  test "confirm says an AI action will not run, and quotes no cost, when AI isn't set up" do
     rule = rules(:one)
     rule.actions.create!(action_type: "auto_categorize")
-    use_ai_routes(categorize: %w[openai/gpt-4.1-mini])
-    LlmUsage.stubs(:estimate_auto_categorize_cost).returns(0.0123)
+    rule.actions.create!(action_type: "auto_detect_merchants")
+    use_no_ai
 
     get confirm_rule_url(rule)
-    assert_match "~$0.0123", response.body
 
-    LlmUsage.stubs(:estimate_auto_categorize_cost).returns(nil)
+    assert_response :success
+    assert_match I18n.t("rules.ai_unavailable.title"), response.body
+    assert_no_match I18n.t("rules.confirm.ai_cost_title"), response.body
+  end
+
+  test "confirm_all says an AI action will not run when AI isn't set up" do
+    rules(:one).actions.create!(action_type: "auto_categorize")
+    use_no_ai
+
+    get confirm_all_rules_url
+
+    assert_response :success
+    assert_match I18n.t("rules.ai_unavailable.title"), response.body
+    assert_no_match I18n.t("rules.apply_all.ai_cost_title"), response.body
+  end
+
+  test "confirm warns about an AI action in an active rule above, which runs first" do
+    family = @user.family
+    family.rules.destroy_all
+    above = family.rules.create!(name: "Above", resource_type: "transaction", active: true, actions: [ Rule::Action.new(action_type: "auto_detect_merchants") ])
+    rule = family.rules.create!(name: "Applied", resource_type: "transaction", active: true, actions: [ Rule::Action.new(action_type: "exclude_transaction") ])
+    assert_equal [ above ], rule.active_rules_above.to_a
+    use_no_ai
+
     get confirm_rule_url(rule)
-    assert_no_match "~$", response.body
-    assert_match "Cost estimation unavailable", response.body
+
+    assert_match I18n.t("rules.ai_unavailable.title"), response.body
+    assert_no_match I18n.t("rules.confirm.ai_cost_title"), response.body
+  end
+
+  test "confirm doesn't warn about an AI action that will run" do
+    rule = rules(:one)
+    rule.actions.create!(action_type: "auto_categorize")
+    use_ai_routes
+
+    get confirm_rule_url(rule)
+
+    assert_no_match I18n.t("rules.ai_unavailable.title"), response.body
+    assert_match I18n.t("rules.confirm.ai_cost_title"), response.body
   end
 
   test "confirm says the active rules above run first" do
@@ -1046,6 +1078,23 @@ class RulesControllerTest < ActionDispatch::IntegrationTest
     emailed = emailed_ids(rule) { perform_enqueued_jobs(only: RuleJob) { post apply_rule_url(rule) } }
 
     assert_equal [ coffee_bar.id ], emailed, "a match that arrived since the last run is still emailed"
+  end
+
+  # Pins the figure and the "no pricing" branch that the batch suggestion page
+  # (#130, 11.4) shares through Family#auto_categorize_estimate.
+  test "confirm quotes the estimated cost, and says so when there is no pricing" do
+    rule = rules(:one)
+    rule.actions.create!(action_type: "auto_categorize")
+    use_ai_routes(categorize: %w[openai/gpt-4.1-mini])
+    LlmUsage.stubs(:estimate_auto_categorize_cost).returns(0.0123)
+
+    get confirm_rule_url(rule)
+    assert_match "~$0.0123", response.body
+
+    LlmUsage.stubs(:estimate_auto_categorize_cost).returns(nil)
+    get confirm_rule_url(rule)
+    assert_no_match "~$", response.body
+    assert_match "Cost estimation unavailable", response.body
   end
 
   private

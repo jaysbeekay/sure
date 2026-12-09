@@ -881,33 +881,12 @@ class ReportsController < ApplicationController
       investment_statement = Current.family.investment_statement
       investment_accounts = investment_statement.investment_accounts
 
-      # Gated on having something to SHOW, not on holding something today
-      # (jaysbeekay/sure#206). `investment_accounts` is the VISIBLE scope --
-      # draft and active -- while the realised figures inside this card have
-      # never had a status filter: they are measured over
-      # `included_in_reports`, which carries disabled accounts. A family whose
-      # only broker is closed therefore saw no card at all, while the card it
-      # was denied had a real realised figure for the period.
-      #
-      # The question is asked of Portfolio::RealizedGains rather than of a
-      # second hand-rolled trades query, so "is there a disposal" and "what
-      # was realised" cannot drift apart -- two implementations of one
-      # question is the shape of jaysbeekay/sure#167, and this is where it
-      # would come back.
-      #
-      # The cost, recorded on the issue: this runs one trades query for a
-      # family with no investments, which used to return on the accounts check
-      # alone, and the gate is now period-dependent where it was not.
-      #
-      # ONE instance, asked twice. #205 gave the card its shared measurement
-      # and #206 gave the gate its question; with both on main they use the
-      # same object, so the disposals the gate counts are the disposals the
-      # card reports -- and the sell trades are loaded once rather than by
-      # each in turn (raised by cubic and Codacy on #210, deferred until this
-      # merge could make it true).
-      realized_gains = build_realized_gains
-
-      return { has_investments: false } unless investment_accounts.any? || realized_gains.any_disposals?
+      # Shown when there is something to show: an investment account in scope,
+      # or a disposal in the period for the realised-gains half. That half reads
+      # every account included in reports, disabled ones too, while
+      # `investment_accounts` is visible accounts only -- so a family whose only
+      # brokerage account is closed used to get no card at all.
+      return { has_investments: false } unless investment_accounts.any? || period_sell_trades.exists?
 
       period_totals = investment_statement.totals(period: @period)
       {
@@ -919,21 +898,11 @@ class ReportsController < ApplicationController
         period_withdrawals: period_totals.withdrawals,
         top_holdings: investment_statement.top_holdings(limit: 5),
         accounts: investment_accounts.to_a,
-        gains_by_tax_treatment: build_gains_by_tax_treatment(investment_statement, realized_gains)
+        gains_by_tax_treatment: build_gains_by_tax_treatment(investment_statement)
       }
     end
 
-    # The disposals this page counts: the card's own account scope, which is
-    # `included_in_reports` with no status filter, over the chosen period.
-    def build_realized_gains
-      Portfolio::RealizedGains.new(
-        accounts: Current.user.finance_accounts.included_in_reports,
-        period: @period,
-        currency: Current.family.currency
-      )
-    end
-
-    def build_gains_by_tax_treatment(investment_statement, realized_gains)
+    def build_gains_by_tax_treatment(investment_statement)
       currency = Current.family.currency
       # The card's holdings, average costs already read in one query (the trends
       # below would otherwise run them per holding), plus each account's
@@ -944,34 +913,17 @@ class ReportsController < ApplicationController
       # Group holdings by tax treatment (from account)
       holdings_by_treatment = current_holdings.group_by { |h| h.account.tax_treatment || :taxable }
 
-      # The realised half is measured by Portfolio::RealizedGains, the same
-      # implementation the portfolio hub reads (jaysbeekay/sure#167). Two
-      # surfaces computing one figure to their own rules is how they came to
-      # disagree: a disposal with no determinable cost basis, or no rate for
-      # its trade date, is excluded and NAMED here rather than silently
-      # dropped from a total the user cannot audit.
-      #
-      # The SCOPE stays this page's own and is passed in rather than derived.
-      # Both scopes already honour `included_in_reports` (the hub's runs
-      # through BalanceSheet::HistoricalAccountScope#relation, which applies
-      # it), so that is not the difference. The differences are that the hub
-      # restricts to `historical` statuses, to Investment/Crypto accountables
-      # and to the accounts a user may see, and that it stops a disabled
-      # account on its cut-off date. This card has never applied any of those,
-      # and adopting the hub's RULES must not quietly adopt its membership:
-      # every one of those would move a figure on a page people already read,
-      # which is not what jaysbeekay/sure#167 is for.
-      #
-      # Hence no `active_until_dates` either: this page has never had a
-      # cut-off.
-      #
-      # The instance is the caller's: `build_investment_metrics` already asked
-      # it whether the period holds any disposals, and measuring them here from
-      # a second instance would load the same sell trades twice and let the
-      # gate and the figure answer from different reads.
-      disposals_by_treatment = realized_gains.disposals.group_by { |disposal|
-        disposal.trade.entry.account.tax_treatment || :taxable
-      }
+      # Get sell trades in period with realized gains
+      # Eager-load security, account, and accountable to avoid N+1
+      sell_trades = period_sell_trades
+        .includes(:security, entry: { account: :accountable })
+        .to_a
+
+      # Each sale's basis snapshot, consumed lots and rates, read once for the
+      # whole set rather than per sale.
+      Trade.preload_realized_gains(sell_trades)
+
+      trades_by_treatment = sell_trades.group_by { |t| t.entry.account.tax_treatment || :taxable }
 
       # Unwrap helper: Trend#value / realized_gain_loss#value are Money objects,
       # and this codebase's Money keeps the source currency through `*` and
@@ -994,15 +946,40 @@ class ReportsController < ApplicationController
         rate && numeric * rate
       }
 
+      # Realized gains are locked at trade time, so convert each at its own
+      # entry-date FX. Mirrors InvestmentStatement::Totals, which also uses
+      # entry-date rates for contributions/withdrawals on this same card.
+      # A realised figure arrives in the currency the POSITION is held in, not
+      # the one the disposal was priced in: Trade#realized_gain_loss converts
+      # the proceeds into the basis's currency before subtracting, so that the
+      # two sides are comparable. All three sets are needed -- the accounts',
+      # which is what a gain usually carries, the trades' own, and the
+      # holdings', for a position carried in a third currency.
+      foreign_trade_currencies = (
+        sell_trades.map(&:currency) +
+        sell_trades.map { |t| t.entry.account.currency } +
+        sell_trades.map(&:preloaded_basis_currency)
+      ).compact.uniq.reject { |c| c == currency }
+      rates_by_trade_date = sell_trades.map { |t| t.entry.date }.uniq.each_with_object({}) do |date, memo|
+        memo[date] = ExchangeRate.rates_for(foreign_trade_currencies, to: currency, date: date)
+      end
+      convert_trade = ->(amount, from, date) {
+        numeric = to_numeric.call(amount)
+        next numeric if from == currency
+
+        rate = rates_by_trade_date.dig(date, from)
+        rate && numeric * rate
+      }
+
       # Build metrics per treatment
       %i[taxable tax_deferred tax_exempt tax_advantaged].each_with_object({}) do |treatment, hash|
         holdings = holdings_by_treatment[treatment] || []
-        disposals = disposals_by_treatment[treatment] || []
-        trades = disposals.map(&:trade)
+        trades = trades_by_treatment[treatment] || []
 
         # Sum unrealized gains from holdings (only those with known cost basis
         # and a rate into family currency)
         unconverted = 0
+        missing_cost_basis = 0
         unrealized_by_holding = {}
         unrealized = holdings.sum do |h|
           trend = h.trend
@@ -1014,12 +991,30 @@ class ReportsController < ApplicationController
           converted || 0
         end
 
-        # Already converted, each from the currency its own figure carries and
-        # at its own trade date, by the shared measurement above. Absent from
-        # the memo rather than stored as zero: the partial renders a missing
-        # figure as "no data", which is what an unmeasurable disposal is.
-        realized_by_trade = disposals.reject(&:excluded?)
-          .to_h { |disposal| [ disposal.trade.id, Money.new(disposal.amount, currency) ] }
+        # Sum realized gains from sell trades, each converted from the currency
+        # its own figure carries.
+        realized_by_trade = trades.each_with_object({}) do |t, memo|
+          gain = t.realized_gain_loss
+          if gain.nil?
+            # A sale with no rate between its own two currencies is left out
+            # too, and counted; one with no cost basis never had a figure, and
+            # is counted so the card can say it left one out.
+            if t.realized_gain_unconvertible?
+              unconverted += 1
+            else
+              missing_cost_basis += 1
+            end
+            next
+          end
+
+          converted = convert_trade.call(gain.value, gain.value.currency.iso_code, t.entry.date)
+          if converted.nil?
+            unconverted += 1
+            next
+          end
+
+          memo[t.id] = Money.new(converted, currency)
+        end
 
         realized = realized_by_trade.values.sum(Money.new(0, currency)).amount
 
@@ -1035,16 +1030,14 @@ class ReportsController < ApplicationController
           # and the card's own total are the same arithmetic. The partial used
           # to re-label `gain.value` as family currency without converting it.
           realized_gain_by_trade: realized_by_trade,
-          # Which disposals this total leaves out, and why. The hub has always
-          # said so on the page; this card dropped them silently, so a total
-          # missing a disposal looked exactly like one that had none
-          # (jaysbeekay/sure#167).
-          excluded_trades: Portfolio::RealizedGains.exclusion_tally(disposals.filter_map(&:exclusion_reason)),
           # The same for each holding's unrealised gain; one with no rate has
           # no entry, and its line says so.
           unrealized_gain_by_holding: unrealized_by_holding,
           # Holdings and sells left out of the totals for want of a rate.
           unconverted_count: unconverted,
+          # Sells left out for want of a cost basis, named on the card rather
+          # than dropped, so a total missing one does not read as complete.
+          excluded_trades: missing_cost_basis.positive? ? { missing_cost_basis: missing_cost_basis } : {},
           total_gain: Money.new(unrealized + realized, currency)
         }
       end

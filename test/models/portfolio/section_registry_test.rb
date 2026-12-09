@@ -2,6 +2,7 @@ require "test_helper"
 
 class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
   include PortfolioReturnsTestHelper
+
   setup do
     @user = users(:family_admin)
     @family = @user.family
@@ -45,9 +46,9 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
                  section[:locals][:returns].keys.sort
   end
 
-  # nil is a contract outcome, not a gap: R13 suppresses a figure whose rate is
-  # missing, R15 an account with fewer than two balance days, and R16 withholds
-  # the money-weighted return from a valuation-only scope. Passing nil through
+  # nil is an outcome, not a gap: a figure whose rate is missing is
+  # suppressed, as is one for an account with fewer than two balance days, and
+  # the money-weighted return is withheld from a valuation-only scope. Passing nil through
   # rather than defaulting is what lets the card say "no data" instead of
   # printing a zero return that nobody earned.
   test "the performance section passes a withheld figure through as nil" do
@@ -79,7 +80,7 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
 
     assert section[:visible]
     values = section[:locals][:series].values
-    assert_equal 3, values.size
+    assert_equal 4, values.size, "the three levels after the base of 100"
     assert_equal BigDecimal("121.34"), values.last.value
     assert_not values.any? { |v| v.value.is_a?(Money) }, "an index level is not money"
 
@@ -107,6 +108,28 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
                     "a level reaches the tooltip with two decimals, not thirty")
   end
 
+  # Performance#index_series starts at the level after the first day's return,
+  # 100 * (1 + r1). The chart starts from the base itself, on the day before,
+  # so the first day's move is drawn and the tooltip measures it from 100.
+  test "the index chart starts from a base of 100 the day before its first return" do
+    perf = Portfolio::Performance.new(family: @family, account_ids: [], period: @period)
+    perf.stubs(:index_series).returns([
+      [ Date.new(2026, 3, 2), BigDecimal("104.5") ],
+      [ Date.new(2026, 3, 3), BigDecimal("102.25") ]
+    ])
+    @statement.stubs(:performance).returns(perf)
+
+    series = registry.sections.find { |s| s[:key] == "index_chart" }[:locals][:series]
+
+    assert_equal [ Date.new(2026, 3, 1), Date.new(2026, 3, 2), Date.new(2026, 3, 3) ], series.values.map(&:date)
+    assert_equal [ 100, BigDecimal("104.5"), BigDecimal("102.25") ], series.values.map(&:value)
+    base, first_day = series.values.first(2)
+    assert_equal "flat", base.trend.direction, "nothing precedes the base"
+    assert_equal 100, base.trend.current, "the tooltip reads the base's level from its trend"
+    assert_equal 100, first_day.trend.previous
+    assert_in_delta 4.5, first_day.trend.percent, 0.001, "the first day's return is measured from the base"
+  end
+
   # from_raw_values demands two points, and a period with one day or none has
   # no line to draw. An empty chart says nothing the performance cards above
   # have not already said, so the section hides rather than drawing a blank box.
@@ -119,6 +142,227 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
 
     assert_not section[:visible]
     assert_nil section[:locals][:series]
+  end
+
+  test "the accounts section is visible only when the family has investment accounts" do
+    assert registry.sections.find { |s| s[:key] == "accounts" }[:visible]
+
+    empty_statement = InvestmentStatement.new(families(:empty), user: nil)
+    empty = Portfolio::SectionRegistry.new(statement: empty_statement, period: @period, as_of: @as_of, user: @user).sections
+    assert_not empty.find { |s| s[:key] == "accounts" }[:visible]
+  end
+
+  # The KPI row, the performance cards and the value chart speak for
+  # themselves when empty: each says there is not enough data rather than
+  # disappearing. (The controller shows the whole-page empty state anyway.)
+  test "the KPI row, the performance cards and the value chart stay visible for a family with no data" do
+    empty_statement = InvestmentStatement.new(families(:empty), user: nil)
+    empty = Portfolio::SectionRegistry.new(statement: empty_statement, period: @period, as_of: @as_of, user: @user).sections
+
+    assert_equal %w[kpis performance value_chart realized_gains income retirement], empty.select { |s| s[:visible] }.map { |s| s[:key] }
+  end
+
+  # Every period-dependent figure reads the registry's period. A custom range
+  # differs from every default, so a figure that fell back to one would show.
+  test "the KPI row and the value chart read the registry's period" do
+    period = Period.custom(start_date: 10.days.ago.to_date, end_date: 3.days.ago.to_date)
+    accounts(:investment).balances.create!(date: period.start_date, balance: 100, cash_balance: 100, currency: "USD")
+    # The fixture's figures are the same for any period, so these three are
+    # pinned by the argument they are asked with rather than by their value.
+    trend = Trend.new(current: Money.new(110, "USD"), previous: Money.new(100, "USD"))
+    totals = @statement.totals(period: period)
+    @statement.expects(:period_return_trend).with(period: period).returns(trend)
+    @statement.expects(:period_return_unconvertible_count).with(period: period).returns(2)
+    @statement.expects(:period_return_unpriced_count).with(period: period).returns(1)
+    # net_contributions reads totals for the same period, hence at least once.
+    @statement.expects(:totals).with(period: period).at_least_once.returns(totals)
+
+    sections = registry(period: period).sections.index_by { |s| s[:key] }
+    kpis = sections["kpis"][:locals][:kpis]
+
+    assert_same trend, kpis[:period_return]
+    assert_equal 2, kpis[:period_return_unconvertible]
+    assert_equal 1, kpis[:period_return_unpriced]
+    assert_equal totals.total_income, kpis[:income]
+    assert_equal @statement.net_contributions(period: period), kpis[:net_contributions]
+    assert_equal @statement.value_series(period: period).values.size, sections["value_chart"][:locals][:series].values.size
+    assert_equal period.end_date, sections["value_chart"][:locals][:series].values.last.date
+  end
+
+  test "the KPI row carries the statement's current figures" do
+    kpis = registry.sections.find { |s| s[:key] == "kpis" }[:locals][:kpis]
+
+    assert_equal @statement.portfolio_value_money, kpis[:value]
+    assert_equal %i[value value_unconvertible day_change day_change_coverage unrealized unrealized_missing_cost_basis
+                    unrealized_unconvertible period_return period_return_unconvertible period_return_unpriced
+                    net_contributions income], kpis.keys
+  end
+
+  # A balance the database holds as NULL (validations keep it out of forms,
+  # not out of the column) adds zero to the value rather than failing the page.
+  test "the KPI row counts an account with no balance as zero" do
+    before = registry.sections.find { |s| s[:key] == "kpis" }[:locals][:kpis][:value]
+
+    empty = @family.accounts.create!(name: "Empty brokerage", balance: 100, currency: "USD", accountable: Investment.new, owner: @user)
+    empty.update_column(:balance, nil)
+    @statement = InvestmentStatement.new(@family, user: @user)
+    assert_includes @statement.investment_accounts, empty, "the premise: the statement reads the account with no balance"
+
+    kpis = registry.sections.find { |s| s[:key] == "kpis" }[:locals][:kpis]
+
+    assert_equal before, kpis[:value]
+  end
+
+  # Created in reverse name order, so the cards come back by name only if the
+  # query asks for it.
+  test "the accounts section lists the cards in name order" do
+    zeta = @family.accounts.create!(name: "Zeta brokerage", balance: 100, currency: "USD", accountable: Investment.new, owner: @user)
+    alpha = @family.accounts.create!(name: "Alpha brokerage", balance: 100, currency: "USD", accountable: Investment.new, owner: @user)
+    @statement = InvestmentStatement.new(@family, user: @user)
+
+    cards = registry.sections.find { |s| s[:key] == "accounts" }[:locals][:accounts]
+
+    assert_includes cards, zeta
+    assert_operator cards.index(alpha), :<, cards.index(zeta)
+    assert_equal @statement.investment_accounts.to_a.sort_by(&:id), cards.sort_by(&:id),
+      "the cards must be exactly the statement's investment accounts"
+  end
+
+  # The cards are the statement's own records, so the associations their
+  # logos read have to be preloaded onto those records, not left to load per
+  # card.
+  test "the account cards come with everything their logos read preloaded" do
+    logoed = accounts(:investment)
+    logoed.logo.attach(io: StringIO.new("logo"), filename: "logo.png", content_type: "image/png")
+    provider = LunchflowAccount.create!(lunchflow_item: lunchflow_items(:one), account_id: "lf_registry_logo",
+                                        name: logoed.name, currency: "USD")
+    AccountProvider.create!(account: logoed, provider: provider)
+    @statement = InvestmentStatement.new(@family, user: @user)
+
+    cards = registry.sections.find { |s| s[:key] == "accounts" }[:locals][:accounts]
+
+    assert_not_empty cards
+    cards.each do |account|
+      %i[logo_attachment accountable plaid_account simplefin_account account_providers].each do |name|
+        assert account.association(name).loaded?, "#{name} is not preloaded on #{account.name}"
+      end
+    end
+    card = cards.find { |account| account.id == logoed.id }
+    assert card.logo_attachment.association(:blob).loaded?, "the logo's blob is not preloaded"
+    assert_not_empty card.account_providers
+    card.account_providers.each do |link|
+      assert link.association(:provider).loaded?, "the provider link's provider is not preloaded"
+    end
+  end
+
+  test "the account cards ignore case when ordering by name" do
+    lower = @family.accounts.create!(name: "alpha brokerage", balance: 100, currency: "USD", accountable: Investment.new, owner: @user)
+    upper = @family.accounts.create!(name: "Beta brokerage", balance: 100, currency: "USD", accountable: Investment.new, owner: @user)
+    @statement = InvestmentStatement.new(@family, user: @user)
+
+    cards = registry.sections.find { |s| s[:key] == "accounts" }[:locals][:accounts]
+
+    assert_operator cards.index(lower), :<, cards.index(upper)
+  end
+
+  # The statement's query has no order of its own, so the tiebreak must not
+  # lean on whatever order its rows arrive in: feed them in descending id.
+  test "account cards with the same name are ordered by id whatever order the statement returns" do
+    same = %w[b d f].map do |digit|
+      @family.accounts.create!(id: "#{digit * 8}-0000-4000-8000-000000000000", name: "Same brokerage", balance: 100,
+                               currency: "USD", accountable: Investment.new, owner: @user)
+    end
+    @statement.stubs(:investment_accounts).returns(@family.accounts.where(id: same.map(&:id)).order(id: :desc))
+
+    cards = registry.sections.find { |s| s[:key] == "accounts" }[:locals][:accounts]
+
+    assert_equal same.map(&:id), cards.map(&:id)
+  end
+
+  test "orders sections by the user's saved order, appending anything it omits" do
+    @user.update_section_preferences("portfolio", order: %w[value_chart kpis])
+
+    assert_equal %w[value_chart kpis performance index_chart comparison drivers realized_gains income holdings accounts allocation data_quality retirement],
+                 registry.sections.map { |s| s[:key] }
+  end
+
+  test "a saved order that repeats a key renders that section once" do
+    @user.update_section_preferences("portfolio", order: %w[value_chart kpis value_chart])
+
+    keys = registry.sections.map { |s| s[:key] }
+
+    assert_equal keys.uniq, keys
+    assert_equal %w[value_chart kpis], keys.first(2)
+  end
+
+  test "ignores keys in the saved order that no longer exist" do
+    @user.update_section_preferences("portfolio", order: %w[gone value_chart])
+
+    assert_equal %w[value_chart kpis performance index_chart comparison drivers realized_gains income holdings accounts allocation data_quality retirement],
+                 registry.sections.map { |s| s[:key] }
+  end
+
+  test "appends extra sections after the built-ins" do
+    stub = {
+      key: "stub",
+      title: "portfolios.sections.kpis",
+      partial: "portfolios/kpi_row",
+      locals: { statement: @statement, period: @period, as_of: Date.current },
+      visible: true,
+      collapsible: true
+    }
+
+    sections = registry(extra_sections: [ stub ]).sections
+
+    assert_equal "stub", sections.last[:key]
+    assert_equal 14, sections.size
+  end
+
+  # A family whose investment accounts hold nothing has no rows to list, so
+  # the section stays out rather than drawing an empty table.
+  test "the holdings section is visible only when the family holds a security" do
+    assert registry.sections.find { |s| s[:key] == "holdings" }[:visible]
+
+    Holding.where(account: @statement.investment_accounts).delete_all
+    @statement = InvestmentStatement.new(@family, user: @user)
+    sections = registry.sections
+
+    assert_not sections.find { |s| s[:key] == "holdings" }[:visible]
+    assert sections.find { |s| s[:key] == "accounts" }[:visible], "the accounts still list with nothing held"
+  end
+
+  # The statement falls back on its own for an unknown sort, so the view must
+  # be told what it fell back to, or no header shows the sort it sees.
+  test "passes the effective sort and direction to the holdings locals" do
+    holdings = Portfolio::SectionRegistry.new(
+      statement: @statement, period: @period, as_of: @as_of, user: @user, sort: "unsupported", dir: "asc"
+    ).sections.find { |s| s[:key] == "holdings" }
+
+    assert_equal [ "value", "asc" ], [ holdings[:locals][:sort], holdings[:locals][:dir] ]
+    values = holdings[:locals][:rows].map { |row| row.amount.amount }
+    assert_equal values.sort, values, "the rows are in the order the locals name"
+  end
+
+  test "passes the sort and direction through to the holdings locals" do
+    # Ticker order and name order disagree for this one: it sorts last by
+    # ticker and first by name, so a name sort that secretly ordered by
+    # ticker would put it in the wrong place.
+    zebra = Security.create!(ticker: "ZZZA", name: "Aardvark Holdings")
+    Holding.create!(
+      account: accounts(:investment), security: zebra, date: Date.current,
+      qty: 1, price: 10, amount: 10, currency: "USD", cost_basis: 8, cost_basis_locked: true
+    )
+
+    holdings = Portfolio::SectionRegistry.new(
+      statement: @statement, period: @period, as_of: @as_of, user: @user, sort: "name", dir: "asc"
+    ).sections.find { |s| s[:key] == "holdings" }
+
+    assert_equal "name", holdings[:locals][:sort]
+    assert_equal "asc", holdings[:locals][:dir]
+    rows = holdings[:locals][:rows]
+    names = rows.map { |row| row.name.downcase }
+    assert_equal names.sort, names, "sort: \"name\" must order by security name, not ticker"
+    assert_equal "ZZZA", rows.first.ticker, "the name sort must put Aardvark first despite its ticker"
   end
 
   # R7 reports fees as a POSITIVE magnitude that REDUCES the change, and R12's
@@ -258,6 +502,7 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
 
       model = Portfolio::Drivers.allocate
       model.stubs(:unexplained).returns(residual)
+      model.stubs(:daily_returns).returns(stub(currency: @family.currency))
 
       assert_equal model.reconciles?, registry.sections.find { |s| s[:key] == "drivers" }[:locals][:reconciles],
                    "the table and the model must agree at a residual of #{residual.to_s('F')}"
@@ -492,47 +737,10 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
     assert_equal names.sort, names, "sort: \"name\" must order by security name, not ticker"
     assert_equal "ZZZA", rows.first.ticker, "the name sort must put Aardvark first despite its ticker"
     assert sections["data_quality"][:locals].key?(:issues)
-    assert_equal %i[value day_change unrealized period_return period_return_unconvertible net_contributions income], sections["kpis"][:locals][:kpis].keys
+    assert_equal %i[value value_unconvertible day_change day_change_coverage unrealized unrealized_missing_cost_basis
+                    unrealized_unconvertible period_return period_return_unconvertible period_return_unpriced
+                    net_contributions income], sections["kpis"][:locals][:kpis].keys
     assert_kind_of Series, sections["value_chart"][:locals][:series]
-  end
-
-  test "orders sections by the user's saved order, appending anything it omits" do
-    @user.update_section_preferences("portfolio", order: %w[value_chart kpis])
-
-    assert_equal %w[value_chart kpis performance index_chart comparison drivers realized_gains income holdings accounts allocation data_quality retirement],
-                 registry.sections.map { |s| s[:key] }
-  end
-
-  test "a saved order that repeats a key renders that section once" do
-    @user.update_section_preferences("portfolio", order: %w[value_chart kpis value_chart])
-
-    keys = registry.sections.map { |s| s[:key] }
-
-    assert_equal keys.uniq, keys
-    assert_equal %w[value_chart kpis], keys.first(2)
-  end
-
-  test "ignores keys in the saved order that no longer exist" do
-    @user.update_section_preferences("portfolio", order: %w[gone value_chart])
-
-    assert_equal %w[value_chart kpis performance index_chart comparison drivers realized_gains income holdings accounts allocation data_quality retirement],
-                 registry.sections.map { |s| s[:key] }
-  end
-
-  test "appends extra sections after the built-ins" do
-    stub = {
-      key: "stub",
-      title: "portfolios.sections.kpis",
-      partial: "portfolios/kpi_row",
-      locals: { statement: @statement, period: @period, as_of: Date.current },
-      visible: true,
-      collapsible: true
-    }
-
-    sections = registry(extra_sections: [ stub ]).sections
-
-    assert_equal "stub", sections.last[:key]
-    assert_equal 14, sections.size
   end
 
   test "a saved order can place an extra section among the built-ins" do
@@ -588,106 +796,22 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
       "the accounts section's queries grew with the number of linked accounts"
   end
 
-  test "the accounts section is visible only when the family has investment accounts" do
-    assert registry.sections.find { |s| s[:key] == "accounts" }[:visible]
-
-    empty_statement = InvestmentStatement.new(families(:empty), user: nil)
-    empty = Portfolio::SectionRegistry.new(statement: empty_statement, period: @period, as_of: @as_of, user: @user).sections
-    assert_not empty.find { |s| s[:key] == "accounts" }[:visible]
-  end
-
-  # Created in reverse name order, so the cards come back by name only if the
-  # query asks for it.
-  test "the accounts section lists the cards in name order" do
-    zeta = @family.accounts.create!(name: "Zeta brokerage", balance: 100, currency: "USD", accountable: Investment.new, owner: @user)
-    alpha = @family.accounts.create!(name: "Alpha brokerage", balance: 100, currency: "USD", accountable: Investment.new, owner: @user)
-    @statement = InvestmentStatement.new(@family, user: @user)
-
-    cards = registry.sections.find { |s| s[:key] == "accounts" }[:locals][:accounts]
-
-    assert_includes cards, zeta
-    assert_operator cards.index(alpha), :<, cards.index(zeta)
-    assert_equal @statement.investment_accounts.to_a.sort_by(&:id), cards.sort_by(&:id),
-      "the cards must be exactly the statement's investment accounts"
-  end
-
-  # The statement's query has no order of its own, so the tiebreak must not
-  # lean on whatever order its rows arrive in: feed them in descending id.
-  test "account cards with the same name are ordered by id whatever order the statement returns" do
-    same = %w[b d f].map do |digit|
-      @family.accounts.create!(id: "#{digit * 8}-0000-4000-8000-000000000000", name: "Same brokerage", balance: 100,
-                               currency: "USD", accountable: Investment.new, owner: @user)
-    end
-    @statement.stubs(:investment_accounts).returns(@family.accounts.where(id: same.map(&:id)).order(id: :desc))
-
-    cards = registry.sections.find { |s| s[:key] == "accounts" }[:locals][:accounts]
-
-    assert_equal same.map(&:id), cards.map(&:id)
-  end
-
-  # The statement falls back on its own for an unknown sort, so the view must
-  # be told what it fell back to, or no header shows the sort it sees.
-  test "passes the effective sort and direction to the holdings locals" do
-    holdings = Portfolio::SectionRegistry.new(
-      statement: @statement, period: @period, as_of: @as_of, user: @user, sort: "unsupported", dir: "asc"
-    ).sections.find { |s| s[:key] == "holdings" }
-
-    assert_equal [ "value", "asc" ], [ holdings[:locals][:sort], holdings[:locals][:dir] ]
-    values = holdings[:locals][:rows].map { |row| row.amount.amount }
-    assert_equal values.sort, values, "the rows are in the order the locals name"
-  end
-
-  # The cards are the statement's own records, so the associations their
-  # logos read have to be preloaded onto those records, not left to load per
-  # card.
-  test "the account cards come with everything their logos read preloaded" do
-    logoed = accounts(:investment)
-    logoed.logo.attach(io: StringIO.new("logo"), filename: "logo.png", content_type: "image/png")
-    provider = LunchflowAccount.create!(lunchflow_item: lunchflow_items(:one), account_id: "lf_registry_logo",
-                                        name: logoed.name, currency: "USD")
-    AccountProvider.create!(account: logoed, provider: provider)
-    @statement = InvestmentStatement.new(@family, user: @user)
-
-    cards = registry.sections.find { |s| s[:key] == "accounts" }[:locals][:accounts]
-
-    assert_not_empty cards
-    cards.each do |account|
-      %i[logo_attachment accountable plaid_account simplefin_account account_providers].each do |name|
-        assert account.association(name).loaded?, "#{name} is not preloaded on #{account.name}"
-      end
-    end
-    card = cards.find { |account| account.id == logoed.id }
-    assert card.logo_attachment.association(:blob).loaded?, "the logo's blob is not preloaded"
-    assert_not_empty card.account_providers
-    card.account_providers.each do |link|
-      assert link.association(:provider).loaded?, "the provider link's provider is not preloaded"
-    end
-  end
-
-  test "the account cards ignore case when ordering by name" do
-    lower = @family.accounts.create!(name: "alpha brokerage", balance: 100, currency: "USD", accountable: Investment.new, owner: @user)
-    upper = @family.accounts.create!(name: "Beta brokerage", balance: 100, currency: "USD", accountable: Investment.new, owner: @user)
-    @statement = InvestmentStatement.new(@family, user: @user)
-
-    cards = registry.sections.find { |s| s[:key] == "accounts" }[:locals][:accounts]
-
-    assert_operator cards.index(lower), :<, cards.index(upper)
-  end
-
-  # A family whose investment accounts hold nothing has no rows to list, so
-  # the section stays out rather than drawing an empty table.
-  test "the holdings section is visible only when the family holds a security" do
-    assert registry.sections.find { |s| s[:key] == "holdings" }[:visible]
-
-    Holding.where(account: @statement.investment_accounts).delete_all
-    @statement = InvestmentStatement.new(@family, user: @user)
-    sections = registry.sections
-
-    assert_not sections.find { |s| s[:key] == "holdings" }[:visible]
-    assert sections.find { |s| s[:key] == "accounts" }[:visible], "the accounts still list with nothing held"
-  end
-
   private
+    def stub_section
+      { key: "stub", title: "portfolios.sections.accounts", partial: "portfolios/accounts",
+        locals: {}, visible: true, collapsible: true }
+    end
+
+    def registry(extra_sections: [], period: @period)
+      Portfolio::SectionRegistry.new(
+        statement: @statement,
+        period: period,
+        as_of: @as_of,
+        user: @user,
+        extra_sections: extra_sections
+      )
+    end
+
     def link_investment_account(index)
       account = @family.accounts.create!(name: "Linked brokerage #{index}", balance: 1_000, currency: "USD",
                                          accountable: Investment.new, owner: @user)
@@ -763,21 +887,5 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
       Portfolio::SectionRegistry.new(
         statement: statement, period: @period, as_of: Date.current, user: @user
       ).send(:comparison_accounts).map(&:id)
-    end
-
-    def registry(extra_sections: [])
-      @as_of = Date.current
-      Portfolio::SectionRegistry.new(
-        statement: @statement,
-        period: @period,
-        as_of: @as_of,
-        user: @user,
-        extra_sections: extra_sections
-      )
-    end
-
-    def stub_section
-      { key: "stub", title: "portfolios.sections.accounts", partial: "portfolios/accounts",
-        locals: {}, visible: true, collapsible: true }
     end
 end
