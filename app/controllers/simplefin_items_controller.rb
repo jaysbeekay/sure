@@ -217,14 +217,18 @@ class SimplefinItemsController < ApplicationController
       }
     }
 
-    # Detect stale accounts: linked in DB but no longer in upstream SimpleFin API
-    @stale_simplefin_accounts = detect_stale_simplefin_accounts
+    # Detect stale accounts: linked in DB but no longer in upstream SimpleFin API.
+    # Only those the user may act on are offered, since complete_account_setup
+    # refuses delete and move on the rest.
+    @stale_simplefin_accounts = detect_stale_simplefin_accounts.select { |sfa| stale_account_actionable?(sfa) }
     if @stale_simplefin_accounts.any?
       # Build list of target accounts for "move transactions to" dropdown
       # Only show accounts from this SimpleFin connection (excluding stale ones)
+      # that the user can write, since complete_account_setup refuses the rest.
       stale_account_ids = @stale_simplefin_accounts.map { |sfa| sfa.current_account&.id }.compact
       @target_accounts = @simplefin_item.accounts
         .reject { |acct| stale_account_ids.include?(acct.id) }
+        .select { |acct| writable_account_ids.include?(acct.id) }
         .sort_by(&:name)
     end
   end
@@ -354,6 +358,7 @@ class SimplefinItemsController < ApplicationController
 
   def select_existing_account
     @account = Current.family.accounts.find(params[:account_id])
+    return unless require_linkable_account!(@account)
 
     # Allow explicit relinking by listing all available SimpleFIN accounts for the family.
     # The UI will surface the current mapping (if any), and the action will move the link.
@@ -368,7 +373,8 @@ class SimplefinItemsController < ApplicationController
       # - Show SFAs that are still legacy-linked (`sfa.account.present?`) => candidates to move.
       # - Show SFAs that are fully unlinked (no legacy account and no account_provider) => candidates to link.
       # - Hide SFAs that are linked via AccountProvider but no longer legacy-linked => already relinked.
-      .select { |sfa| sfa.account.present? || sfa.account_provider.nil? }
+      # - Never offer (or name) a link held by an account the user cannot write.
+      .select { |sfa| (sfa.account.present? || sfa.account_provider.nil?) && relinkable_by_current_user?(sfa) }
       .sort_by { |sfa| sfa.updated_at || sfa.created_at }
       .reverse
 
@@ -378,6 +384,8 @@ class SimplefinItemsController < ApplicationController
 
   def link_existing_account
     @account = Current.family.accounts.find(params[:account_id])
+    return unless require_linkable_account!(@account)
+
     simplefin_account = SimplefinAccount.find(params[:simplefin_account_id])
 
     # Cross-provider guard: we only support swapping SimpleFIN-to-SimpleFIN links
@@ -408,11 +416,14 @@ class SimplefinItemsController < ApplicationController
       return
     end
 
-    # Relink behavior: detach any legacy link and point provider link at the chosen account
-    orphaned_account = nil
-    Account.transaction do
-      simplefin_account.lock!
+    # The relink below clears the legacy FK on the account holding it, moves
+    # the AccountProvider off its account and may queue that account for deletion.
+    return unless require_relinkable_provider_account!(simplefin_account, @account)
 
+    orphaned_account = nil
+
+    # Relink behavior: detach any legacy link and point provider link at the chosen account
+    relinked = relinking(simplefin_account, @account) do
       # Detach @account's EXISTING SimpleFIN link (if any) before attaching the
       # new one. This is the fraud-replacement path: user is swapping from
       # sfa_old (dead card) to sfa_new (replacement). Without this, @account
@@ -449,7 +460,7 @@ class SimplefinItemsController < ApplicationController
             # consolidation we want the duplicate to disappear from the UI.
             # Use the app's standard deletion path (async) so the "pending_deletion" state
             # remains truthful in the UI.
-            orphaned_account = previous_account if previous_account.may_mark_for_deletion?
+            orphaned_account = previous_account if previous_account.may_mark_for_deletion? && deletable_by_current_user?(previous_account)
           else
             Rails.logger.info("Skipped disabling account ##{previous_account.id} after relink because it still has active provider links")
           end
@@ -458,6 +469,7 @@ class SimplefinItemsController < ApplicationController
         end
       end
     end
+    return unless relinked
 
     # Queue the orphan for deletion only after the relink commits. destroy_later
     # pushes DestroyJob only once every open transaction commits, so called in
@@ -577,6 +589,14 @@ class SimplefinItemsController < ApplicationController
         .select { |sfa| sfa.current_account.present? && !upstream_ids.include?(sfa.account_id) }
     end
 
+    # Both stale actions destroy the account the SimpleFIN account names, which
+    # AccountPolicy#destroy? reserves for its owner, and destroying the
+    # SimpleFIN account unlinks every account holding it, so each of those
+    # needs write access as for a relink. A move's target is checked on its own.
+    def stale_account_actionable?(simplefin_account)
+      deletable_by_current_user?(simplefin_account.current_account) && relinkable_by_current_user?(simplefin_account)
+    end
+
     # Process user-selected actions for stale accounts
     def process_stale_account_actions(stale_actions)
       results = { deleted: 0, moved: 0, skipped: 0, errors: [] }
@@ -591,6 +611,11 @@ class SimplefinItemsController < ApplicationController
 
         account = sfa.current_account
         next unless account
+
+        unless stale_account_actionable?(sfa)
+          results[:errors] << { account: account.name, action: action }
+          next
+        end
 
         case action
         when "delete"
@@ -629,7 +654,7 @@ class SimplefinItemsController < ApplicationController
 
     def handle_stale_account_move(simplefin_account, source_account, target_account_id)
       target_account = @simplefin_item.accounts.find { |acct| acct.id.to_s == target_account_id.to_s }
-      return false unless target_account
+      return false unless target_account && writable_account_ids.include?(target_account.id)
 
       ActiveRecord::Base.transaction do
         # Handle transfers that would become invalid after moving entries.
