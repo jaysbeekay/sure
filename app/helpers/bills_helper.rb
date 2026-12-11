@@ -465,6 +465,10 @@ module BillsHelper
 
     # Guarded: the review queue can hold an allocation whose entry has been
     # nullified out from under it, so neither figure is guaranteed.
+    # The matcher scores a charge another bill part-holds on what is left of
+    # it, and records that amount.
+    actual = BigDecimal(signals[:amount_basis].to_s) if signals[:amount_basis].present?
+
     if signals[:amount] && expected.present? && actual.present?
       difference = (actual - expected).abs
 

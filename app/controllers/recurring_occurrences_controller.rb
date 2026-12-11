@@ -159,6 +159,10 @@ class RecurringOccurrencesController < ApplicationController
       end
 
       entries = (identity_scope.to_a + reference_candidates(series, eligible)).uniq(&:id)
+      # Ranks against every bill's allocations, hidden ones included, as the
+      # matcher and the Allocator's capacity guard do, so a ranked charge is
+      # never one that linking would refuse.
+      matcher.preload_availability(entries, [ @occurrence ])
       scored = entries.filter_map do |entry|
         explanation = matcher.explain(@occurrence, entry)
         [ entry, explanation ] if explanation

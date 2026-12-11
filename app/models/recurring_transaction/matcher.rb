@@ -147,6 +147,16 @@ class RecurringTransaction
     # Read-only, so it is safe on a GET.
     Explanation = Data.define(:confidence, :signals)
 
+    # Reads, in two queries, how much of each entry is still free for the
+    # occurrences (see #available_for), so a caller explaining many entries
+    # does not query once per entry. Replaces anything read before.
+    def preload_availability(entries, occurrences)
+      @remaining_by_entry = {}
+      @own_holds = {}
+      @availability_loaded = []
+      load_availability(entries, occurrences)
+    end
+
     def explain(occurrence, entry)
       series = occurrence.recurring_transaction
       return nil unless identity_matches?(series, entry)
@@ -449,7 +459,10 @@ class RecurringTransaction
         occurrences_by_series = occurrences.group_by(&:recurring_transaction_id)
         earliest_due = occurrences_by_series.transform_values { |list| list.map(&:effective_due_on).min }
 
-        candidates = entries_for(occurrences, include_closed_window).flat_map do |entry|
+        entries = entries_for(occurrences, include_closed_window)
+        preload_availability(entries, occurrences)
+
+        candidates = entries.flat_map do |entry|
           next [] if allocated_entry_ids.include?(entry.id)
 
           occurrences_by_series.flat_map do |series_id, series_occurrences|
@@ -808,7 +821,12 @@ class RecurringTransaction
         # name or merchant give no signal.
         signals[identity_key] = identity_weight unless reference_only
 
-        signals[:amount] = amount_score(series, expected, entry.amount.abs)
+        # A reference payment is the bill's own and is recorded whole; any
+        # other charge competes only with what other bills have left of it.
+        actual = reference ? entry.amount.abs : available_for(occurrence, entry)
+        return [ BigDecimal("0"), signals ] unless actual.positive?
+
+        signals[:amount] = amount_score(series, expected, actual)
         if signals[:amount].nil?
           # Outside tolerance kills a candidate, unless the reference vouches
           # for it: then the amount is only a fact about this payment (shown as
@@ -829,8 +847,48 @@ class RecurringTransaction
           # Only the configured reference is stored, never the note it was found in.
           signals[:reference] = reference
         end
+        # Scored on less than the whole charge: record what, so the reason
+        # shown for the match measures the same amount.
+        signals[:amount_basis] = actual.to_s("F") if actual != entry.amount.abs
 
         [ total.round(4), signals ]
+      end
+
+      # What the entry still has for this occurrence: what the Allocator's
+      # capacity guard would leave of it for another bill, plus what this
+      # occurrence already holds of it.
+      def available_for(occurrence, entry)
+        load_availability([ entry ], [ occurrence ]) unless availability_loaded.any? { |entry_ids, occurrence_ids| entry_ids.include?(entry.id) && occurrence_ids.include?(occurrence.id) }
+
+        held = remaining_by_entry.fetch(entry.id, entry.amount.abs) + own_holds.fetch([ occurrence.id, entry.id ], 0)
+        # A charge that shrank after it was linked has no more than its amount.
+        [ held, entry.amount.abs ].min
+      end
+
+      def load_availability(entries, occurrences)
+        entry_ids = entries.map(&:id)
+        occurrence_ids = occurrences.map(&:id)
+
+        remaining_by_entry.merge!(Allocator.remaining_by_entry(entries))
+        own_holds.merge!(
+          RecurringAllocation.where(entry_id: entry_ids, recurring_occurrence_id: occurrence_ids)
+                             .group(:recurring_occurrence_id, :entry_id)
+                             .sum(Arel.sql("COALESCE(source_amount, allocated_amount)"))
+        )
+        availability_loaded << [ entry_ids.to_set, occurrence_ids.to_set ]
+      end
+
+      def remaining_by_entry
+        @remaining_by_entry ||= {}
+      end
+
+      def own_holds
+        @own_holds ||= {}
+      end
+
+      # The [entry ids, occurrence ids] batches read so far.
+      def availability_loaded
+        @availability_loaded ||= []
       end
 
       # The series' configured bank reference when the entry's note carries it,
