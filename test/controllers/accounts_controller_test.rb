@@ -1562,7 +1562,7 @@ class AccountsControllerTest < ActionDispatch::IntegrationTest
     # With a cycle the limit sits in the hero beside the statement, not in a card of its own
     assert_select "h4", text: I18n.t("credit_cards.tabs.overview.credit_limit"), count: 0
     assert_select "[data-testid='credit-card-hero'] [data-testid='credit-limit-use']", count: 1 do
-      assert_select "[role=progressbar][aria-label=?]", I18n.t("credit_cards.tabs.overview.utilization", percent: "8.9%")
+      assert_select ".privacy-sensitive [role=progressbar][aria-label=?]", I18n.t("credit_cards.tabs.overview.utilization", percent: "8.9%")
       assert_select "p", text: I18n.t("credit_cards.tabs.overview.credit_left", amount: "$5,466.90")
       assert_select "p", text: I18n.t("credit_cards.tabs.overview.of_limit", limit: "$6,000.00")
     end

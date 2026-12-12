@@ -98,7 +98,9 @@
 
         <% if utilization %>
           <div class="flex items-center gap-3" data-testid="credit-limit-use">
-            <%= render DS::ProgressRing.new(percent: utilization.round, tone: :neutral, label: t(".utilization", percent: number_to_percentage(utilization, precision: 1, strip_insignificant_zeros: true))) %>
+            <div class="privacy-sensitive" data-testid="credit-limit-ring">
+              <%= render DS::ProgressRing.new(percent: utilization.round, tone: :neutral, label: t(".utilization", percent: number_to_percentage(utilization, precision: 1, strip_insignificant_zeros: true))) %>
+            </div>
             <div class="text-sm">
               <p class="font-medium text-primary privacy-sensitive"><%= t(".credit_left", amount: format_money(card.credit_left_money)) %></p>
               <p class="text-secondary privacy-sensitive"><%= t(".of_limit", limit: format_money(card.credit_limit_money)) %></p>
