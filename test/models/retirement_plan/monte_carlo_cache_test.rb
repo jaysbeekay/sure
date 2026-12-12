@@ -6,7 +6,7 @@ class RetirementPlan::MonteCarloCacheTest < ActiveSupport::TestCase
     RetirementPlan.where(user: @user).delete_all
     Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
     @plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
-    @plan.streams.create!(kind: "expense", name: "Living", annual_amount: 12_000, source: "manual")
+    @plan.streams.create!(kind: "expense", name: "Living", annual_amount: 30_000, source: "manual")
     @as_of = Date.new(2026, 11, 23)
   end
 
@@ -63,6 +63,18 @@ class RetirementPlan::MonteCarloCacheTest < ActiveSupport::TestCase
       change.call
       assert_not_equal before, key, "changing #{what} must change the key"
     end
+  end
+
+  # Spending that stops in 2040 leaves no simulation retiring in the end-age
+  # year 2070, so the funded assets must reach the key some other way.
+  test "the key changes with the funded assets when the spending stops before the end age" do
+    @plan.streams.delete_all
+    @plan.streams.create!(kind: "expense", name: "Living", annual_amount: 30_000, end_year: 2040, source: "manual")
+    before = key
+
+    RetirementPlan.any_instance.stubs(:funding_total).returns(BigDecimal("98765"))
+
+    assert_not_equal before, key
   end
 
   # A stream left out for want of a rate is part of the inputs: when the rate
