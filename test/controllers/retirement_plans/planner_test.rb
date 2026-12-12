@@ -29,7 +29,8 @@ class RetirementPlans::PlannerTest < ActionDispatch::IntegrationTest
   end
 
   test "a retirement after the end age leaves no years to plan, and the page says so" do
-    RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 60, retirement_date: Date.new(2045, 1, 1))
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 60, retirement_date: Date.new(2045, 1, 1))
+    plan.streams.create!(kind: "expense", name: "Living", annual_amount: 1_000, source: "manual")
 
     get retirement_plan_url
 
@@ -39,7 +40,8 @@ class RetirementPlans::PlannerTest < ActionDispatch::IntegrationTest
   end
 
   test "a traditional plan shows a row for every year to the end age, and whether the money lasts" do
-    RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
+    plan.streams.create!(kind: "expense", name: "Living", annual_amount: 1_000, source: "manual")
 
     get retirement_plan_url
 
@@ -51,7 +53,8 @@ class RetirementPlans::PlannerTest < ActionDispatch::IntegrationTest
   end
 
   test "the planner chart has an id, which the chart's tooltip selects it by" do
-    RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
+    plan.streams.create!(kind: "expense", name: "Living", annual_amount: 1_000, source: "manual")
 
     get retirement_plan_url
 
@@ -75,7 +78,8 @@ class RetirementPlans::PlannerTest < ActionDispatch::IntegrationTest
 
   test "a FIRE plan shows the earliest year on expected returns" do
     IncomeStatement.any_instance.stubs(:median_expense).returns(BigDecimal("0"))
-    RetirementPlan.create!(user: @user, birth_year: 1980, mode: "fire")
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, mode: "fire")
+    plan.streams.create!(kind: "expense", name: "Living", annual_amount: 1, source: "manual")
 
     get retirement_plan_url
 
