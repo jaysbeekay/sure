@@ -12,6 +12,7 @@ class RetirementPlans::MonteCarloTest < ActionDispatch::IntegrationTest
     Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
     @plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1),
                                    success_target: BigDecimal("0.9"))
+    @plan.streams.create!(kind: "expense", name: "Living", annual_amount: 12_000, source: "manual")
   end
 
   def result(success_rate: 0.93, confident_year: 2041, savings_rate: BigDecimal("0.2"))
