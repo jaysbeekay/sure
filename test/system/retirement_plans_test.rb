@@ -85,7 +85,8 @@ class RetirementPlansTest < ApplicationSystemTestCase
 
   test "a user adds a pension from its own modal" do
     plan = RetirementPlan.create!(user: @user, birth_year: 1985, retirement_date: Date.new(2045, 1, 1), streams_seeded_on: Date.current)
-    plan.streams.create!(kind: "expense", name: "Living", annual_amount: 12_000, source: "manual")
+    # Spending to fund, without which the plan has no Monte Carlo run.
+    plan.streams.create!(kind: "expense", name: "Living costs", annual_amount: 30_000)
     visit retirement_plan_path
     # The Monte Carlo section is a lazy frame: it loads once scrolled into view.
     scroll_to find("#retirement-plan-monte-carlo-frame")

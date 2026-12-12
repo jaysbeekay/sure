@@ -12,7 +12,7 @@ class RetirementPlans::MonteCarloTest < ActionDispatch::IntegrationTest
     Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
     @plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1),
                                    success_target: BigDecimal("0.9"))
-    @plan.streams.create!(kind: "expense", name: "Living", annual_amount: 12_000, source: "manual")
+    @plan.streams.create!(kind: "expense", name: "Living", annual_amount: 30_000, source: "manual")
   end
 
   def result(success_rate: 0.93, confident_year: 2041, savings_rate: BigDecimal("0.2"))
@@ -92,6 +92,37 @@ class RetirementPlans::MonteCarloTest < ActionDispatch::IntegrationTest
 
     get monte_carlo_retirement_plan_url
     assert_select "[data-monte-carlo-unavailable]"
+  end
+
+  # Every path of a plan with nothing to spend would last, so there is no run
+  # to report rather than full success.
+  test "a plan with no retirement spending has no section, and its frame says so" do
+    @plan.streams.delete_all
+
+    get retirement_plan_url
+    assert_select "#retirement-plan-monte-carlo-frame", count: 0
+
+    get monte_carlo_retirement_plan_url
+    assert_select "[data-monte-carlo-unavailable]"
+    assert_select "[data-success-rate]", count: 0
+  end
+
+  # A retirement date already past retires the plan this year. Rent that
+  # stopped last year and a one-off paid the year before are behind it, so
+  # the page asks for spending and there is no run to report.
+  test "a past retirement date with spending only behind it has no section, and its frame says so" do
+    @plan.update!(retirement_date: Date.new(2020, 1, 1))
+    @plan.streams.delete_all
+    @plan.streams.create!(kind: "expense", name: "Rent", annual_amount: 10_000, end_year: Date.current.year - 1, source: "manual")
+    @plan.streams.create!(kind: "one_off", name: "Roof", annual_amount: 5_000, start_year: Date.current.year - 2, source: "manual")
+
+    get retirement_plan_url
+    assert_select "[data-planner-needs='retirement_spending']"
+    assert_select "#retirement-plan-monte-carlo-frame", count: 0
+
+    get monte_carlo_retirement_plan_url
+    assert_select "[data-monte-carlo-unavailable]"
+    assert_select "[data-success-rate]", count: 0
   end
 
   test "savings steps that clamp to the same rate show as one heatmap column" do
