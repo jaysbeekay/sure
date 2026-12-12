@@ -456,7 +456,7 @@ class CreditCard < ApplicationRecord
       earlier_due = payment_due_date_for(earlier_close)
       return :residual if earlier == false && (earlier_due.nil? || earlier_due < as_of)
       # An older statement still open after the last close counts the same way.
-      return :residual if open_earlier_closes(last_close).any? { |close, due| due < as_of && statement_paid_by_due_date?(scoped, close, as_of) == false }
+      return :residual if open_earlier_closes(last_close, scoped, as_of).any? { |close, due| due < as_of && statement_paid_by_due_date?(scoped, close, as_of) == false }
 
       paid ? :grace : :accruing
     end
@@ -468,7 +468,7 @@ class CreditCard < ApplicationRecord
     # still owed on that statement, or nil.
     def earlier_unpaid_bill(last_close, as_of)
       scoped = account.entries.excluding_pending.excluding_split_parents
-      open_earlier_closes(last_close).each do |earlier_close, due|
+      open_earlier_closes(last_close, scoped, as_of).each do |earlier_close, due|
         balance = closed_balance(earlier_close, scoped.where(date: ..earlier_close))
         next if balance.nil? || !balance.positive?
 
@@ -483,17 +483,35 @@ class CreditCard < ApplicationRecord
 
     # The closes before `last_close` whose due date falls on or after it,
     # oldest first, with those due dates. A 60-day offset can leave two open.
-    def open_earlier_closes(last_close)
+    # A statement due after the close that followed it stays open past later
+    # closes until payments since its close, up to `as_of`, cover it; one due
+    # before that close rolled into the next statement.
+    def open_earlier_closes(last_close, scoped, as_of)
       open = []
       close = last_close
       loop do
+        following = close
         close = previous_statement_close_date(as_of: close)
         due = payment_due_date_for(close)
-        break if due.nil? || due < last_close
+        break if due.nil?
+        break if due < last_close && (due < following || statement_covered?(scoped, close, as_of) != false)
 
         open.unshift([ close, due ])
       end
       open
+    end
+
+    # Whether payments after `close`, up to `as_of`, cover what was owed at
+    # it. nil when that cannot be read.
+    def statement_covered?(scoped, close, as_of)
+      balance = closed_balance(close, scoped.where(date: ..close))
+      return nil if balance.nil?
+      return true unless balance.positive?
+
+      credits = scoped.where(entryable_type: "Transaction", date: (close + 1)..as_of).where("amount < 0")
+      return nil unless all_in_currency?(credits, account.currency)
+
+      credits.sum(:amount).abs >= balance.amount
     end
 
     # An entry up to `last_day` is dated after the newest balance record, so
