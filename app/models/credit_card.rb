@@ -151,9 +151,10 @@ class CreditCard < ApplicationRecord
   # is paid, the figure shows what the cycle is accruing, which is what it
   # costs if the payment misses that date.
   #
-  # nil without an APR, when an entry is in another currency, or when the
+  # nil without an APR, when an entry is in another currency, when the
   # balance records have not been built yet or end before an entry up to the
-  # cycle's last day.
+  # cycle's last day, or while a sync that rebuilds them from a day up to the
+  # cycle's last day is still to finish.
   def cycle_interest_money(last_close:, as_of: Date.current)
     return nil if apr.blank? || !statement_cycle_configured?
 
@@ -165,6 +166,7 @@ class CreditCard < ApplicationRecord
     scoped = account.entries.excluding_pending.excluding_split_parents
     return nil unless all_in_currency?(scoped.where(date: ..last_day), currency)
     return nil if balance_records_behind?(scoped, last_day)
+    return nil if balance_records_awaiting_sync?(last_day)
 
     grace = cycle_grace(scoped, last_close, last_day)
     return nil if grace.nil?
@@ -373,23 +375,54 @@ class CreditCard < ApplicationRecord
       paid = statement_paid_by_due_date?(scoped, last_close, as_of)
       return nil if paid.nil?
 
-      # Without a due day, the earlier statement is read at the close of its
-      # own cycle: a payment after that close pays the next statement.
-      earlier = statement_paid_by_due_date?(scoped, previous_statement_close_date(as_of: last_close), as_of, without_due_day: [ last_close, as_of ].min)
+      earlier = statement_paid_by_due_date?(scoped, previous_statement_close_date(as_of: last_close), as_of, cycle_end: last_close)
       return :residual if earlier == false
 
       paid ? :grace : :accruing
     end
 
     # An entry up to `last_day` is dated after the newest balance record, so
-    # the records do not yet include it. A sync still running means a saved
-    # change, a backdated one included, may not be in the records yet: its
-    # date can fall inside the dates they already cover.
+    # the records do not yet include it.
     def balance_records_behind?(scoped, last_day)
-      return true if account.syncing?
-
       latest = account.balances.where(currency: account.currency).maximum(:date)
       scoped.where(date: ..last_day).where("entries.date > ?", latest).exists?
+    end
+
+    # Saving an entry that changes balances queues a sync from its date, and
+    # until that sync finishes the records can be current to the latest date
+    # yet miss a backdated entry. A running sync counts until the stale sweep
+    # marks it stale (Sync::STALE_AFTER), and a pending one until then too
+    # unless it is cancelled. Neither counts once a sync queued after it has
+    # completed and rebuilt its days: a restart can leave one marked as
+    # running that will never finish.
+    #
+    # A manual account's balances are rebuilt forward from the window's start,
+    # so only a sync starting on or before `last_day`, or with no window (a
+    # full rebuild), changes the records the cycle reads, and a newer sync
+    # rebuilt an older one's days only when its window has no start or starts
+    # on or before the older one's. A linked account's are calculated back
+    # from the provider's balance on every sync, whatever the window, so any
+    # such sync changes them, any newer completed sync rebuilt them, and the
+    # figure is unknown for the length of each of its syncs.
+    def balance_records_awaiting_sync?(last_day)
+      syncs = account.syncs.where(status: "syncing").or(
+        account.syncs.where(status: "pending", cancel_requested_at: nil).where("syncs.created_at > ?", Sync::STALE_AFTER.ago)
+      )
+      covers = account.linked? ? "TRUE" : <<~SQL.squish
+        (done.window_start_date IS NULL
+          OR (syncs.window_start_date IS NOT NULL AND done.window_start_date <= syncs.window_start_date))
+      SQL
+      syncs = syncs.where(<<~SQL.squish)
+        NOT EXISTS (
+          SELECT 1 FROM syncs AS done
+          WHERE done.syncable_type = syncs.syncable_type AND done.syncable_id = syncs.syncable_id
+            AND done.status = 'completed' AND done.created_at > syncs.created_at
+            AND #{covers}
+        )
+      SQL
+      return syncs.exists? if account.linked?
+
+      syncs.where("syncs.window_start_date IS NULL OR syncs.window_start_date <= ?", last_day).exists?
     end
 
     def residual_interest?(last_close:, as_of:)
@@ -403,15 +436,17 @@ class CreditCard < ApplicationRecord
     # Whether the statement that closed on `close` was paid in full by its due
     # date, which is what grace on the next cycle's purchases turns on. Unlike
     # statement_settled?, a payment after the due date does not count. Without
-    # a due day, the payments up to `without_due_day` decide, `as_of` unless
-    # the caller caps it. nil when the closed balance is unknown.
-    def statement_paid_by_due_date?(scoped, close, as_of, without_due_day: as_of)
+    # a due day, the payments up to `as_of` decide, or up to `cycle_end` when
+    # the cycle after the statement has closed: a later payment goes to the
+    # statement that closed on `cycle_end`. nil when the closed balance is
+    # unknown.
+    def statement_paid_by_due_date?(scoped, close, as_of, cycle_end: nil)
       balance = balance_record_on_or_before(close, scoped.where(date: ..close))
       return nil if balance.nil?
       return true unless balance.positive?
 
       due = payment_due_date_for(close)
-      cutoff = due ? [ due, as_of ].min : without_due_day
+      cutoff = due ? [ due, as_of ].min : [ cycle_end, as_of ].compact.min
       credits = scoped.where(entryable_type: "Transaction", date: (close + 1)..cutoff).where("amount < 0")
       return nil unless all_in_currency?(credits, account.currency)
 
