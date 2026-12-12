@@ -112,6 +112,15 @@ module ApplicationHelper
     content_for(:header_description) { page_description }
   end
 
+  # Where the phone top bar's Back arrow leads when there is no in-app history
+  # to go back through: the nearest linked ancestor in the page's breadcrumb
+  # trail. Nil on the bottom-bar destinations themselves, which are top level.
+  def mobile_back_path(trail, top_level_paths:)
+    return if top_level_paths.any? { |path| current_page?(path) }
+
+    trail[0...-1].reverse_each.map(&:last).find { |path| path.present? && !current_page?(path) }
+  end
+
   def page_active?(path)
     current_page?(path) || (request.path.start_with?(path) && path != "/")
   end

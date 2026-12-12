@@ -55,6 +55,15 @@ end %>
       <% if intro_mode %>
       <% else %>
         <div class="flex items-center gap-1">
+          <% if (back_path = mobile_back_path(breadcrumbs, top_level_paths: mobile_nav_items.reject { |item| item[:desktop_only] }.pluck(:path))) %>
+            <%= render DS::Link.new(
+              variant: "icon",
+              icon: "arrow-left",
+              href: back_path,
+              aria: { label: t("layouts.application.back") },
+              data: { controller: "history-back", action: "click->history-back#back", turbo_action: "replace" }
+            ) %>
+          <% end %>
           <%= icon("panel-left", as_button: true, data: { action: "app-layout#openMobileSidebar"}) %>
           <%= render "layouts/shared/insights_button" %>
         </div>
