@@ -50,7 +50,6 @@ nb:
         annual_percentage_rate: "Effektiv rente"
         earlier_unpaid_after_due_date: "%{remaining} av den forrige kontoutskriften, forfalt %{date}, er fortsatt ubetalt og belastes rente med denne effektive renten."
         apr: "Effektiv rente"
-        balance_carried_label: "Overført saldo"
         balance_updates: "Saldooppdateringer"
         charges: "Kjøp"
         estimated_interest_label: "Estimert rente"

@@ -50,7 +50,6 @@ de:
         unpaid_after_payment: "%{remaining} dieser Abrechnung sind noch offen. Werden sie nicht bis zum Fälligkeitstag vollständig bezahlt, fallen darauf Zinsen zu diesem Jahreszins an."
         annual_percentage_rate: "Effektiver Jahreszins"
         apr: "Jahreszins"
-        balance_carried_label: "Übertragener Saldo"
         balance_updates: "Saldo-Aktualisierungen"
         charges: "Belastungen"
         estimated_interest_label: "Geschätzte Zinsen"
