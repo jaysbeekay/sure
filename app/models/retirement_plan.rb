@@ -124,14 +124,16 @@ class RetirementPlan < ApplicationRecord
 
   # --- The year-by-year planner ---------------------------------------------
 
-  # The year-by-year projection for a traditional plan, retiring in the year of
-  # the plan's date (or `retirement_year`, when given). Nil until the plan has
+  # The year-by-year projection for a traditional plan, retiring in the
+  # #planned_retirement_year (or `retirement_year`, when given). Nil until the plan has
   # a birth year and a retirement date: without them there is no end age and
   # no retirement to plan to. Nil too when retirement falls after the end age,
-  # since there is then no retirement inside the plan to fund.
-  def simulation(as_of:, retirement_year: retirement_date&.year)
+  # since there is then no retirement inside the plan to fund, and while the
+  # plan has no spending from that year on (see #retirement_spending?).
+  def simulation(as_of:, retirement_year: planned_retirement_year(as_of: as_of))
     return nil if retirement_year.nil? || !plannable?(as_of)
     return nil if retirement_year > birth_year + end_age
+    return nil unless retirement_spending?(as_of: as_of, retirement_year: retirement_year)
 
     RetirementPlan::Simulation.new(**simulation_inputs(as_of:), retirement_year: retirement_year)
   end
@@ -156,11 +158,11 @@ class RetirementPlan < ApplicationRecord
     ).all
   end
 
-  # FIRE mode: the earliest year the money lasts to the end age. Nil without
-  # recurring spending: a plan that spends nothing lasts from any year, so
-  # "now" would be no answer.
+  # FIRE mode: the earliest year the money lasts to the end age, among the
+  # years that still have spending to fund. Nil while there are no years to
+  # plan or no spending in any of them.
   def solve(as_of:)
-    return nil unless plannable?(as_of) && retirement_spending?(as_of: as_of)
+    return nil unless plannable?(as_of)
 
     RetirementPlan::Solver.new(**simulation_inputs(as_of:)).call
   end
@@ -175,16 +177,17 @@ class RetirementPlan < ApplicationRecord
     Zlib.crc32(id.to_s)
   end
 
-  # The run for this plan: retiring on its date, or in FIRE mode in the
-  # expected-returns year. Nil while the plan cannot be simulated, on the
+  # The run for this plan: retiring in its #planned_retirement_year, or in
+  # FIRE mode in the expected-returns year. Nil while the plan cannot be simulated, on the
   # same terms as #simulation: unsaved (the seed is the plan's id), no years
-  # to plan, no retirement date, or retirement after the end age. Nil too
-  # without recurring spending, which every path would survive.
+  # to plan, no retirement date, retirement after the end age, or no
+  # spending from the retirement year on.
   def monte_carlo(as_of:)
-    return nil if new_record? || !plannable?(as_of) || !retirement_spending?(as_of: as_of)
+    return nil if new_record? || !plannable?(as_of)
 
     year = monte_carlo_retirement_year(as_of)
     return nil if year.nil? || year > birth_year + end_age
+    return nil unless retirement_spending?(as_of: as_of, retirement_year: year)
 
     projection = projection(as_of: as_of)
     RetirementPlan::MonteCarlo.new(
@@ -208,12 +211,6 @@ class RetirementPlan < ApplicationRecord
       percentiles: mc.percentiles, heatmap: mc.heatmap,
       expected_annual_return: mc.expected_annual_return, savings_rate: mc.savings_rate
     }
-  end
-
-  # Whether the plan has recurring spending to retire on. Income and one-offs
-  # alone are not: with nothing spent each year, any year lasts.
-  def retirement_spending?(as_of:)
-    streams_as_of(as_of).streams.any? { |stream| stream.kind == "expense" }
   end
 
   # The accounts a user may fund the plan from: the ones the default funding
@@ -253,11 +250,46 @@ class RetirementPlan < ApplicationRecord
     funding_assets(as_of).unconverted_count
   end
 
+  # Whether a retirement in `retirement_year` has spending to fund: an
+  # expense the simulation counts, or a one-off it pays, in a year from then
+  # to the end-age year.
+  # Without one every withdrawal is zero, so the retirement would last on no
+  # money at all, and the page should ask for spending instead.
+  def retirement_spending?(as_of:, retirement_year: as_of.year)
+    return false if birth_year.nil?
+
+    last = RetirementPlan::Simulation.last_spending_year(streams_as_of(as_of).streams, birth_year + end_age, first_year: as_of.year)
+    last.present? && last >= retirement_year
+  end
+
+  # The year a traditional plan retires in: the year of its retirement date,
+  # or the reference year when that date is already past, since the plan
+  # runs from the reference year. Nil without a retirement date.
+  def planned_retirement_year(as_of:)
+    [ retirement_date.year, as_of.year ].max if retirement_date
+  end
+
+  # Whether the plan has years to plan: its owner born by the reference year
+  # and the end age not yet past.
+  def years_to_plan?(as_of:)
+    birth_year.present? && birth_year <= as_of.year && birth_year + end_age >= as_of.year
+  end
+
   # Streams left out of the simulation for want of an exchange rate into the
   # family's currency. An expense left out makes the plan look better than it
   # is, so the page should warn when this is above zero.
   def unconverted_stream_count(as_of:)
-    streams_as_of(as_of).unconverted_count
+    streams_as_of(as_of).left_out.size
+  end
+
+  # Whether spending left out for want of a rate would count from
+  # `retirement_year` on, once its rate arrives: what the plan waits on
+  # rather than has none of.
+  def unconverted_retirement_spending?(as_of:, retirement_year:)
+    return false if birth_year.nil?
+
+    last = RetirementPlan::Simulation.last_spending_year(streams_as_of(as_of).left_out, birth_year + end_age, first_year: as_of.year)
+    last.present? && last >= retirement_year
   end
 
   private
@@ -270,20 +302,24 @@ class RetirementPlan < ApplicationRecord
     end
 
     AssetTotal = Data.define(:total, :unconverted_count)
-    SimulationStreams = Data.define(:streams, :unconverted_count)
+    # `left_out`: the streams with no rate, by kind and years only.
+    SimulationStreams = Data.define(:streams, :left_out)
 
-    # A plan runs from the reference year to the end-age year. With the owner
-    # born after the reference year, or the end age already past, there are
-    # no years to plan: an empty table would read as a plan that lasts.
+    # A plan runs from the reference year to the end-age year. With no years
+    # to plan an empty table would read as a plan that lasts, and so would a
+    # plan with no spending in any of them, which withdraws nothing.
     def plannable?(as_of)
-      birth_year.present? && birth_year <= as_of.year && birth_year + end_age >= as_of.year
+      years_to_plan?(as_of: as_of) && retirement_spending?(as_of: as_of)
     end
 
-    # Called only for a plannable plan, so `solve` always answers.
+    # Called only for a plannable plan, so `solve` always answers. A FIRE
+    # plan that never lasts is run retiring in the last year the solver
+    # tried, the last with spending to fund.
     def monte_carlo_retirement_year(as_of)
-      return retirement_date&.year unless mode == "fire"
+      return planned_retirement_year(as_of: as_of) unless mode == "fire"
 
-      solve(as_of: as_of).retirement_year || (birth_year + end_age)
+      solve(as_of: as_of).retirement_year ||
+        RetirementPlan::Simulation.last_spending_year(streams_as_of(as_of).streams, birth_year + end_age, first_year: as_of.year)
     end
 
     # Two spending figures, on purpose. The contribution before retirement is
@@ -312,14 +348,15 @@ class RetirementPlan < ApplicationRecord
     def streams_as_of(as_of)
       @streams_as_of ||= {}
       @streams_as_of[as_of] ||= begin
-        unconverted = 0
+        left_out = []
         converted = streams.filter_map do |stream|
           stream.to_simulation_stream(currency: user.family.currency, date: as_of)
         rescue Money::ConversionError
-          unconverted += 1
+          left_out << RetirementPlan::Simulation::Stream.new(kind: stream.kind, annual_amount: stream.annual_amount,
+                                                             start_year: stream.start_year, end_year: stream.end_year)
           nil
         end
-        SimulationStreams.new(streams: converted, unconverted_count: unconverted)
+        SimulationStreams.new(streams: converted, left_out: left_out)
       end
     end
 

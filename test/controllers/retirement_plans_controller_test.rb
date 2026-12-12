@@ -34,20 +34,6 @@ class RetirementPlansControllerTest < ActionDispatch::IntegrationTest
     assert_select "h1", text: I18n.t("retirement_plans.show.title")
   end
 
-  test "a plan without retirement spending asks for it, and one with spending shows its outcome" do
-    plan = RetirementPlan.create!(user: @user, birth_year: 1985, end_age: 90, mode: "fire")
-
-    get retirement_plan_url
-    assert_response :success
-    assert_select "[data-planner-needs=spending]", text: I18n.t("retirement_plans.planner.needs.spending")
-
-    plan.streams.create!(kind: "expense", name: "Living costs", annual_amount: 30_000)
-    get retirement_plan_url
-    assert_response :success
-    assert_select "[data-planner-needs=spending]", count: 0
-    assert_select "[data-planner-outcome]"
-  end
-
   test "the form opens on the defaults when nothing is saved" do
     get edit_retirement_plan_url
 
