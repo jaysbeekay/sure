@@ -689,6 +689,65 @@ class CreditCardTest < ActiveSupport::TestCase
     assert_not summary.residual_interest
   end
 
+  # Without a due day, whether the earlier statement was carried is read at
+  # the close of its own cycle, so paying the next statement later does not
+  # undo the residual interest that statement already owes.
+  test "without a due day a later payment does not clear residual interest from a carried statement" do
+    card = interest_card(close_day: 31, due_day: nil)
+    charge(card.account, Date.new(2026, 8, 15), 1000)
+    charge(card.account, Date.new(2026, 9, 20), -400)
+
+    # 600 x 19 (1-19 Oct) x 0.18 / 365 = 5.62
+    summary = card.statement_summary(as_of: Date.new(2026, 10, 19), viewer: users(:family_admin))
+    assert_equal BigDecimal("5.62"), summary.estimated_interest.amount
+    assert summary.residual_interest
+
+    charge(card.account, Date.new(2026, 10, 20), -600)
+
+    # The day the final payment posts: 600 x 20 (1-20 Oct) x 0.18 / 365 = 5.92
+    summary = card.statement_summary(as_of: Date.new(2026, 10, 20), viewer: users(:family_admin))
+    assert_equal BigDecimal("5.92"), summary.estimated_interest.amount
+    assert summary.residual_interest
+  end
+
+  test "without a due day a statement paid within its own cycle leaves the next cycle in grace" do
+    card = interest_card(close_day: 31, due_day: nil)
+    charge(card.account, Date.new(2026, 8, 15), 1000)
+    charge(card.account, Date.new(2026, 9, 20), -1000)
+    charge(card.account, Date.new(2026, 9, 22), 600)
+    charge(card.account, Date.new(2026, 10, 20), -600)
+
+    summary = card.statement_summary(as_of: Date.new(2026, 10, 20), viewer: users(:family_admin))
+    assert_equal 0, summary.estimated_interest.amount
+    assert_not summary.residual_interest
+  end
+
+  # A backdated purchase is saved before its balances are rebuilt. Until the
+  # sync it queues has run, the records miss it, so the interest is unknown
+  # rather than the stale figure.
+  test "interest is unknown while a saved entry waits for its balances to be rebuilt" do
+    card = interest_card(close_day: 10, due_day: 26)
+    charge(card.account, Date.new(2026, 10, 1), 1000)
+    charge(card.account, Date.new(2026, 10, 15), 100)
+
+    # 1,000 x 6 (11-16 Oct) + 100 x 2 = 6,200 balance-days x 0.18 / 365 = 3.06
+    assert_equal BigDecimal("3.06"), card.cycle_interest_money(last_close: Date.new(2026, 10, 10), as_of: Date.new(2026, 10, 16)).amount
+
+    backdated = card.account.entries.create!(
+      name: "Backdated purchase", date: Date.new(2026, 10, 12), amount: 500, currency: "USD", entryable: Transaction.new
+    )
+    backdated.sync_account_later
+
+    assert_nil card.reload.cycle_interest_money(last_close: Date.new(2026, 10, 10), as_of: Date.new(2026, 10, 16))
+    assert_nil card.statement_summary(as_of: Date.new(2026, 10, 16), viewer: users(:family_admin)).estimated_interest
+
+    # Once rebuilt: + 500 x 5 (12-16 Oct) = 8,700 balance-days = 4.29
+    materialize_balances(card.account)
+    card.account.syncs.each { |sync| sync.update_columns(status: "completed") }
+
+    assert_equal BigDecimal("4.29"), card.reload.cycle_interest_money(last_close: Date.new(2026, 10, 10), as_of: Date.new(2026, 10, 16)).amount
+  end
+
   test "a cycle after a carried statement still accrues when the next statement is paid in full" do
     card = interest_card(close_day: 31, due_day: 25)
     charge(card.account, Date.new(2026, 8, 15), 1000)
