@@ -47,6 +47,23 @@ class RetirementPlan::Simulation
     end
   end
 
+  # The last year from `first_year` up to `last_year` with spending: an
+  # expense counted in it, or a one-off paid in it. Nil when there is none.
+  # Spending before `first_year` is behind the plan and funds nothing.
+  # Retiring after this year there is nothing to fund, so any such retirement
+  # would last on no money at all.
+  def self.last_spending_year(streams, last_year, first_year:)
+    streams.filter_map do |stream|
+      year = case stream.kind
+      when "expense"
+        [ stream.end_year || last_year, last_year ].min if stream.start_year.nil? || stream.start_year <= last_year
+      when "one_off"
+        stream.start_year if stream.start_year && stream.start_year <= last_year
+      end
+      year if year && year >= first_year
+    end.max
+  end
+
   # The streams with each indexed amount carried from its valuation date to
   # `as_of`, so the many simulations the solver and Monte Carlo build from
   # one set of streams skip that step.
