@@ -646,7 +646,9 @@ class CreditCard < ApplicationRecord
       return nil if paid.nil?
 
       earlier_close = previous_statement_close_date(as_of: last_close)
-      earlier = statement_paid_by_due_date?(scoped, earlier_close, as_of)
+      # Without a due day, the earlier statement is read at the close of its
+      # own cycle: a payment after that close pays the next statement.
+      earlier = statement_paid_by_due_date?(scoped, earlier_close, as_of, without_due_day: [ last_close, as_of ].min)
       # An earlier bill still inside its own grace period is not carried yet.
       earlier_due = payment_due_date_for(earlier_close)
       return :residual if earlier == false && (earlier_due.nil? || earlier_due < as_of)
@@ -692,8 +694,12 @@ class CreditCard < ApplicationRecord
     end
 
     # An entry up to `last_day` is dated after the newest balance record, so
-    # the records do not yet include it.
+    # the records do not yet include it. A sync still running means a saved
+    # change, a backdated one included, may not be in the records yet: its
+    # date can fall inside the dates they already cover.
     def balance_records_behind?(scoped, last_day)
+      return true if account.syncing?
+
       latest = account.balances.where(currency: account.currency).maximum(:date)
       scoped.where(date: ..last_day).where("entries.date > ?", latest).exists?
     end
@@ -701,15 +707,15 @@ class CreditCard < ApplicationRecord
     # Whether the statement that closed on `close` was paid in full by its due
     # date, which is what grace on the next cycle's purchases turns on. Unlike
     # statement_settled?, a payment after the due date does not count. Without
-    # a due day, the payments up to `as_of` decide. nil when the closed balance
-    # is unknown.
-    def statement_paid_by_due_date?(scoped, close, as_of)
+    # a due day, the payments up to `without_due_day` decide, `as_of` unless
+    # the caller caps it. nil when the closed balance is unknown.
+    def statement_paid_by_due_date?(scoped, close, as_of, without_due_day: as_of)
       balance = closed_balance(close, scoped.where(date: ..close))
       return nil if balance.nil?
       return true unless balance.positive?
 
       due = payment_due_date_for(close)
-      cutoff = due ? [ due, as_of ].min : as_of
+      cutoff = due ? [ due, as_of ].min : without_due_day
       credits = scoped.where(entryable_type: "Transaction", date: (close + 1)..cutoff).where("amount < 0")
       return nil unless all_in_currency?(credits, account.currency)
 
