@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../l10n/app_localizations.dart';
 import '../providers/privacy_provider.dart';
 import '../theme/sure_colors.dart';
 import '../theme/sure_tokens.dart';
@@ -33,7 +32,6 @@ class NetWorthCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final l = AppLocalizations.of(context);
     final palette = SureColors.of(context).palette;
     final hideAmounts = context.watch<PrivacyProvider>().hidden;
     final maskedNetWorth = netWorthFormatted == null
@@ -67,7 +65,7 @@ class NetWorthCard extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      l.netWorthTitle,
+                      'Net Worth',
                       style: Theme.of(context).textTheme.labelMedium?.copyWith(
                             color: palette.textSecondary,
                           ),
@@ -81,7 +79,7 @@ class NetWorthCard extends StatelessWidget {
                           borderRadius: BorderRadius.circular(4),
                         ),
                         child: Text(
-                          l.netWorthOutdated,
+                          'Outdated',
                           style: Theme.of(context).textTheme.labelSmall?.copyWith(
                                 color: palette.textSubdued,
                                 fontWeight: SureTokens.weightMedium,
@@ -132,8 +130,7 @@ class NetWorthCard extends StatelessWidget {
                     },
                     onLongPress: () => _showCurrencyBreakdown(
                       context,
-                      l.netWorthAssets,
-                      true,
+                      'Assets',
                       assetTotalsByCurrency,
                       palette.success,
                       maskedFormat,
@@ -163,8 +160,7 @@ class NetWorthCard extends StatelessWidget {
                     },
                     onLongPress: () => _showCurrencyBreakdown(
                       context,
-                      l.netWorthLiabilities,
-                      false,
+                      'Liabilities',
                       liabilityTotalsByCurrency,
                       palette.destructive,
                       maskedFormat,
@@ -183,7 +179,6 @@ class NetWorthCard extends StatelessWidget {
   void _showCurrencyBreakdown(
     BuildContext context,
     String title,
-    bool isAssets,
     Map<String, double> totals,
     Color color,
     String Function(String currency, double amount) formatAmount,
@@ -223,7 +218,7 @@ class NetWorthCard extends StatelessWidget {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   SureIcon(
-                    isAssets
+                    title == 'Assets'
                         ? SureIcons.trendingUp
                         : SureIcons.trendingDown,
                     color: color,

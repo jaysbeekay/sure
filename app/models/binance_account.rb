@@ -22,12 +22,6 @@ class BinanceAccount < ApplicationRecord
     account
   end
 
-  # Symbols this sync already reported as untrackable, so a symbol repeated
-  # across many trades and holdings is checked once rather than once each.
-  def reported_unresolvable_symbols
-    @reported_unresolvable_symbols ||= Set.new
-  end
-
   def ensure_account_provider!(linked_account = nil)
     acct = linked_account || current_account
     return nil unless acct
