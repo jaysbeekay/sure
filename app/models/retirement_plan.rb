@@ -120,9 +120,11 @@ class RetirementPlan < ApplicationRecord
     RetirementPlan::Simulation.new(**simulation_inputs(as_of:), retirement_year: retirement_year)
   end
 
-  # FIRE mode: the earliest year the money lasts to the end age.
+  # FIRE mode: the earliest year the money lasts to the end age. Nil without
+  # recurring spending: a plan that spends nothing lasts from any year, so
+  # "now" would be no answer.
   def solve(as_of:)
-    return nil unless plannable?(as_of)
+    return nil unless plannable?(as_of) && retirement_spending?(as_of: as_of)
 
     RetirementPlan::Solver.new(**simulation_inputs(as_of:)).call
   end
@@ -169,6 +171,12 @@ class RetirementPlan < ApplicationRecord
       percentiles: mc.percentiles, heatmap: mc.heatmap,
       expected_annual_return: mc.expected_annual_return, savings_rate: mc.savings_rate
     }
+  end
+
+  # Whether the plan has recurring spending to retire on. Income and one-offs
+  # alone are not: with nothing spent each year, any year lasts.
+  def retirement_spending?(as_of:)
+    streams_as_of(as_of).streams.any? { |stream| stream.kind == "expense" }
   end
 
   # The accounts a user may fund the plan from: the ones the default funding
