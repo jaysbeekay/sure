@@ -48,7 +48,6 @@ nl:
         unpaid_after_payment: "%{remaining} van dit afschrift is nog onbetaald. Als dit niet uiterlijk op de vervaldatum volledig is betaald, wordt er rente over berekend tegen dit rentepercentage."
         annual_percentage_rate: "Jaarlijks rentepercentage"
         apr: "Rentepercentage"
-        balance_carried_label: "Overgedragen saldo"
         charges: "Afschrijvingen"
         estimated_interest_label: "Geschatte rente"
         interest_if_not_paid_by: "%{amount} als niet volledig betaald uiterlijk op %{date}"

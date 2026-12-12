@@ -48,7 +48,6 @@ es:
         unpaid_after_payment: "%{remaining} de este extracto sigue pendiente. Si no se paga por completo a más tardar en la fecha de vencimiento, genera intereses a esta TAE."
         annual_percentage_rate: Tasa anual equivalente
         apr: TAE
-        balance_carried_label: Saldo aplazado
         charges: Cargos
         estimated_interest_label: Intereses estimados
         interest_if_not_paid_by: "%{amount} si no se paga por completo a más tardar el %{date}"

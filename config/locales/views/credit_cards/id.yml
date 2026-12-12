@@ -59,7 +59,6 @@ id:
         unpaid_after_payment: "%{remaining} dari tagihan ini masih belum dibayar. Jika tidak dibayar penuh paling lambat pada tanggal jatuh tempo, jumlah ini dikenakan bunga dengan APR ini."
         annual_percentage_rate: Tingkat Persentase Tahunan
         apr: APR
-        balance_carried_label: Sisa saldo terutang
         charges: Beban biaya
         estimated_interest_label: Estimasi bunga
         interest_if_not_paid_by: "%{amount} jika tidak dibayar penuh paling lambat %{date}"
