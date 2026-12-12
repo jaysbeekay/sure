@@ -1620,6 +1620,29 @@ class AccountsControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # A close day with neither a due day nor a due offset has no due date to
+  # quote, but what is left of the closed statement still leads the tab.
+  test "credit card overview leads with an owed statement when no due date is set" do
+    sign_in users(:family_admin)
+    account = accounts(:credit_card)
+    account.credit_card.update!(statement_close_day: 10, due_day: nil, due_days_after_close: nil, apr: nil, minimum_payment: nil)
+
+    travel_to Date.new(2026, 10, 16) do
+      account.entries.create!(name: "Cycle charge", date: Date.new(2026, 9, 20), amount: 300, currency: "USD", entryable: Transaction.new)
+      account.entries.create!(name: "New charge", date: Date.new(2026, 10, 12), amount: 45, currency: "USD", entryable: Transaction.new)
+      materialize_balances(account)
+
+      get account_url(account, tab: "overview")
+
+      assert_response :success
+      assert_select "[data-testid='credit-card-hero']", count: 1 do
+        assert_select "h4", text: I18n.t("credit_cards.tabs.overview.statement_to_pay")
+        assert_select "p.text-2xl", text: "$300.00"
+        assert_select "p", text: /\ADue /, count: 0
+      end
+    end
+  end
+
   test "credit card overview raises no interest alert for a cycle in grace or without an APR" do
     sign_in users(:family_admin)
     account = accounts(:credit_card)

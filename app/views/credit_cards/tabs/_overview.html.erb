@@ -14,8 +14,9 @@
       an earlier one still unpaid when the due offset is longer than a cycle. %>
   <% due_for_last_balance = summary.due_date.present? && summary.last_due_date.present? && summary.due_date <= summary.last_due_date %>
   <%# While a closed bill is still owed, paying it is the next thing to do, so
-      it leads the tab. Once it is settled, the statement building now does. %>
-  <% bill_due = due_for_last_balance && summary.remaining&.positive? %>
+      it leads the tab, with its due date when the card has a due rule. Once
+      it is settled, the statement building now does. %>
+  <% bill_due = summary.remaining&.positive? && (summary.due_date.nil? || due_for_last_balance) %>
   <% in_credit = summary.accrued&.negative? %>
   <% show_forecast = summary.forecast&.positive? && summary.next_due_date %>
   <% last_close = card.last_statement_close_date(as_of: today) %>
@@ -28,14 +29,16 @@
             <h4 class="text-sm text-secondary"><%= t(".statement_to_pay") %></h4>
             <p class="text-2xl font-medium text-primary tabular-nums privacy-sensitive"><%= format_money(summary.remaining) %></p>
             <div class="mt-1 space-y-1 text-sm text-secondary">
-              <% days_to_due = (summary.due_date - today).to_i %>
-              <p class="<%= summary.status == :overdue ? "text-destructive" : "" %>">
-                <% if days_to_due.negative? %>
-                  <%= t(".due_overdue_days", date: l(summary.due_date, format: :long), count: days_to_due.abs) %>
-                <% else %>
-                  <%= t(".due_on_days", date: l(summary.due_date, format: :long), count: days_to_due) %>
-                <% end %>
-              </p>
+              <% if summary.due_date %>
+                <% days_to_due = (summary.due_date - today).to_i %>
+                <p class="<%= summary.status == :overdue ? "text-destructive" : "" %>">
+                  <% if days_to_due.negative? %>
+                    <%= t(".due_overdue_days", date: l(summary.due_date, format: :long), count: days_to_due.abs) %>
+                  <% else %>
+                    <%= t(".due_on_days", date: l(summary.due_date, format: :long), count: days_to_due) %>
+                  <% end %>
+                </p>
+              <% end %>
               <% if summary.earlier_bill_remaining %>
                 <p class="privacy-sensitive" data-testid="earlier-bill-remaining">
                   <%= t(".earlier_bill_remaining", amount: format_money(summary.earlier_bill_remaining)) %>

@@ -960,8 +960,9 @@ class CreditCardTest < ActiveSupport::TestCase
     summary = card.statement_summary(as_of: Date.new(2026, 10, 30), viewer: users(:family_admin))
     assert summary.residual_interest
     assert_equal Date.new(2026, 8, 31), summary.residual_from
-    assert_equal card.cycle_interest(last_close: Date.new(2026, 9, 30), as_of: Date.new(2026, 10, 30), accrue_to: Date.new(2026, 10, 31)).second,
-      summary.interest_to_close
+    # The balance is 0 from the 20 Oct payment to the 31 Oct close, so the
+    # close adds nothing to the 5.92 already accrued
+    assert_equal Money.new(BigDecimal("5.92"), "USD"), summary.interest_to_close
   end
 
   test "the statement summary names no carried statement for a cycle in grace or still accruing" do
