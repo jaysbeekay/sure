@@ -18,6 +18,9 @@
       it is settled, the statement building now does. %>
   <% bill_due = summary.remaining&.positive? && (summary.due_date.nil? || due_for_last_balance) %>
   <% in_credit = summary.accrued&.negative? %>
+  <%# A credit left on the closed statement can cover the new charges, so the
+      forecast, when known, says whether the next statement brings a bill. %>
+  <% nothing_due = summary.forecast ? !summary.forecast.positive? : in_credit %>
   <% show_forecast = summary.forecast&.positive? && summary.next_due_date %>
   <% last_close = card.last_statement_close_date(as_of: today) %>
 
@@ -62,7 +65,7 @@
             <%= tag.p class: "text-2xl font-medium text-primary tabular-nums privacy-sensitive", data: { testid: ("next-statement" if show_forecast) } do %>
               <% if show_forecast %>
                 <%= t(".forecast_amount", amount: format_money(summary.forecast)) %>
-              <% elsif in_credit %>
+              <% elsif nothing_due %>
                 <%= t(".nothing_to_pay") %>
               <% else %>
                 <%= summary.accrued ? format_money(summary.accrued) : t(".unknown") %>
@@ -72,7 +75,7 @@
               <%# The credit is checked before the due and close lines: a due date
                   that has rolled past the last statement belongs to the statement
                   still building, and a credit may mean it brings no bill at all. %>
-              <% if !in_credit || show_forecast %>
+              <% if !nothing_due || show_forecast %>
                 <% if summary.next_close %>
                   <p><%= t(".closes_on_days", date: l(summary.next_close, format: :long), count: (summary.next_close - today).to_i) %></p>
                 <% end %>
@@ -104,6 +107,10 @@
             <div class="text-sm">
               <p class="font-medium text-primary privacy-sensitive"><%= t(".credit_left", amount: format_money(card.credit_left_money)) %></p>
               <p class="text-secondary privacy-sensitive"><%= t(".of_limit", limit: format_money(card.credit_limit_money)) %></p>
+              <%# The ring stops at 100%, so a balance over the limit says by how much. %>
+              <% if utilization > 100 %>
+                <p class="text-destructive privacy-sensitive"><%= t(".utilization", percent: number_to_percentage(utilization, precision: 1, strip_insignificant_zeros: true)) %></p>
+              <% end %>
             </div>
           </div>
         <% end %>

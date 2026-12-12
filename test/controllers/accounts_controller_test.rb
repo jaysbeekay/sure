@@ -1687,6 +1687,39 @@ class AccountsControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "credit card overview has nothing to pay while a closed credit covers the new charges" do
+    sign_in users(:family_admin)
+    account = accounts(:credit_card)
+    account.credit_card.update!(statement_close_day: 10, due_day: 26, apr: nil, minimum_payment: nil)
+
+    travel_to Date.new(2026, 10, 30) do
+      account.entries.create!(name: "Overpayment", date: Date.new(2026, 10, 5), amount: -200, currency: "USD", entryable: Transaction.new)
+      account.entries.create!(name: "Cycle charge", date: Date.new(2026, 10, 15), amount: 100, currency: "USD", entryable: Transaction.new)
+      materialize_balances(account)
+
+      get account_url(account, tab: "overview")
+
+      summary = account.credit_card.statement_summary(as_of: Date.current, viewer: users(:family_admin))
+      assert summary.accrued.positive?
+      refute summary.forecast.positive?
+      assert_select "[data-testid='credit-card-hero'] p.text-2xl", text: I18n.t("credit_cards.tabs.overview.nothing_to_pay")
+      assert_select "[data-testid='cycle-timeline']", count: 0
+    end
+  end
+
+  test "credit card overview shows the real use of the limit when over it" do
+    sign_in users(:family_admin)
+    account = accounts(:credit_card)
+    account.credit_card.update!(credit_limit: 6000, statement_close_day: 25, due_day: 5)
+    materialize_balances(account)
+    account.update!(balance: 6600)
+
+    get account_url(account, tab: "overview")
+
+    assert_select "[data-testid='credit-limit-use'] p.text-destructive.privacy-sensitive",
+      text: I18n.t("credit_cards.tabs.overview.utilization", percent: "110%")
+  end
+
   test "credit card overview shows the intro rate, when it ends and the rate after" do
     sign_in users(:family_admin)
     account = accounts(:credit_card)
