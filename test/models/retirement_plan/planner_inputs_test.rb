@@ -362,6 +362,7 @@ class RetirementPlan::PlannerInputsTest < ActiveSupport::TestCase
   # Born 1980 with an end age of 90: the plan runs 2026..2070.
   test "a plan is simulated only when its end age is still ahead and its owner is born" do
     own_account(amount: 1_000)
+    @plan.streams.create!(kind: "expense", name: "Living costs", annual_amount: 100)
 
     assert_not_nil @plan.simulation(as_of: AS_OF, retirement_year: 2070), "retiring in the end-age year"
     assert_nil @plan.simulation(as_of: AS_OF, retirement_year: 2071), "retiring after the end age"
@@ -491,6 +492,7 @@ class RetirementPlan::PlannerInputsTest < ActiveSupport::TestCase
 
   test "the solver's simulations take the streams already valued on the reference date" do
     @plan.update!(end_age: 70)
+    @plan.streams.create!(kind: "expense", name: "Living costs", annual_amount: 30_000)
     RetirementPlan::Simulation.expects(:value_streams_on).once.returns([])
 
     @plan.solve(as_of: AS_OF)
@@ -506,9 +508,57 @@ class RetirementPlan::PlannerInputsTest < ActiveSupport::TestCase
   test "the traditional plan needs a retirement date; the solver does not" do
     own_account(amount: 1_000_000)
     @plan.update!(retirement_date: nil)
+    @plan.streams.create!(kind: "expense", name: "Living costs", annual_amount: 30_000)
 
     assert_nil @plan.simulation(as_of: AS_OF)
     assert_equal AS_OF.year, @plan.solve(as_of: AS_OF).retirement_year
+  end
+
+  # Nothing to spend in retirement lasts forever on nothing, so the solver
+  # would answer "now" for an empty plan. The plan asks for spending instead.
+  test "a plan without retirement spending has no solution" do
+    @plan.update!(end_age: 70)
+
+    assert_not @plan.retirement_spending?(as_of: AS_OF)
+    assert_nil @plan.solve(as_of: AS_OF)
+
+    @plan.streams.create!(kind: "income", name: "Pension", annual_amount: 10_000)
+    @plan.streams.create!(kind: "one_off", name: "Car", annual_amount: 20_000, start_year: 2030)
+    plan = RetirementPlan.find(@plan.id)
+    assert_not plan.retirement_spending?(as_of: AS_OF), "income and a one-off are not spending to retire on"
+    assert_nil plan.solve(as_of: AS_OF)
+  end
+
+  test "recurring spending gives the plan a solution" do
+    @plan.update!(end_age: 70)
+    @plan.streams.create!(kind: "expense", name: "Living costs", annual_amount: 30_000)
+    plan = RetirementPlan.find(@plan.id)
+
+    assert plan.retirement_spending?(as_of: AS_OF)
+    assert_not_nil plan.solve(as_of: AS_OF)
+  end
+
+  # A blank year used to mean "the reference year", which moved the payment
+  # forward every 1 January. It is the year the one-off is saved in instead.
+  test "a one-off saved without a year keeps the year it was saved in" do
+    stream = travel_to(Date.new(2026, 12, 30)) do
+      @plan.streams.create!(kind: "one_off", name: "Roof", annual_amount: 20_000)
+    end
+    assert_equal 2026, stream.start_year
+
+    travel_to(Date.new(2027, 1, 2)) do
+      stream = RetirementPlan::Stream.find(stream.id)
+      stream.update!(name: "New roof")
+      assert_equal 2026, stream.reload.start_year
+    end
+  end
+
+  test "a one-off saved with a year, and a recurring stream saved without one, keep what was entered" do
+    one_off = @plan.streams.create!(kind: "one_off", name: "Roof", annual_amount: 20_000, start_year: 2031)
+    expense = @plan.streams.create!(kind: "expense", name: "Rent", annual_amount: 12_000)
+
+    assert_equal 2031, one_off.start_year
+    assert_nil expense.start_year
   end
 
   private

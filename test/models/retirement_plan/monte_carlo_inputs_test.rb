@@ -69,6 +69,20 @@ class RetirementPlan::MonteCarloInputsTest < ActiveSupport::TestCase
     assert_equal 2065, @plan.monte_carlo(as_of: AS_OF).retirement_year, "retiring in the end-age year"
   end
 
+  # With nothing spent each year every path survives, so the run would
+  # report certain success for a plan that has not been filled in.
+  test "a plan without recurring spending has no run in either mode" do
+    @plan.streams.delete_all
+    @plan.streams.create!(kind: "income", name: "Pension", annual_amount: 10_000)
+
+    %w[traditional fire].each do |mode|
+      plan = RetirementPlan.find(@plan.id)
+      plan.update!(mode: mode)
+      assert_nil plan.monte_carlo(as_of: AS_OF), mode
+      assert_nil plan.monte_carlo_result(as_of: AS_OF), mode
+    end
+  end
+
   # Born 1980 with an end age of 85, the end-age year is 2065. 1,000,000 a
   # year of spending against 400,000 and no income lasts from no year, so the
   # solver finds none; the run still answers, retiring in the end-age year,
