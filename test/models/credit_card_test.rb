@@ -861,21 +861,21 @@ class CreditCardTest < ActiveSupport::TestCase
     charge(card.account, Date.new(2026, 10, 15), 100)
 
     # 1,000 x 6 (11-16 Oct) + 100 x 2 = 6,200 balance-days x 0.18 / 365 = 3.06
-    assert_equal BigDecimal("3.06"), card.cycle_interest_money(last_close: Date.new(2026, 10, 10), as_of: Date.new(2026, 10, 16)).amount
+    assert_equal BigDecimal("3.06"), card.cycle_interest(last_close: Date.new(2026, 10, 10), as_of: Date.new(2026, 10, 16)).first.amount
 
     backdated = card.account.entries.create!(
       name: "Backdated purchase", date: Date.new(2026, 10, 12), amount: 500, currency: "USD", entryable: Transaction.new
     )
     backdated.sync_account_later
 
-    assert_nil card.reload.cycle_interest_money(last_close: Date.new(2026, 10, 10), as_of: Date.new(2026, 10, 16))
+    assert_nil card.reload.cycle_interest(last_close: Date.new(2026, 10, 10), as_of: Date.new(2026, 10, 16))
     assert_nil card.statement_summary(as_of: Date.new(2026, 10, 16), viewer: users(:family_admin)).estimated_interest
 
     # Once rebuilt: + 500 x 5 (12-16 Oct) = 8,700 balance-days = 4.29
     materialize_balances(card.account)
     card.account.syncs.each { |sync| sync.update_columns(status: "completed") }
 
-    assert_equal BigDecimal("4.29"), card.reload.cycle_interest_money(last_close: Date.new(2026, 10, 10), as_of: Date.new(2026, 10, 16)).amount
+    assert_equal BigDecimal("4.29"), card.reload.cycle_interest(last_close: Date.new(2026, 10, 10), as_of: Date.new(2026, 10, 16)).first.amount
   end
 
   test "a cycle after a carried statement still accrues when the next statement is paid in full" do
