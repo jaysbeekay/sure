@@ -53,13 +53,8 @@ jobs:
 
     steps:
       - name: Install packages
-        timeout-minutes: 5
         run: |
-          # The runner image's unused Microsoft source intermittently answers 403
-          # and fails the whole step; remove it before updating.
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
-            /etc/apt/sources.list.d/microsoft-prod.sources
-          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             google-chrome-stable libvips poppler-utils postgresql-client libpq-dev
           # The runner's chromedriver lags google-chrome-stable; Selenium Manager fetches a matching one.
@@ -124,13 +119,8 @@ jobs:
 
     steps:
       - name: Install packages
-        timeout-minutes: 5
         run: |
-          # The runner image's unused Microsoft source intermittently answers 403
-          # and fails the whole step; remove it before updating.
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
-            /etc/apt/sources.list.d/microsoft-prod.sources
-          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get update
           sudo apt-get install --no-install-recommends -y libvips poppler-utils   # Rails image backend and OCR rendering
 
       - name: Checkout code
