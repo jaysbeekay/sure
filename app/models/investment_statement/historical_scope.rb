@@ -14,22 +14,17 @@
 class InvestmentStatement::HistoricalScope
   INVESTMENT_ACCOUNTABLE_TYPES = %w[Investment Crypto].freeze
 
-  # `account_ids` narrows the scope to those accounts; nil keeps every one.
-  def initialize(family, user: nil, account_ids: nil)
+  def initialize(family, user: nil)
     @family = family
     @user = user
-    @account_scope = account_ids
   end
 
   def accounts
-    @accounts ||= begin
-      relation = BalanceSheet::HistoricalAccountScope
-        .new(family, user: user)
-        .relation
-        .where(accountable_type: INVESTMENT_ACCOUNTABLE_TYPES)
-      relation = relation.where(id: account_scope) if account_scope
-      relation.to_a
-    end
+    @accounts ||= BalanceSheet::HistoricalAccountScope
+      .new(family, user: user)
+      .relation
+      .where(accountable_type: INVESTMENT_ACCOUNTABLE_TYPES)
+      .to_a
   end
 
   def account_ids
@@ -45,5 +40,5 @@ class InvestmentStatement::HistoricalScope
   end
 
   private
-    attr_reader :family, :user, :account_scope
+    attr_reader :family, :user
 end

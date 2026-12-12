@@ -87,12 +87,11 @@ class BulkInvitation
     # whole batch and discard the results already collected. The invitation is
     # persisted either way, so report it as failed and let the admin re-invite.
     #
-    # When an invitation is not emailable (self-hosted without fully configured
-    # SMTP) no mail is enqueued, so reporting :sent would be a lie — the admin
-    # has to share the invite link manually. Report :link_only instead so the
-    # summary/report reflects that nothing was emailed.
+    # On self-hosted instances no mail is enqueued, so reporting :sent would be
+    # a lie — the admin has to share the invite link manually. Report :link_only
+    # instead so the summary/report reflects that nothing was emailed.
     def deliver_invite(invitation)
-      return Result.new(email: invitation.email, status: :link_only) unless Invitation.emailable?(self_hosted: @self_hosted)
+      return Result.new(email: invitation.email, status: :link_only) if @self_hosted
 
       InvitationMailer.invite_email(invitation).deliver_later
       Result.new(email: invitation.email, status: :sent)

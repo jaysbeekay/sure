@@ -34,9 +34,6 @@ module Assistant
     Function::CreateBill,
     Function::UpdateBill,
     Function::RecordBillPayment,
-    # Prepares a broker trade CSV with the manual import's own steps and
-    # leaves it pending; nothing is imported until the user publishes it.
-    Function::PrepareTradeImport,
     # Writes proposals that change nothing until a person approves them, and
     # nothing in the app lists or approves them yet. Preview until it does.
     Function::SuggestSecurityClassification
@@ -125,8 +122,6 @@ module Assistant
         Function::UpdateRule,
         Function::ApplyRule,
         Function::UpdateTransaction,
-        Function::SplitTransaction,
-        Function::UnsplitTransaction,
         Function::CreateTransaction,
         Function::DeleteTransaction,
         Function::GetTransferMatchCandidates,

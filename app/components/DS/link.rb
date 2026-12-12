@@ -10,13 +10,6 @@ class DS::Link < DS::Buttonish
       # `.focus-ring` (#2136) so every primitive shares one indicator.
       container_classes: "text-link underline underline-offset-2 hover:no-underline focus-ring",
       icon_classes: "text-secondary"
-    },
-    # For links in table rows and lists, which match the row's text instead
-    # of standing out as blue. Buttonish's `font-medium` keeps them apart
-    # from regular-weight neighbours by more than color.
-    subtle: {
-      container_classes: "text-primary hover:underline",
-      icon_classes: "text-secondary"
     }
   ).freeze
 
@@ -79,6 +72,6 @@ class DS::Link < DS::Buttonish
 
   private
     def container_size_classes
-      super unless variant.in?(%i[default subtle])
+      super unless variant == :default
     end
 end
