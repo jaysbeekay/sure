@@ -41,18 +41,13 @@ class Loan
     )
 
     def self.for(loan, entries:)
-      new(loan, entries: entries) if applies_to?(loan)
-    end
-
-    # Whether the loan's ledger is replayed at all. The replay starts from the
-    # origination, so a caller that only has later entries must not build one.
-    def self.applies_to?(loan)
       account = loan&.account
-      return false unless loan&.amortizable? && account&.manual?
-      return false unless account.has_opening_anchor? && account.opening_anchor_balance.to_d.positive?
-      return false unless loan.initial_balance.present? && loan.initial_balance.to_d.positive?
+      return nil unless loan&.amortizable? && account&.manual?
+      return nil unless account.has_opening_anchor? && account.opening_anchor_balance.to_d.positive?
+      return nil unless loan.initial_balance.present? && loan.initial_balance.to_d.positive?
+      return nil unless anchor_matches_origination?(loan, account)
 
-      anchor_matches_origination?(loan, account)
+      new(loan, entries: entries)
     end
 
     def self.anchor_matches_origination?(loan, account)

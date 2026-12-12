@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:sure_mobile/l10n/app_localizations.dart';
 import 'package:sure_mobile/models/account.dart';
 import 'package:sure_mobile/providers/privacy_provider.dart';
 import 'package:sure_mobile/services/preferences_service.dart';
@@ -31,8 +30,6 @@ void main() {
       ChangeNotifierProvider<PrivacyProvider>(
         create: (_) => PrivacyProvider(),
         child: MaterialApp(
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
           theme: SureTheme.light,
           home: Scaffold(body: AccountCard(account: a)),
         ),

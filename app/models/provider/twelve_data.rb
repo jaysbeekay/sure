@@ -1,5 +1,5 @@
 class Provider::TwelveData < Provider
-  include ExchangeRateConcept, SecurityConcept, EnvTuning
+  include ExchangeRateConcept, SecurityConcept
   extend SslConfigurable
 
   # Subclass so errors caught in this provider are raised as Provider::TwelveData::Error
@@ -338,11 +338,11 @@ class Provider::TwelveData < Provider
     end
 
     def min_request_interval
-      env_interval("TWELVE_DATA_MIN_REQUEST_INTERVAL", MIN_REQUEST_INTERVAL)
+      ENV.fetch("TWELVE_DATA_MIN_REQUEST_INTERVAL", MIN_REQUEST_INTERVAL).to_f
     end
 
     def max_requests_per_minute
-      env_positive_integer("TWELVE_DATA_MAX_REQUESTS_PER_MINUTE", 7)
+      ENV.fetch("TWELVE_DATA_MAX_REQUESTS_PER_MINUTE", 7).to_i
     end
 
     def check_api_error!(parsed)
