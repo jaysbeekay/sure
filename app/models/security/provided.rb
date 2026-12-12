@@ -3,14 +3,40 @@ module Security::Provided
 
   SecurityInfoMissingError = Class.new(StandardError)
 
+  # Needs no API key, so it can stand in for an enabled provider that can't be built
+  KEYLESS_FALLBACK_PROVIDER = "yahoo_finance"
+
   class_methods do
-    # Returns all enabled and configured securities providers
+    # Returns all enabled and configured securities providers. When the first
+    # enabled provider can't be built (e.g. no API key), the keyless Yahoo
+    # Finance provider takes its place, unless that is already enabled. Only
+    # the first position is substituted, so the substitute is the default for
+    # securities without an assigned provider; price_data_provider still sends
+    # crypto to an enabled crypto provider such as Binance.
     def providers
-      Setting.enabled_securities_providers.filter_map do |name|
-        Provider::Registry.for_concept(:securities).get_provider(name.to_sym)
-      rescue Provider::Registry::Error
-        nil
+      names = Setting.enabled_securities_providers
+      substitute = !names.include?(KEYLESS_FALLBACK_PROVIDER)
+      unbuilt = []
+
+      built = names.each_with_index.filter_map do |name, index|
+        provider = build_provider(name)
+        unbuilt << name unless provider
+        next provider if provider || !substitute || index.positive?
+
+        :substitute
       end
+      return built unless built.first == :substitute
+
+      log_keyless_substitution(unbuilt)
+      built[0] = build_provider(KEYLESS_FALLBACK_PROVIDER)
+      built.compact
+    end
+
+    # True when provider_instance is Yahoo standing in for providers that
+    # can't be built, rather than a Yahoo the user enabled.
+    def keyless_substitute?(provider_instance)
+      provider_key_for(provider_instance) == KEYLESS_FALLBACK_PROVIDER &&
+        !Setting.enabled_securities_providers.include?(KEYLESS_FALLBACK_PROVIDER)
     end
 
     # Backward compat: first enabled provider
@@ -84,22 +110,32 @@ module Security::Provided
         end
 
         provider_key = provider_key_for(active_providers[idx])
+        # The keyless substitute's key is never stored, so a security found
+        # through it follows providers.first and moves to the configured
+        # provider once that can be built. Its ticker is stored without Yahoo's
+        # exchange suffix (SAP.DE becomes SAP on XETR), so that provider gets
+        # the symbol it expects; Yahoo re-adds the suffix from the MIC.
+        keyless_substitute = keyless_substitute?(active_providers[idx])
+        provider_key = nil if keyless_substitute
 
         provider_results.each do |ps|
+          ticker = keyless_substitute ? strip_yahoo_suffix(ps[:symbol], ps[:exchange_operating_mic]) : ps[:symbol]
+
           # Dedup key includes provider so the same ticker on the same exchange can
           # appear once per provider — the user picks which provider's price feed
           # they want and that choice is stored in price_provider.
-          dedup_key = "#{ps[:symbol]}|#{ps[:exchange_operating_mic]}|#{provider_key}".upcase
+          dedup_key = "#{ticker}|#{ps[:exchange_operating_mic]}|#{provider_key}".upcase
           next if seen_keys.include?(dedup_key)
           seen_keys.add(dedup_key)
 
           security = Security.new(
-            ticker: ps[:symbol],
+            ticker: ticker,
             name: ps[:name],
             logo_url: ps[:logo_url],
             exchange_operating_mic: ps[:exchange_operating_mic],
             country_code: ps[:country_code],
             search_currency: ps[:currency],
+            search_isin: ps[:isin],
             price_provider: provider_key
           )
           all_results << security
@@ -114,6 +150,26 @@ module Security::Provided
     end
 
     private
+      def build_provider(name)
+        Provider::Registry.for_concept(:securities).get_provider(name.to_sym)
+      rescue Provider::Registry::Error
+        nil
+      end
+
+      def strip_yahoo_suffix(symbol, exchange_operating_mic)
+        suffix = Provider::YahooFinance::EXCHANGE_CONFIG.dig(exchange_operating_mic, :yahoo_suffix)
+        suffix && symbol.end_with?(suffix) ? symbol.delete_suffix(suffix) : symbol
+      end
+
+      # Logs once per set of providers that can't be built, naming all of them.
+      def log_keyless_substitution(names)
+        @logged_keyless_substitutions ||= Concurrent::Set.new
+        listed = names.join(", ")
+        return unless @logged_keyless_substitutions.add?(listed)
+
+        Rails.logger.info("Securities provider #{listed} can't be built; using #{KEYLESS_FALLBACK_PROVIDER} in its place")
+      end
+
       def provider_key_for(provider_instance)
         provider_instance.class.name.demodulize.underscore
       end
@@ -131,7 +187,8 @@ module Security::Provided
           response.data.map do |ps|
             { symbol: ps.symbol, name: ps.name, logo_url: ps.logo_url,
               exchange_operating_mic: ps.exchange_operating_mic, country_code: ps.country_code,
-              currency: ps.respond_to?(:currency) ? ps.currency : nil }
+              currency: ps.respond_to?(:currency) ? ps.currency : nil,
+              isin: ps.respond_to?(:isin) ? ps.isin : nil }
           end
         end
       rescue => e
@@ -139,8 +196,25 @@ module Security::Provided
         nil
       end
 
+      ISIN_FORMAT = /\A[A-Z]{2}[A-Z0-9]{9}\d\z/
+
+      # True when the query is a well-formed ISIN: 2 letters, 9 alphanumerics and a
+      # check digit (letters expand to two digits, then the Luhn check applies).
+      def isin_query?(query)
+        return false unless query.match?(ISIN_FORMAT)
+
+        digits = query.chars.map { |c| c.match?(/\d/) ? c : (c.ord - 55).to_s }.join
+        sum = digits.reverse.chars.each_with_index.sum do |c, i|
+          n = c.to_i
+          n *= 2 if i.odd?
+          n > 9 ? n - 9 : n
+        end
+        (sum % 10).zero?
+      end
+
       # Scores and sorts search results so the most relevant matches appear first.
       # Scoring criteria (lower = better):
+      #  -1: the query is a valid ISIN and the result carries that exact ISIN
       #   0: exact ticker match
       #   1: ticker starts with query
       #   2: name contains query
@@ -149,10 +223,13 @@ module Security::Provided
       def rank_search_results(results, symbol, country_code)
         query = symbol.upcase
         user_country = country_code&.upcase
+        isin_search = isin_query?(query)
 
         results.sort_by do |s|
           ticker_up = s.ticker.upcase
-          relevance = if ticker_up == query
+          relevance = if isin_search && s.search_isin.present? && s.search_isin.upcase == query
+            -1
+          elsif ticker_up == query
             0
           elsif ticker_up.start_with?(query)
             1
@@ -181,7 +258,19 @@ module Security::Provided
       return assigned if assigned.present?
       return nil # assigned provider is unavailable — don't silently fall back
     end
-    self.class.providers.first
+
+    candidates = self.class.providers
+    default = candidates.first
+    return default unless default && self.class.keyless_substitute?(default)
+
+    # Yahoo is standing in for a provider with no key. It serves the shares,
+    # ETFs and funds that provider would have priced. Crypto goes to an
+    # enabled crypto provider (Binance), and a listing Yahoo can't resolve is
+    # skipped rather than priced as another one (BHP alone is the NYSE ADR).
+    return candidates.find { |provider| provider.is_a?(Provider::BinancePublic) } if crypto_listing?
+    return default if Provider::YahooFinance.venue_supported?(exchange_operating_mic, ticker: ticker)
+
+    nil
   end
 
   # Returns the health status of this security's provider link.
@@ -197,6 +286,13 @@ module Security::Provided
     return :stale if failed_fetch_count.to_i > 0
     :ok
   end
+
+  # A crypto asset as either form stores it: a Binance listing (crypto?) or
+  # the CRYPTO:BTC ticker the holdings processors write without a MIC.
+  def crypto_listing?
+    crypto? || ticker.to_s.start_with?(Provider::BinancePublic::CRYPTO_PREFIX)
+  end
+  private :crypto_listing?
 
   def find_or_fetch_price(date: Date.current, cache: true)
     price = prices.find_by(date: date)

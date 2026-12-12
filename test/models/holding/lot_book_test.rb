@@ -4,8 +4,8 @@ require "minitest/mock"
 class Holding::LotBookTest < ActiveSupport::TestCase
   include EntriesTestHelper
 
-  # Holding::CostBasisTracker exactly as it stood before the lot book, kept here
-  # as the oracle: under the average method the lot book must give the same
+  # The pre-lot tracker implementation, copied exactly and kept here as the
+  # oracle: under the average method the lot book must give the same
   # figure at every step, to the last digit.
   class ReferenceTracker
     def initialize
@@ -68,7 +68,22 @@ class Holding::LotBookTest < ActiveSupport::TestCase
 
     def add_unknown(*, **); end
 
+    # A user's figure covering every unit held: the pool restarts at it.
+    def restate(unit_cost, held_qty:, **)
+      reset
+      @total_qty = held_qty.to_d
+      @total_cost = unit_cost.to_d * @total_qty
+    end
+
+    def lots
+      []
+    end
+
     def settle_opening(*, **); end
+
+    def unpriced?
+      @unknown
+    end
   end
 
   THIRD = BigDecimal("10") / 3
@@ -84,8 +99,8 @@ class Holding::LotBookTest < ActiveSupport::TestCase
       [ :buy, 10, 10 ], [ :buy, BigDecimal("13.37"), 20 ], [ :sell, THIRD ], [ :split, Rational(3, 1) ],
       [ :sell, THIRD ], [ :buy, BigDecimal("7.77"), 1 ], [ :split, Rational(1, 7) ], [ :sell, BigDecimal("0.123") ]
     ],
-    "an unknown price, an oversell and a transfer lot" => [
-      [ :buy, 10, 5 ], [ :unknown, 4 ], [ :buy, nil, 2 ], [ :sell, 3 ], [ :sell, 100 ], [ :buy, 9, 3 ],
+    "an unknown price and a transfer lot" => [
+      [ :buy, 10, 5 ], [ :unknown, 4 ], [ :buy, nil, 2 ], [ :sell, 3 ], [ :buy, 9, 3 ],
       [ :unknown, 2 ], [ :sell, 1 ]
     ]
   }.freeze
@@ -233,8 +248,70 @@ class Holding::LotBookTest < ActiveSupport::TestCase
     assert_equal %w[buy transfer], book.lots.map(&:source_id)
   end
 
-  test "the tracker keeps its public interface" do
-    tracker = Holding::CostBasisTracker.new
+  test "a user's figure sets the cost of every open lot, a transfer lot included" do
+    book = Holding::LotBook.new
+    book.apply(BigDecimal("100"), 1, source_id: "buy")
+    book.add_unknown(1, source_id: "transfer")
+
+    book.restate(BigDecimal("150"), held_qty: 2)
+
+    assert_equal [ [ "buy", 1, 150 ], [ "transfer", 1, 150 ] ], book.lots.map { |lot| [ lot.source_id, lot.qty, lot.unit_cost ] }
+    assert_equal 150, book.average_cost
+  end
+
+  # The figure covers the units it was set for. The units beyond them are the
+  # latest entered, which keep their own cost beside it.
+  test "units beyond a user's figure keep the cost of the latest entered lots" do
+    book = Holding::LotBook.new
+    book.apply(BigDecimal("100"), 1, source_id: "entered-later")
+    book.apply(BigDecimal("200"), 1, source_id: "entered-first")
+    entered = { "entered-first" => 0, "entered-later" => 1 }
+
+    book.restate(BigDecimal("150"), held_qty: 2, covered_qty: 1) { |lot| entered[lot.source_id] }
+
+    assert_equal [ [ "entered-later", 1, 100 ], [ "entered-first", 1, 150 ] ], book.lots.map { |lot| [ lot.source_id, lot.qty, lot.unit_cost ] }
+    assert_equal 125, book.average_cost, "(150 x 1 + 100 x 1) / 2"
+  end
+
+  test "a lot of unknown cost beyond a user's figure leaves the average unknown" do
+    book = Holding::LotBook.new
+    book.apply(BigDecimal("200"), 1, source_id: "buy")
+    book.add_unknown(1, source_id: "transfer")
+    entered = { "buy" => 0, "transfer" => 1 }
+
+    book.restate(BigDecimal("150"), held_qty: 2, covered_qty: 1) { |lot| entered[lot.source_id] }
+
+    assert_nil book.average_cost
+  end
+
+  # Lots of equal rank, such as lots with no source entry or the two pieces
+  # of a lot split by an earlier figure, are taken latest in the book first.
+  test "units beyond a user's figure come from the latest of equally ranked lots" do
+    ranks = [ 1, 2, 1, 2, 2, 0, 1, 2, 2, 2, 1, 0, 0, 0, 1, 0, 2 ]
+    book = Holding::LotBook.new
+    ranks.each_index { |index| book.apply(BigDecimal(index + 1), 1, source_id: index) }
+
+    book.restate(BigDecimal("100"), held_qty: ranks.size, covered_qty: ranks.size - 1) { |lot| ranks[lot.source_id] }
+
+    assert_equal [ 100 ] * 16 + [ 17 ], book.lots.map(&:unit_cost), "the last rank-2 lot in the book keeps its cost"
+  end
+
+  # A linked account can hold units from before its first imported trade,
+  # which no lot represents; the figure covers them too.
+  test "a user's figure covers units held beyond the lots" do
+    book = Holding::LotBook.new
+    book.apply(BigDecimal("200"), 1, source_id: "buy")
+
+    book.restate(BigDecimal("150"), held_qty: 3)
+    book.apply(BigDecimal("190"), 1, source_id: "later")
+
+    assert_equal 160, book.average_cost, "(150 x 3 + 190 x 1) / 4"
+  end
+
+  # The name Holding::CostBasisTracker is gone with this PR: the alias existed
+  # only for the parity suite's oracle, which now lives on the copied class.
+  test "the lot book keeps the tracker's public interface" do
+    tracker = Holding::LotBook.new
     tracker.apply(BigDecimal("100"), BigDecimal("10"))
     tracker.buy(BigDecimal("200"), BigDecimal("10"))
     tracker.sell(BigDecimal("-5"))
@@ -323,21 +400,93 @@ class Holding::LotBookTest < ActiveSupport::TestCase
     end
   end
 
+  # A short position has no open lots; the shortfall it leaves is filled before
+  # a later acquisition opens one.
   test "sum of open lot qty equals the trade-driven position on every date" do
     travel_to Time.zone.local(2024, 6, 10, 12) do
       build_forward_fixture
-      probe = PartitionProbe.new(@account, security_ids: [ @parcels.id, @transferred.id, @split.id ])
+      probe = PartitionProbe.new(@account, security_ids: [ @parcels.id, @transferred.id, @split.id, @negative.id ])
 
       probe.calculate
 
-      assert_equal (d(1)..d(10)).count * 3, probe.checks.size, "every date for each of the three positions"
+      assert_equal (d(1)..d(10)).count * 4, probe.checks.size, "every date for each of the four positions"
       probe.checks.each do |date, security_id, position, open_qty|
-        assert_equal position.to_d, open_qty, "#{Security.find(security_id).ticker} on #{date}"
+        assert_equal [ position.to_d, 0 ].max, open_qty, "#{Security.find(security_id).ticker} on #{date}"
       end
+      assert(probe.checks.any? { |date, id, position, _| id == @negative.id && date == d(3) && position.zero? },
+        "the transfer brings the short position back to zero")
       # Every movement kind is crossed: buy, sell, transfer, split.
       assert(probe.checks.any? { |_, id, position, _| id == @split.id && position == 81 }, "after the 3-for-1 split and the sales")
       assert(probe.checks.any? { |_, id, position, _| id == @transferred.id && position == 15 }, "the transfer lot is counted")
     end
+  end
+
+  test "selling exactly to zero stays known — the reopen after a clean close is not unknown" do
+    book = Holding::LotBook.new
+    book.apply(BigDecimal("10"), 5, source_id: "a", acquired_on: Date.new(2024, 1, 1))
+
+    book.apply(nil, -5)
+    book.apply(BigDecimal("20"), 1, source_id: "b", acquired_on: Date.new(2024, 2, 1))
+
+    assert_equal BigDecimal("20"), book.average_cost
+  end
+
+  test "relief that rounds a lot away keeps the open sum exact" do
+    tiny = BigDecimal("1e-18")
+    book = Holding::LotBook.new
+    [ 3, 3, 3, 3, 3, 3, 2 ].each_with_index do |units, index|
+      book.apply(10, units * tiny, source_id: "buy-#{index}", acquired_on: Date.new(2024, 1, 1))
+    end
+
+    book.apply(10, -16 * tiny)
+
+    assert_equal 4 * tiny, book.open_qty
+    assert(book.lots.all? { |lot| lot.qty.positive? })
+  end
+
+  test "relief that rounds every lot down gives the rest to the last lot" do
+    book = Holding::LotBook.new
+    3.times { |index| book.apply(10, 1, source_id: "buy-#{index}", acquired_on: Date.new(2024, 1, 1)) }
+
+    book.apply(10, -2)
+
+    assert_equal 1, book.open_qty
+    assert_equal [ BigDecimal("0.333333333333333333"), BigDecimal("0.333333333333333333"), BigDecimal("0.333333333333333334") ],
+                 book.lots.map(&:qty)
+  end
+
+  test "repeated partial relief keeps lot quantities at the trade scale and the open sum exact" do
+    book = Holding::LotBook.new
+    book.apply(BigDecimal("1"), 1, source_id: "a", acquired_on: Date.new(2024, 1, 1))
+    book.apply(BigDecimal("1"), 2, source_id: "b", acquired_on: Date.new(2024, 1, 2))
+
+    # Five halves of the open position: the first relief divides by three, so
+    # every lot quantity is a non-terminating decimal from there on.
+    5.times { book.apply(nil, -BigDecimal("0.5")) }
+
+    assert_equal BigDecimal("0.5"), book.open_qty, "the last-lot drift correction keeps the open sum exact"
+    book.lots.each do |lot|
+      decimals = lot.qty.to_s("F").split(".").last.to_s.length
+      assert_operator decimals, :<=, Security::Split::QTY_SCALE,
+        "lot #{lot.source_id} has #{decimals} decimal places after five partial sells"
+    end
+  end
+
+  test "an uncovered sale leaves a shortfall that the next acquisition fills before any lot opens" do
+    book = Holding::LotBook.new
+    book.apply(BigDecimal("10"), 5, source_id: "a", acquired_on: Date.new(2024, 1, 1))
+
+    book.apply(nil, -100)
+    assert_empty book.lots, "the ledger closes what it can"
+
+    book.apply(BigDecimal("12"), 3, source_id: "tiny", acquired_on: Date.new(2024, 2, 1))
+    assert_empty book.lots, "3 of the 95 missing units are absorbed, not opened"
+
+    book.apply(BigDecimal("12"), 100, source_id: "fill", acquired_on: Date.new(2024, 3, 1))
+    assert_equal [ BigDecimal("8") ], book.lots.map(&:qty), "only the remainder opens a lot: 100 minus the 92 still missing"
+    assert_equal BigDecimal("8"), book.open_qty
+    assert_equal %w[fill], book.lots.map(&:source_id)
+    assert_equal BigDecimal("12"), book.average_cost, "the filled units carry the filling trade's cost"
   end
 
   class PartitionProbe < Holding::ForwardCalculator

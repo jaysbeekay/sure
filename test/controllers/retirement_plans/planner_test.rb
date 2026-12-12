@@ -55,6 +55,27 @@ class RetirementPlans::PlannerTest < ActionDispatch::IntegrationTest
     assert_select "[data-planner-outcome='fire'][data-retirement-year='#{Date.current.year}']"
   end
 
+  # With no years to plan there is nothing to project: no table, no outcome
+  # and no Monte Carlo run, rather than a negative retirement age or a plan
+  # that "lasts" without withdrawing anything.
+  test "a plan with no years to plan, or retiring after its end age, shows nothing to project" do
+    plan = RetirementPlan.create!(user: @user, birth_year: Date.current.year + 1, mode: "fire")
+    RetirementPlan.any_instance.expects(:enqueue_monte_carlo).never
+
+    get retirement_plan_url
+    assert_response :success
+    assert_select "[data-planner-needs='horizon']"
+    assert_select "[data-planner-outcome]", count: 0
+    assert_select "#retirement-planner-table", count: 0
+
+    plan.update!(mode: "traditional", birth_year: 1980, end_age: 85, retirement_date: Date.new(2066, 1, 1))
+
+    get retirement_plan_url
+    assert_response :success
+    assert_select "[data-planner-needs='horizon']"
+    assert_select "#retirement-planner-table", count: 0
+  end
+
   test "opening the planner seeds nothing and writes nothing" do
     RetirementPlan.create!(user: @user, birth_year: 1980, retirement_date: Date.new(2045, 1, 1))
 

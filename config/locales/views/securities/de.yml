@@ -13,6 +13,7 @@ de:
       mfapi: MFAPI.in
       binance_public: Binance
       moex_public: MOEX
+      mansa: "Mansa"
     classification:
       saved: Klassifizierung gespeichert.
       reset_done: Klassifizierung zurückgesetzt. Anbieter können sie beim nächsten Abgleich wieder setzen.

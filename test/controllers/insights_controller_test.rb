@@ -40,7 +40,7 @@ class InsightsControllerTest < ActionDispatch::IntegrationTest
 
     # The fixture user has AI enabled; without this the job could call a real
     # provider. The template body is what is under test.
-    Provider::Registry.stubs(:preferred_llm_provider).returns(nil)
+    use_no_ai
 
     assert_no_difference -> { DebugLogEntry.where(category: "insights").count } do
       travel_to Date.new(2024, 3, 14) do
@@ -76,7 +76,7 @@ class InsightsControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "insight cards offer Dig in with AI, which opens a new chat about the insight" do
-    Provider::Registry.stubs(:preferred_llm_provider).returns(mock)
+    Assistant.stubs(:builtin_provider).returns(mock)
 
     get insights_url
 
@@ -85,7 +85,7 @@ class InsightsControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "insight cards hide Dig in with AI without an LLM provider" do
-    Provider::Registry.stubs(:preferred_llm_provider).returns(nil)
+    Assistant.stubs(:builtin_provider).returns(nil)
 
     get insights_url
 

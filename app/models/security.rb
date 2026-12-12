@@ -2,7 +2,7 @@ class Security < ApplicationRecord
   include Provided, PlanRestrictionTracker
 
   # Transient attribute for search results -- not persisted
-  attr_accessor :search_currency
+  attr_accessor :search_currency, :search_isin
 
   # ISO 10383 MIC codes mapped to user-friendly exchange names
   # Source: https://www.iso20022.org/market-identifier-codes
@@ -12,7 +12,13 @@ class Security < ApplicationRecord
   # Legacy non-ISO values previously persisted as exchange_operating_mic
   # (e.g. raw EODHD exchange codes) mapped to their ISO MIC.
   MIC_ALIASES = {
-    "WAR" => "XWAR"
+    "WAR" => "XWAR",
+    "GER" => "XETR", # Yahoo search code for Xetra, stored before it was mapped
+    # Yahoo search codes for Canadian venues, stored before they were mapped
+    "VAN" => "XTSX", "CNQ" => "XCNQ", "NEO" => "NEOE",
+    # Raw EODHD codes that Provider::Eodhd still accepts for rows stored before it mapped them
+    "F" => "XFRA", "BR" => "XBRU", "LS" => "XLIS", "VI" => "XWBO", "IR" => "XDUB",
+    "BE" => "XBER", "DU" => "XDUS", "HM" => "XHAM", "HA" => "XHAN", "MU" => "XMUN", "STU" => "XSTU"
   }.freeze
 
   KINDS = %w[standard cash].freeze
@@ -112,11 +118,13 @@ class Security < ApplicationRecord
   has_many :prices, dependent: :destroy
   has_many :splits, dependent: :destroy
   # A security row is shared by every family that holds the instrument, but a
-  # `Tag` carries `family_id` -- so a tagging is only reachable through its
-  # owning family's tags. That makes tags the family-scoped counterpart to the
-  # classification columns, which are shared.
+  # Tag belongs to one family, so a tagging is reachable only through its
+  # owning family's tags. Read one family's with #tags_for and write them with
+  # #set_tags_for. There is deliberately no `has_many :tags, through:`: its
+  # generated `tags=`, `tag_ids=` and `tags <<` know nothing about families,
+  # and would delete other families' taggings or attach a tag the family does
+  # not own.
   has_many :taggings, as: :taggable, dependent: :destroy
-  has_many :tags, through: :taggings
   has_many :constituents, class_name: "Security::Constituent", dependent: :destroy
   has_many :classification_proposals, class_name: "Security::ClassificationProposal", dependent: :destroy
 
@@ -160,39 +168,45 @@ class Security < ApplicationRecord
     kind == "cash"
   end
 
+  # `family`'s tags on this security, and no other family's.
+  def tags_for(family)
+    family.tags.where(id: taggings.select(:tag_id))
+  end
+
   # Replaces only `family`'s tags on this security.
   #
-  # `tags` spans every family, because the security row does -- so the obvious
-  # `security.tags = ...` would delete other families' taggings on the same
-  # instrument. Ids are resolved through `family.tags` rather than `Tag`, which
-  # is also what stops a crafted request attaching a tag this family does not
-  # own: the security is shared, so that would publish the tag's name to
-  # everyone else holding it.
+  # A wholesale replace would delete other families' taggings on the same
+  # instrument, because the row is shared. Ids are resolved through
+  # `family.tags` rather than `Tag`, so a tag this family does not own is
+  # never attached: that would show its name to every family holding the
+  # security.
+  #
+  # Lock order is security (FOR UPDATE), then tags (FOR SHARE), then taggings.
+  # `Tag#replace_and_destroy!` takes taggings then the tag, so the two can
+  # deadlock on the same security and tag, and PostgreSQL then aborts one of
+  # them with a deadlock error. A new writer should take the locks in this
+  # order.
   def set_tags_for(family, tag_ids)
-    wanted = family.tags.where(id: Array(tag_ids).reject(&:blank?)).pluck(:id)
+    # `with_lock` reloads the row, which an unsaved security does not have.
+    raise ArgumentError, "save the security before tagging it" unless persisted?
+
     mine = family.tags.select(:id)
 
-    # `with_lock` rather than a bare transaction: this is a check-then-insert on
-    # a row every family shares, and `taggings` has no unique index to refuse a
-    # duplicate. Two concurrent saves could both pass the `reload.pluck` check
-    # and both create the same tagging. Locking the security serialises edits to
-    # one instrument without touching anyone else's.
+    # A check-then-insert on a row every family shares. The unique index on
+    # taggings refuses a duplicate, so without the lock two concurrent saves
+    # of the same tag would fail one of them rather than both succeed. The
+    # lock also reloads the record, so no stale association survives.
     with_lock do
+      # Read inside the lock and FOR SHARE: the security's row lock does not
+      # cover the tags, so without it a tag deleted between this read and the
+      # insert below would fail the insert. A concurrent delete of a wanted
+      # tag now waits for this write to commit.
+      wanted = family.tags.where(id: Array(tag_ids).reject(&:blank?)).lock("FOR SHARE").pluck(:id)
+
       taggings.where(tag_id: mine).where.not(tag_id: wanted).destroy_all
-      # Scoped to `wanted` rather than reloading every tagging on the security:
-      # a tag id outside `wanted` cannot change the subtraction, and this row is
-      # shared by every family holding the instrument, so the unscoped read grew
-      # with how popular the security is rather than with what this family asked
-      # for. Raised by Codacy on #198. `where` queries rather than reading the
-      # loaded association, so it still sees the destroy above.
       already = taggings.where(tag_id: wanted).pluck(:tag_id)
       (wanted - already).each { |id| taggings.create!(tag_id: id) }
     end
-
-    # Both associations, because the reload that used to refresh `taggings` is
-    # gone with the unscoped read.
-    taggings.reset
-    tags.reset
   end
 
   # Derived rather than stored: developed/emerging is a property of the country,
@@ -231,13 +245,15 @@ class Security < ApplicationRecord
   # - With no domain, a stored provider logo (e.g. T-Invest's CDN for MOEX
   #   instruments) is authoritative and beats the ticker-only Brandfetch
   #   lettermark placeholder.
+  # A stored Brandfetch logo_url is rewritten to the current size and client
+  # id, since holdings and the API render this value without transforming it.
   def display_logo_url
     if crypto?
-      self.class.brandfetch_crypto_url(crypto_base_asset).presence || logo_url.presence
+      self.class.brandfetch_crypto_url(crypto_base_asset).presence || stored_logo_url
     elsif website_url.present?
-      brandfetch_icon_url.presence || logo_url.presence
+      brandfetch_icon_url.presence || stored_logo_url
     else
-      logo_url.presence || brandfetch_icon_url.presence
+      stored_logo_url || brandfetch_icon_url.presence
     end
   end
 
@@ -333,6 +349,25 @@ class Security < ApplicationRecord
     Money.new(@current_price.price, @current_price.currency)
   end
 
+  # The current price in `currency`. A quote comes in the listing's currency,
+  # which need not be the one a trade or position is carried in. Converted at
+  # the quote's own date, as the holdings are. nil when there is no price or no
+  # rate to convert it at, rather than the unconverted figure read as if it
+  # were in `currency`. Memoised per currency, a miss included, because a page
+  # asks for the same figure more than once and a missing rate is a provider
+  # call each time.
+  #
+  # A page listing several securities passes one `rates` hash to all of them,
+  # so quotes in the same currency on the same day share one rate lookup
+  # instead of each making its own.
+  def current_price_in(currency, rates: {})
+    @current_price_in ||= {}
+    return @current_price_in[currency] if @current_price_in.key?(currency)
+
+    price = current_price
+    @current_price_in[currency] = price && convert_quote(price, currency, rates)
+  end
+
   # Stores user-supplied closes for a security no provider tracks. See Security::ManualPriceImport.
   def import_manual_prices!(rows, accounts:)
     Security::ManualPriceImport.new(security: self, rows: rows, accounts: accounts).import!
@@ -353,7 +388,8 @@ class Security < ApplicationRecord
       exchange_operating_mic: exchange_operating_mic,
       country_code: country_code,
       price_provider: price_provider,
-      currency: search_currency
+      currency: search_currency,
+      isin: search_isin
     )
   end
 
@@ -365,6 +401,24 @@ class Security < ApplicationRecord
   end
 
   private
+    def convert_quote(price, currency, rates)
+      to = Money::Currency.new(currency).iso_code
+      return price if price.currency.iso_code == to
+
+      date = @current_price&.date || Date.current
+      key = [ price.currency.iso_code, to, date ]
+      rate = rates.fetch(key) do
+        rates[key] = ExchangeRate.find_or_fetch_rate(from: key.first, to: to, date: date)&.rate
+      end
+      return nil unless rate&.positive?
+
+      price.exchange_to(to, date: date, custom_rate: rate)
+    end
+
+
+    def stored_logo_url
+      Setting.transform_brand_fetch_url(logo_url).presence
+    end
 
     def extract_domain(url)
       uri = URI.parse(url)
@@ -465,7 +519,12 @@ class Security < ApplicationRecord
 
     def upcase_symbols
       self.ticker = ticker.upcase
-      self.exchange_operating_mic = self.class.canonical_exchange_operating_mic(exchange_operating_mic) if exchange_operating_mic.present?
+      # Only canonicalize a MIC being written. A stored legacy alias is upgraded by
+      # find_by_ticker_and_exchange, which checks for a canonical twin first;
+      # rewriting it on an unrelated save would collide with that twin.
+      if exchange_operating_mic.present? && will_save_change_to_exchange_operating_mic?
+        self.exchange_operating_mic = self.class.canonical_exchange_operating_mic(exchange_operating_mic)
+      end
     end
 
     def should_generate_logo?
@@ -496,5 +555,6 @@ class Security < ApplicationRecord
       return unless price_provider_changed?
       return if first_provider_price_on_changed?
       self.first_provider_price_on = nil
+      self.first_provider_price_source = nil
     end
 end
