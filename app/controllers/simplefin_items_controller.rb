@@ -139,8 +139,7 @@ class SimplefinItemsController < ApplicationController
   # Starts a balances-only sync for this SimpleFin item
   def balances
     # Create a Sync and enqueue it to run asynchronously with a runtime-only flag
-    # data marks it so Sync.joinable never folds a full sync request into it
-    sync = @simplefin_item.syncs.create!(status: :pending, data: { "balances_only" => true })
+    sync = @simplefin_item.syncs.create!(status: :pending)
     SyncJob.perform_later(sync, balances_only: true)
 
     respond_to do |format|
