@@ -20,7 +20,8 @@
   <%= render DS::Card.new do %>
     <%= render RetirementPlans::PlannerComponent.new(
       plan: @retirement_plan, simulation: @simulation, solution: @solution,
-      currency: Current.user.family.currency, milestones: @milestones
+      currency: Current.user.family.currency, milestones: @milestones,
+      needs_spending: @needs_spending
     ) %>
   <% end %>
 
