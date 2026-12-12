@@ -17,13 +17,11 @@ class RuleJob < ApplicationJob
       execution_type: execution_type,
       ignore_attribute_locks: ignore_attribute_locks
     )
-    runner.run
+    rule_runs = runner.run
 
     # The RuleRun records the failure; re-raise so the job is marked failed.
-    # Only the applied rule's own error does: a failing rule above is only
-    # recorded, because a retry would re-run all rules above as well, and an AI
-    # job that failed the run has already recorded its error there.
-    error = runner.error_for(rule)
-    raise error if error
+    # A failing rule above is only recorded, because a retry would re-run all
+    # rules above as well. The applied rule runs last, so its error is last.
+    raise runner.errors.last if rule_runs.last&.status == "failed"
   end
 end

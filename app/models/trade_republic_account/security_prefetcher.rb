@@ -37,7 +37,7 @@ class TradeRepublicAccount::SecurityPrefetcher
     end
 
     def trade_listings
-      return {} unless @trade_republic_account.portfolio? || @trade_republic_account.pea?
+      return {} unless @trade_republic_account.portfolio?
 
       Array(@trade_republic_account.raw_timeline_payload).each_with_object({}) do |event, map|
         next unless event.is_a?(Hash)

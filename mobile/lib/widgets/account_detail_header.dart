@@ -9,7 +9,6 @@ import '../providers/auth_provider.dart';
 import '../providers/privacy_provider.dart';
 import '../services/account_detail_service.dart';
 import '../l10n/app_localizations.dart';
-import '../utils/account_type_label.dart';
 import '../utils/money_masker.dart';
 
 class AccountDetailHeader extends StatefulWidget {
@@ -177,8 +176,7 @@ class _AccountDetailHeaderState extends State<AccountDetailHeader> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        localizedAccountType(
-                            AppLocalizations.of(context), _account.accountType),
+                        _account.displayAccountType,
                         style: Theme.of(context).textTheme.labelLarge?.copyWith(
                               color: colorScheme.onSurfaceVariant,
                             ),
