@@ -8,11 +8,8 @@
 class RetirementPlans::PlannerComponent < ViewComponent::Base
   attr_reader :plan, :simulation, :solution, :currency, :milestones
 
-  # `needs_spending` when the plan has no recurring spending to retire on
-  # (RetirementPlan#retirement_spending?): any year would last.
-  def initialize(plan:, simulation:, solution:, currency:, milestones: [], needs_spending: false)
+  def initialize(plan:, simulation:, solution:, currency:, milestones: [])
     @plan = plan
-    @needs_spending = needs_spending
     @simulation = simulation
     @solution = solution
     @currency = currency
@@ -27,7 +24,6 @@ class RetirementPlans::PlannerComponent < ViewComponent::Base
   def missing_input
     return :birth_year if plan.birth_year.nil?
     return :retirement_date if !fire? && plan.retirement_date.nil?
-    return :spending if @needs_spending
     # Born after this year, an end age already past, or retiring after it.
     return :years if fire? ? solution.nil? : simulation.nil?
 

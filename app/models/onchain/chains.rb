@@ -59,7 +59,7 @@ module Onchain
         )
       end
 
-      def token_asset(symbol:, name:, decimals:, quantity:, contract:, notable: false, usd_price: nil)
+      def token_asset(symbol:, name:, decimals:, quantity:, contract:, notable: false)
         raise Error, "#{key} does not support tokens" unless supports_tokens?
 
         Onchain::Asset.token(
@@ -69,8 +69,7 @@ module Onchain
           decimals: decimals,
           quantity: quantity,
           contract: contract,
-          notable: notable,
-          usd_price: usd_price
+          notable: notable
         )
       end
     end
