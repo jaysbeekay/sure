@@ -24,7 +24,21 @@ class ProxyConfigurableTest < ActiveSupport::TestCase
     end
   end
 
+  test "a trailing root dot is dropped before the loopback check, which never looks a name up" do
+    IPSocket.expects(:getaddress).never
+    env = { "HTTPS_PROXY" => PROXY }
+
+    %w[http://localhost.:8080 http://LOCALHOST.:8080 http://127.0.0.1.:8080 http://[::1]:8080].each do |url|
+      assert_nil ProxyConfigurable.url_for(url, env:), url
+    end
+    %w[http://ip6-localhost:8080 http://localhost.example.test:8080 http://localhost..:8080].each do |url|
+      assert_equal PROXY, ProxyConfigurable.url_for(url, env:), url
+    end
+  end
+
   test "NO_PROXY matches the host as written, with CIDR blocks" do
+    IPSocket.stubs(:getaddress).with("llm.lan").returns("198.51.100.1")
+    IPSocket.stubs(:getaddress).with("other.lan").returns("198.51.100.2")
     env = { "HTTPS_PROXY" => PROXY, "NO_PROXY" => "llm.lan,10.0.0.0/8" }
 
     assert_nil ProxyConfigurable.url_for("http://llm.lan:8080", env:)
@@ -79,6 +93,22 @@ class ProxyConfigurableTest < ActiveSupport::TestCase
 
     assert_equal "http://proxy.internal:8888", ProxyConfigurable.url_for("https://agent.example.test", env:)
     assert_equal [ "proxy.internal", 8888, nil, nil ], ProxyConfigurable.net_http_args("https://agent.example.test", env:)
+  end
+
+  test "an https:// proxy is warned about and goes direct, since Net::HTTP can't tunnel HTTPS through it" do
+    Rails.logger.expects(:warn).with { |message| message.match?(%r{https:// proxy}) && !message.include?("secret") && !message.include?("proxy.internal") }
+    assert_nil ProxyConfigurable.url_for("https://agent.example.test", env: { "HTTPS_PROXY" => "https://user:secret@proxy.internal:443" })
+
+    Rails.logger.expects(:warn).with { |message| message.match?(%r{https:// proxy}) && !message.include?("secret") }
+    assert_equal [ nil, nil, nil, nil ],
+      ProxyConfigurable.net_http_args("http://llm.lan:8080", env: { "HTTP_PROXY" => "HTTPS://user:secret@proxy.internal:443" })
+  end
+
+  test "an http:// proxy is used without a warning" do
+    Rails.logger.expects(:warn).never
+
+    assert_equal "http://user:pw@proxy.internal:8888",
+      ProxyConfigurable.url_for("https://agent.example.test", env: { "HTTPS_PROXY" => "http://user:pw@proxy.internal:8888" })
   end
 
   test "a proxy that cannot be read is warned about and goes direct" do

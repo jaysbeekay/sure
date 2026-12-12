@@ -4,8 +4,8 @@
 # Ai::Transport::Http: agent discovery, Langfuse exports and Trade Republic sessions. Left to
 # itself, Net::HTTP reads only HTTP_PROXY, even for an HTTPS target, so a setup that sets
 # only HTTPS_PROXY would send those calls direct. It reads HTTPS_PROXY, HTTP_PROXY, NO_PROXY
-# and loopback as Ai::Transport::Http does; the http:// default and the host check below
-# are its own.
+# and loopback as Ai::Transport::Http does; the http:// default, the host check and the
+# trailing root dot below are its own.
 #
 # Usage (extend for class methods, as SslConfigurable):
 #   class MyHttpClient
@@ -39,8 +39,9 @@ module ProxyConfigurable
     # `.agents.example.com` covers `agents.example.com` itself as well as its subdomains.
     # A proxy without a scheme (`proxy.internal:8888`) is read as http://, as curl reads it;
     # one that still has no host is warned about and treated as direct, as
-    # Ai::Transport::Http.proxy_or_warn treats a proxy URL it can't parse. The warning never
-    # carries the value.
+    # Ai::Transport::Http.proxy_or_warn treats a proxy URL it can't parse. An https:// proxy is
+    # warned about and treated as direct too: Net::HTTP starts the target's TLS outside the
+    # proxy's, so no request through it can work. The warnings never carry the value.
     def url_for(url, env: ENV)
       target = parse(url)
       return if target&.host.blank? || loopback?(target.host)
@@ -53,6 +54,10 @@ module ProxyConfigurable
       return if no_proxy && (no_proxy.strip == "*" || !URI::Generic.use_proxy?(target.host, address(target.host, no_proxy), target.port, no_proxy))
 
       proxy = "http://#{proxy}" unless proxy.match?(%r{\A[a-z][a-z\d+.-]*://}i)
+      if proxy.match?(%r{\Ahttps://}i)
+        Rails.logger.warn("[ProxyConfigurable] https:// proxy URL ignored: Net::HTTP can't tunnel HTTPS through it; use http://")
+        return
+      end
       return proxy if parse(proxy)&.host.present?
 
       Rails.logger.warn("[ProxyConfigurable] Invalid proxy URL ignored")
@@ -87,8 +92,11 @@ module ProxyConfigurable
 
       def ip?(value) = IPAddr.new(value).present? rescue false
 
+      # `localhost` or a literal loopback address, either one also with the trailing root dot
+      # (`localhost.`, `127.0.0.1.`). Other names are not looked up, so an alias such as
+      # `ip6-localhost` needs NO_PROXY.
       def loopback?(host)
-        host = host.delete_prefix("[").delete_suffix("]")
+        host = host.delete_prefix("[").delete_suffix("]").delete_suffix(".")
         host.casecmp?("localhost") || IPAddr.new(host).loopback?
       rescue IPAddr::InvalidAddressError
         false
