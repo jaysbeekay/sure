@@ -65,7 +65,7 @@ class Ai::Gate
     def cut? = @cut
 
     def admitted!
-      @since = Ai::CallContext.now
+      @since = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
     # Called once the request's connection is open. A request interrupted before that is shut at once.
@@ -188,7 +188,7 @@ class Ai::Gate
   # A Timeout or a killed thread lands only while the request waits or runs, never between
   # joining the line and the `ensure` that leaves it, so no place or waiter is left behind.
   def hold(lane, feature: nil, job: Ai::CallContext.correlation_id, cancelled: nil, on_place: nil)
-    started = Ai::CallContext.now
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     holder = nil
     Thread.handle_interrupt(Object => :never) do
       holder = join(lane, feature, job, on_place.present?)
@@ -197,7 +197,7 @@ class Ai::Gate
         raise Ai::Error::Cancelled, "cancelled while waiting for the model host" if cancelled&.call
 
         self.class.holding(holder) do
-          waited = Ai::CallContext.now - started
+          waited = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
           if on_place
             on_place.call(waited)
             start(holder)
