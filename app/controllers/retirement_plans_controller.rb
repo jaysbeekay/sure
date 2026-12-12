@@ -15,6 +15,7 @@ class RetirementPlansController < ApplicationController
       @simulation = @retirement_plan.simulation(as_of: @as_of)
     end
 
+    @needs_spending = !@retirement_plan.retirement_spending?(as_of: @as_of)
     @breadcrumbs = [ [ t("breadcrumbs.home"), root_path ], [ t("breadcrumbs.plan"), plan_path ], [ t("breadcrumbs.retirement_plan"), nil ] ]
     @milestones = @simulation ? @retirement_plan.milestones(as_of: @as_of, simulation: @simulation) : []
     # Left out of the figures for want of an exchange rate: an expense left
