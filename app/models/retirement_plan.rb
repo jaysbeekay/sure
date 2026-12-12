@@ -142,9 +142,10 @@ class RetirementPlan < ApplicationRecord
   # The run for this plan: retiring on its date, or in FIRE mode in the
   # expected-returns year. Nil while the plan cannot be simulated, on the
   # same terms as #simulation: unsaved (the seed is the plan's id), no years
-  # to plan, no retirement date, or retirement after the end age.
+  # to plan, no retirement date, or retirement after the end age. Nil too
+  # without recurring spending, which every path would survive.
   def monte_carlo(as_of:)
-    return nil if new_record? || !plannable?(as_of)
+    return nil if new_record? || !plannable?(as_of) || !retirement_spending?(as_of: as_of)
 
     year = monte_carlo_retirement_year(as_of)
     return nil if year.nil? || year > birth_year + end_age
