@@ -2476,6 +2476,24 @@ class CreditCardTest < ActiveSupport::TestCase
     assert_equal Money.new(1212.23, "USD"), summary.forecast
   end
 
+  # A linked card's records hold the provider's 1,200 from 11 Oct, so the
+  # 1,000 is in the balance updates and is owed once: 1,212.23 as above.
+  test "the forecast counts the printed bill once on a linked card the provider has updated" do
+    card = statement_card(close_day: 10, due_day: 26)
+    card.update!(apr: 12)
+    link_to_provider(card.account)
+    add_entry(card.account, Date.new(2026, 9, 20), 200, Transaction.new)
+    add_entry(card.account, Date.new(2026, 10, 10), 200, Valuation.new(kind: "reconciliation"))
+    add_entry(card.account, Date.new(2026, 10, 12), 1200, Valuation.new(kind: "current_anchor"))
+    stored_statement(card, period_end_on: Date.new(2026, 10, 10), closing_balance: 1200)
+    Balance::Materializer.new(card.account, strategy: :reverse).materialize_balances
+
+    summary = card.statement_summary(as_of: Date.new(2026, 10, 16), viewer: users(:family_admin))
+
+    assert_equal Money.new(1000, "USD"), summary.accrued
+    assert_equal Money.new(1212.23, "USD"), summary.forecast
+  end
+
   # The update to 1,300 is the balance from 12 Oct: 1,300, plus
   # (1,200 + 1,300 x 30) x 12% / 365 = 13.22.
   test "the forecast after a balance update to a different figure starts from that figure" do
