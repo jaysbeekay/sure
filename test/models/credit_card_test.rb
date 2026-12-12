@@ -1017,6 +1017,36 @@ class CreditCardTest < ActiveSupport::TestCase
     assert_equal :overdue, day_after.status
   end
 
+  # 10 Sep is due 25 Oct and 10 Oct is due 24 Nov: the 10 Nov close leaves
+  # September's bill with no open deadline, but nothing has covered it.
+  test "an earlier statement unpaid past its deadline stays overdue after the following close" do
+    card = interest_card(close_day: 10, due_day: nil)
+    card.update!(due_days_after_close: 45)
+    charge(card.account, Date.new(2026, 9, 1), 100)
+
+    [ Date.new(2026, 11, 9), Date.new(2026, 11, 10), Date.new(2026, 11, 11) ].each do |as_of|
+      assert_equal Date.new(2026, 10, 25), card.next_payment_due_date(as_of: as_of), as_of.to_s
+      summary = card.statement_summary(as_of: as_of, viewer: users(:family_admin))
+      assert_equal Date.new(2026, 10, 25), summary.due_date, as_of.to_s
+      assert_equal :overdue, summary.status, as_of.to_s
+      assert_equal Money.new(100, "USD"), summary.earlier_bill_remaining, as_of.to_s
+    end
+  end
+
+  test "an overdue earlier statement gives way once a payment after the following close covers it" do
+    card = interest_card(close_day: 10, due_day: nil)
+    card.update!(due_days_after_close: 45)
+    charge(card.account, Date.new(2026, 9, 1), 100)
+    charge(card.account, Date.new(2026, 9, 20), 30)
+    charge(card.account, Date.new(2026, 11, 12), -100)
+
+    as_of = Date.new(2026, 11, 13)
+    assert_equal Date.new(2026, 11, 24), card.next_payment_due_date(as_of: as_of)
+    summary = card.statement_summary(as_of: as_of, viewer: users(:family_admin))
+    assert_equal Date.new(2026, 11, 24), summary.due_date
+    assert_equal Money.new(30, "USD"), summary.earlier_bill_remaining
+  end
+
   test "an earlier statement paid late leaves the bill to the last statement's deadline, not overdue" do
     card = interest_card(close_day: 10, due_day: nil)
     card.update!(due_days_after_close: 45)
@@ -1151,6 +1181,42 @@ class CreditCardTest < ActiveSupport::TestCase
     charge(card.account, Date.new(2026, 9, 20), 200)
     stored_statement(card, period_end_on: Date.new(2026, 10, 10), closing_balance: 1200)
     balance_update(card.account, Date.new(2026, 10, 12), 1200)
+
+    summary = card.statement_summary(as_of: Date.new(2026, 10, 16), viewer: users(:family_admin))
+    assert_equal BigDecimal("2.37"), summary.estimated_interest.amount
+  end
+
+  # A linked card's records are built back from the provider's balance, so
+  # from the day after the 10 Oct close they already hold the printed bill:
+  # 1,200 x 6 days (11-16 Oct) x 12% / 365 = 2.37, not 4.34 with the gap on top.
+  test "a linked card's provider balance after the close replaces the printed gap" do
+    card = statement_card(close_day: 10, due_day: 26)
+    card.update!(apr: 12)
+    link_to_provider(card.account)
+    add_entry(card.account, Date.new(2026, 9, 20), 200, Transaction.new)
+    add_entry(card.account, Date.new(2026, 10, 10), 200, Valuation.new(kind: "reconciliation"))
+    add_entry(card.account, Date.new(2026, 10, 12), 1200, Valuation.new(kind: "current_anchor"))
+    stored_statement(card, period_end_on: Date.new(2026, 10, 10), closing_balance: 1200)
+    Balance::Materializer.new(card.account, strategy: :reverse).materialize_balances
+
+    ends = card.account.balances.where(date: Date.new(2026, 10, 10)..Date.new(2026, 10, 12)).order(:date).pluck(:end_balance)
+    assert_equal [ 200, 1200, 1200 ], ends.map(&:to_i), "the provider's balance reaches back to 11 Oct"
+
+    summary = card.statement_summary(as_of: Date.new(2026, 10, 16), viewer: users(:family_admin))
+    assert_equal Money.new(1000, "USD"), summary.statement_gap
+    assert_equal BigDecimal("2.37"), summary.estimated_interest.amount
+  end
+
+  # The other side: a provider balance from the close leaves the records at
+  # 200 after it, so the gap still applies: 2.37, not 0.39 on the 200.
+  test "a linked card's provider balance from before the cycle leaves the printed gap" do
+    card = statement_card(close_day: 10, due_day: 26)
+    card.update!(apr: 12)
+    link_to_provider(card.account)
+    add_entry(card.account, Date.new(2026, 9, 20), 200, Transaction.new)
+    add_entry(card.account, Date.new(2026, 10, 10), 200, Valuation.new(kind: "current_anchor"))
+    stored_statement(card, period_end_on: Date.new(2026, 10, 10), closing_balance: 1200)
+    Balance::Materializer.new(card.account, strategy: :reverse).materialize_balances
 
     summary = card.statement_summary(as_of: Date.new(2026, 10, 16), viewer: users(:family_admin))
     assert_equal BigDecimal("2.37"), summary.estimated_interest.amount
@@ -2207,6 +2273,16 @@ class CreditCardTest < ActiveSupport::TestCase
 
     # The statement reads the account's balance records, which sync builds from
     # the entries. Tests build them the same way after changing the entries.
+    def link_to_provider(account)
+      item = SimplefinItem.create!(family: account.family, name: "Card link", access_url: "https://example.com/access")
+      provider = item.simplefin_accounts.create!(name: "Card", account_id: "card_#{account.id}", currency: account.currency, account_type: "credit", current_balance: 0)
+      account.account_providers.create!(provider: provider)
+    end
+
+    def add_entry(account, date, amount, entryable)
+      account.entries.create!(name: "Linked test entry", date: date, amount: amount, currency: account.currency, entryable: entryable)
+    end
+
     def materialize_balances(account)
       Balance::Materializer.new(account, strategy: :forward).materialize_balances
     end

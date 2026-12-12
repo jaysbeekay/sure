@@ -270,7 +270,8 @@ class CreditCard < ApplicationRecord
   # each day of the cycle is charged on its recorded balance plus the
   # statement gap (see statement_ledger), up to the first balance update in
   # the cycle: that states the whole balance, so from its date the records
-  # already hold the printed bill.
+  # already hold the printed bill. A linked card's records hold it from the
+  # cycle's first day up to the provider balance's date.
   #
   # nil without an APR, when an entry is in another currency, or when the
   # balance records have not been built yet, end before an entry up to the
@@ -294,7 +295,7 @@ class CreditCard < ApplicationRecord
     balance_days = cycle_balance_days(
       scoped, first_day, last_day,
       offset: statement_gap_amount(last_close, scoped),
-      offset_until: first_reconciliation_on(first_day, last_day)
+      offset_until: statement_gap_until(first_day, last_day)
     )
     return nil if balance_days.nil?
 
@@ -549,7 +550,7 @@ class CreditCard < ApplicationRecord
       earlier_due = payment_due_date_for(earlier_close)
       return :residual if earlier == false && (earlier_due.nil? || earlier_due < as_of)
       # An older statement still open after the last close counts the same way.
-      return :residual if open_earlier_closes(last_close).any? { |close, due| due < as_of && statement_paid_by_due_date?(scoped, close, as_of) == false }
+      return :residual if open_earlier_closes(last_close, scoped, as_of).any? { |close, due| due < as_of && statement_paid_by_due_date?(scoped, close, as_of) == false }
 
       paid ? :grace : :accruing
     end
@@ -561,7 +562,7 @@ class CreditCard < ApplicationRecord
     # still owed on that statement, or nil.
     def earlier_unpaid_bill(last_close, as_of)
       scoped = account.entries.excluding_pending.excluding_split_parents
-      open_earlier_closes(last_close).each do |earlier_close, due|
+      open_earlier_closes(last_close, scoped, as_of).each do |earlier_close, due|
         balance = closed_balance(earlier_close, scoped.where(date: ..earlier_close))
         next if balance.nil? || !balance.positive?
 
@@ -576,17 +577,35 @@ class CreditCard < ApplicationRecord
 
     # The closes before `last_close` whose due date falls on or after it,
     # oldest first, with those due dates. A 60-day offset can leave two open.
-    def open_earlier_closes(last_close)
+    # A statement due after the close that followed it stays open past later
+    # closes until payments since its close, up to `as_of`, cover it; one due
+    # before that close rolled into the next statement.
+    def open_earlier_closes(last_close, scoped, as_of)
       open = []
       close = last_close
       loop do
+        following = close
         close = previous_statement_close_date(as_of: close)
         due = payment_due_date_for(close)
-        break if due.nil? || due < last_close
+        break if due.nil?
+        break if due < last_close && (due < following || statement_covered?(scoped, close, as_of) != false)
 
         open.unshift([ close, due ])
       end
       open
+    end
+
+    # Whether payments after `close`, up to `as_of`, cover what was owed at
+    # it. nil when that cannot be read.
+    def statement_covered?(scoped, close, as_of)
+      balance = closed_balance(close, scoped.where(date: ..close))
+      return nil if balance.nil?
+      return true unless balance.positive?
+
+      credits = scoped.where(entryable_type: "Transaction", date: (close + 1)..as_of).where("amount < 0")
+      return nil unless all_in_currency?(credits, account.currency)
+
+      credits.sum(:amount).abs >= balance.amount
     end
 
     # An entry up to `last_day` is dated after the newest balance record, so
@@ -667,8 +686,15 @@ class CreditCard < ApplicationRecord
       end
     end
 
-    def first_reconciliation_on(from, to)
-      account.valuations.reconciliation.where(entries: { date: from..to }).minimum("entries.date")
+    # The first day of the cycle whose balance records no longer carry the
+    # recorded close forward. A manual card's records do until its first
+    # balance update. A linked card's are built back from the provider's
+    # current balance, so up to that balance's date none of them do.
+    def statement_gap_until(first_day, last_day)
+      anchor_date = account.current_anchor_date if account.linked? && account.has_current_anchor?
+      return first_day if anchor_date && anchor_date >= first_day
+
+      account.valuations.reconciliation.where(entries: { date: first_day..last_day }).minimum("entries.date")
     end
 
     # The printed balance at `last_close` less the records' balance there, or
