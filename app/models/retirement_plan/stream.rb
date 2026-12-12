@@ -14,6 +14,7 @@ class RetirementPlan::Stream < ApplicationRecord
   belongs_to :account, optional: true
 
   before_validation :default_currency, on: :create
+  before_validation :default_one_off_year
   before_validation :value_amount_today, if: -> { will_save_change_to_annual_amount? || will_save_change_to_indexed? }
 
   validates :name, presence: true
@@ -45,6 +46,12 @@ class RetirementPlan::Stream < ApplicationRecord
     # Goal or Budget takes.
     def default_currency
       self.currency ||= retirement_plan&.user&.family&.currency
+    end
+
+    # A one-off with no year is paid in the year it is saved in. Stored, so
+    # the payment does not move to each new reference year.
+    def default_one_off_year
+      self.start_year ||= Date.current.year if kind == "one_off"
     end
 
     # An amount is entered in the money of the day it is entered or changed
