@@ -51,6 +51,7 @@ es:
       spending_pace: "Ritmo de gasto"
       top_movers: "Mayores cambios"
       bank_fees: Comisiones
+      fixed_commitments_ratio: Compromisos fijos
     meta:
       next_n_days:
         one: Próximo día
@@ -65,6 +66,7 @@ es:
       on_pace: al ritmo previsto
       of_budget: del presupuesto
       need_attention: requieren atención
+      of_income: de tus ingresos
       days_overdue:
         one: "%{count} día de retraso"
         other: "%{count} días de retraso"
@@ -89,6 +91,7 @@ es:
       bill_not_covered: Ir a la cuenta
       loan_payment_change: Ver préstamo
       bank_fees: Ver comisiones
+      fixed_commitments_ratio: Revisar transacciones recurrentes
     titles:
       spending_anomaly:
         above: El gasto en %{category} va en aumento
@@ -118,6 +121,9 @@ es:
         up: "%{category} es lo que más ha subido en tus gastos"
         down: "%{category} es lo que más ha bajado en tus gastos"
       bank_fees: Comisiones en %{account}
+      fixed_commitments_ratio:
+        up: Tus compromisos fijos pesan más en tus ingresos
+        over_half: Tus compromisos fijos ya se llevan la mitad o más de tus ingresos
     templates:
       spending_anomaly:
         above: Vas camino de gastar %{projected_spend} en %{category} este mes, aproximadamente un %{deviation_pct}% más que tu promedio mensual reciente de %{baseline_spend}.
@@ -150,3 +156,10 @@ es:
       bank_fees:
         recurring: "%{account} acumula %{amount} en comisiones en los últimos %{days} días."
         new: "%{account} acumula %{amount} en comisiones en los últimos %{days} días, y ninguna en los %{days} días anteriores."
+      fixed_commitments_ratio: "Tus compromisos recurrentes, %{commitments} al mes, se llevan el %{current_ratio}% de tus ingresos mensuales habituales (%{income}), frente al %{previous_ratio}% de hace seis meses. %{explanation}"
+    fixed_commitments_ratio:
+      contributors: "Lo que más ha cambiado: %{list}."
+      contributor:
+        new: "%{name} (pago nuevo, %{amount} al mes)"
+        raised: "%{name} (%{amount} más al mes)"
+      income_fell: Tus ingresos mensuales habituales han bajado de %{previous_income} a %{current_income}.
