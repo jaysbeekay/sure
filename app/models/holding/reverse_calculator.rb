@@ -128,6 +128,7 @@ class Holding::ReverseCalculator
           qty: qty,
           price: price.price,
           currency: price.currency,
+          price_at_parity: portfolio_cache.price_at_parity?(security_id, date, source: price_source),
           amount: qty * price.price,
           cost_basis: cost_basis_for(security_id, date),
           cost_basis_unknown: transferred_by?(security_id, date) || @clamped_security_ids.include?(security_id)
@@ -143,10 +144,17 @@ class Holding::ReverseCalculator
       @lot_books = Hash.new { |h, k| h[k] = Holding::LotBook.new(method: account.cost_basis_method) }
       open_unknown_start = {}
 
-      # get_trades is already chronological (date, then created_at, then id).
+      # get_trades is already in replay order (date, created_at, acquisitions
+      # before disposals, then id).
       # Re-sorting by date alone is unstable and could reorder same-day trades,
       # which matters because the lot book is order-sensitive once sells relieve.
       trades = portfolio_cache.get_trades
+      # A scheduled trade has not happened yet, so it explains none of today's
+      # position.
+      trades = trades.reject { |te| te.date > Date.current }
+      # A scoped run (a remap, a price sync) replays only its own securities;
+      # the cache holds every trade in the account.
+      trades = trades.select { |te| @security_ids.include?(te.entryable.security_id) } if @security_ids
       events = replay_events(trades)
 
       # A reverse-synced account can hold shares before its first imported trade,
@@ -160,6 +168,14 @@ class Holding::ReverseCalculator
       snapshot = starting_portfolio
       positions = Hash.new(0)
       trades.each { |te| positions[te.entryable.security_id] = snapshot[te.entryable.security_id] || 0 }
+      traded = positions.keys
+      # A position no imported trade touches still runs through the replay:
+      # splits restate its units, and a figure the user locked on it applies.
+      snapshot.each do |security_id, qty|
+        next if positions.key?(security_id) || (@security_ids && !@security_ids.include?(security_id))
+
+        positions[security_id] = qty
+      end
       events.reverse_each do |event|
         if event.is_a?(Security::Split)
           next unless positions.key?(event.security_id)
@@ -169,9 +185,27 @@ class Holding::ReverseCalculator
           positions[event.entryable.security_id] -= event.entryable.qty
         end
       end
-      open_lots(snapshot.merge(positions), traded: positions.keys)
+      # The snapshot covers the whole account; a scoped run books only its own.
+      baselines = snapshot.merge(positions)
+      baselines = baselines.slice(*@security_ids) if @security_ids
+      open_lots(baselines, traded: traded)
 
-      events.each do |event|
+      with_manual_cost_bases(events).each do |event|
+        if event.is_a?(ManualCostBasis)
+          security_id = event.security_id
+          next unless positions[security_id].positive?
+
+          book = @lot_books[security_id]
+          restate_at_manual_cost_basis(book, event, positions[security_id])
+          record_cost_basis(security_id, event.date)
+          # The user costed the units held, transferred-in ones included.
+          if open_unknown_start[security_id] && book.lots.all?(&:unit_cost)
+            @unknown_spans[security_id] << [ open_unknown_start[security_id], event.date ]
+            open_unknown_start.delete(security_id)
+          end
+          next
+        end
+
         if event.is_a?(Security::Split)
           security_id = event.security_id
           next unless positions.key?(security_id)
@@ -241,11 +275,13 @@ class Holding::ReverseCalculator
     # provider reports) are the opening lot. Its cost is unknown to the trades,
     # so it stays out of the average, and sales relieve it like any other lot.
     # A traded position whose provider quantity is below its trades' total has
-    # nothing to open and is recorded as clamped.
+    # nothing to open and is recorded as clamped. A shortfall within the drift a
+    # split's rounding leaves (OPENING_RESIDUAL_BOUND) is not one: there is
+    # nothing to open either, but the trades still explain the position.
     def open_lots(baselines, traded:)
       @clamped_security_ids = Set.new
       baselines.each do |security_id, qty|
-        if qty.negative? && traded.include?(security_id)
+        if qty <= -Holding::LotBook::OPENING_RESIDUAL_BOUND && traded.include?(security_id)
           @clamped_security_ids << security_id
         else
           @lot_books[security_id].add_unknown(qty)
@@ -262,20 +298,35 @@ class Holding::ReverseCalculator
       events.sort_by { |date, kind, index, _| [ date, kind, index ] }.map(&:last)
     end
 
-    # [date, cost basis, whether an open lot's cost is unknown]. A transfer-in
-    # leaves the average where it was, so its entry repeats the last figure.
-    def record_cost_basis(security_id, date)
-      book = @lot_books[security_id]
-      @cost_basis_snapshots[security_id] << [ date, book.average_cost, account.cost_basis_fifo? && book.unknown_cost? ]
+    # The replay's events with each locked figure placed after its date's
+    # trades, as the basis of the units held at the end of that day.
+    def with_manual_cost_bases(events)
+      locks = manual_cost_bases.values.flat_map(&:values)
+      return events if locks.empty?
+
+      keyed = events.each_with_index.map { |event, index| [ event.is_a?(Security::Split) ? event.ex_date : event.date, 0, index, event ] }
+      keyed += locks.map { |lock| [ lock.date, 1, 0, lock ] }
+      keyed.sort_by { |date, kind, index, _| [ date, kind, index ] }.map(&:last)
     end
 
-    # Under fifo a transfer-in stops mattering once its lot is sold, so the
-    # book's own answer on the day counts; under average it is unknown until
-    # the position closes.
-    def transferred_by?(security_id, date)
-      return cost_basis_snapshot(security_id, date)&.last || false if account.cost_basis_fifo?
+    # [date, cost basis, whether the cost is unknown]: under fifo, whether an
+    # open lot's cost is; under average, whether the pool took an unpriced buy.
+    # A transfer-in leaves the average where it was, so its entry repeats the
+    # last figure.
+    def record_cost_basis(security_id, date)
+      book = @lot_books[security_id]
+      unknown = account.cost_basis_fifo? ? book.unknown_cost? : book.unpriced?
+      @cost_basis_snapshots[security_id] << [ date, book.average_cost, unknown ]
+    end
 
-      @unknown_spans[security_id].any? { |start, stop| start <= date && (stop.nil? || date < stop) }
+    # Under fifo a transfer-in or an unpriced buy stops mattering once its lot
+    # is sold, so the book's own answer on the day counts; under average either
+    # is unknown until the position closes.
+    def transferred_by?(security_id, date)
+      recorded = cost_basis_snapshot(security_id, date)&.last || false
+      return recorded if account.cost_basis_fifo?
+
+      recorded || @unknown_spans[security_id].any? { |start, stop| start <= date && (stop.nil? || date < stop) }
     end
 
     # A clamped position holds fewer units than its trades bought, so no

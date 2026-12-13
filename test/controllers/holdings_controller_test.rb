@@ -1,7 +1,9 @@
 require "test_helper"
 
 class HoldingsControllerTest < ActionDispatch::IntegrationTest
+  include SqlQueryCapture
   include EntriesTestHelper
+
   setup do
     sign_in users(:family_admin)
     @account = accounts(:investment)
@@ -11,6 +13,29 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
   test "gets holdings" do
     get holdings_url(account_id: @account.id)
     assert_response :success
+  end
+
+  # Each row shows its average cost, so the list loads them all together
+  # rather than running the per-holding fallback once per row.
+  test "the holdings list reads every row's average cost together" do
+    trade_queries = [ 2, 4 ].map do |count|
+      account = @account.family.accounts.create!(name: "Batch #{count}", balance: 0, cash_balance: 0, currency: "USD",
+                                                 accountable: Investment.new, cost_basis_method: "fifo")
+      count.times do |i|
+        security = Security.create!(ticker: "HB#{count}#{i}", name: "HB#{count}#{i}")
+        entry = account.entries.create!(name: "Buy", date: 2.days.ago.to_date, amount: 100, currency: "USD",
+                                        entryable: Trade.new(security: security, qty: 10, price: 10, currency: "USD"))
+        HoldingLot.create!(account: account, security: security, source_entry: entry, qty: 10, unit_cost: 10,
+                           currency: "USD", acquired_on: entry.date)
+        account.holdings.create!(security: security, date: Date.current, qty: 10, price: 12, amount: 120, currency: "USD")
+      end
+
+      queries = capture_sql_queries { get holdings_url(account_id: account.id) }
+      assert_response :success
+      queries.count { |sql| sql.include?('FROM "trades"') || sql.include?('FROM "holding_lots"') }
+    end
+
+    assert_equal trade_queries.first, trade_queries.last
   end
 
   test "gets holding" do
@@ -25,6 +50,19 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
     get holding_path(@holding)
 
     assert_select "##{dom_id(@holding, :shares)}", text: "10.374"
+  end
+
+  # The quote is in the listing's currency; the value and cost beside it are in
+  # the holding's. Showing the quote alone put a foreign figure among them.
+  test "shows a quote in another currency converted to the holding's, with the quote beside it" do
+    Security.any_instance.stubs(:current_price).returns(Money.new(200, "EUR"))
+    ExchangeRate.create!(from_currency: "EUR", to_currency: @holding.currency, date: Date.current, rate: 1.1)
+
+    get holding_path(@holding)
+
+    price = css_select("##{dom_id(@holding, :current_market_price)}").text.squish
+    assert_includes price, Money.new(220, @holding.currency).format
+    assert_includes price, "(#{Money.new(200, "EUR").format})"
   end
 
   test "shows the exact stored quantity for a small crypto holding in the holdings list" do
@@ -201,7 +239,8 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
   test "cost basis editor keeps the equation operators readable" do
     get holding_path(@holding)
 
-    assert_select "form[data-controller=cost-basis-form] [aria-hidden]", count: 0
+    # Decorative icons (an svg in a labelled button) may be hidden; text may not.
+    assert_select "form[data-controller=cost-basis-form] [aria-hidden]:not(svg)", count: 0
   end
 
   test "cost basis editor in the holdings list uses its own field ids" do
@@ -232,6 +271,22 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "manual", @holding.cost_basis_source
   end
 
+  # Unlocking the latest row also releases the position's earlier locks, so the
+  # confirmation must say so before the user loses a figure set on another date.
+  test "unlock confirmation says earlier locks on the position are released too" do
+    @holding.update!(cost_basis: 50.0, cost_basis_source: "manual", cost_basis_locked: true)
+
+    { en: /earlier date/, nl: /eerdere datum/ }.each do |locale, earlier_locks|
+      users(:family_admin).update!(locale: locale.to_s)
+
+      get holding_path(@holding)
+
+      button = css_select("form[action='#{unlock_cost_basis_holding_path(@holding)}'] [data-turbo-confirm]").first
+      assert button, "the unlock button carries a confirmation"
+      assert_match earlier_locks, JSON.parse(button["data-turbo-confirm"])["body"]
+    end
+  end
+
   test "reset_security restores the provider security and confirms it" do
     @holding.account.update!(plaid_account: plaid_accounts(:one))
     @holding.update!(security: securities(:msft), provider_security: securities(:aapl), security_locked: true)
@@ -241,6 +296,74 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
     assert_redirected_to account_path(@holding.account, tab: "holdings")
     assert_equal I18n.t("holdings.reset_security.success"), flash[:notice]
     assert_equal securities(:aapl), @holding.reload.security
+  end
+
+  # A remap onto a position with its own opening lot merges the two. The
+  # reset restates both securities, as a remap restates its target, so the
+  # lots match the holdings straight away rather than at the next sync.
+  test "reset_security restates both securities' lots" do
+    account = users(:family_admin).family.accounts.create!(name: "Reset lots", balance: 1000, cash_balance: 1000, currency: "USD", accountable: Investment.new)
+    item = users(:family_admin).family.coinstats_items.create!(name: "CoinStats", api_key: "test-key")
+    provider = AccountProvider.create!(account: account, provider: item.coinstats_accounts.create!(name: "Provider", currency: "USD"))
+    original = Security.create!(ticker: "RSTA", name: "RSTA")
+    replacement = Security.create!(ticker: "RSTB", name: "RSTB")
+    [ original, replacement ].each do |security|
+      Security::Price.insert_all((5.days.ago.to_date..Date.current).map { |date| { security_id: security.id, date: date, price: 30, currency: "USD" } })
+    end
+    create_trade(original, account: account, qty: 10, price: 40, date: 3.days.ago.to_date)
+    provider_row = account.holdings.create!(security: original, date: Date.current, qty: 15, price: 30, amount: 450, currency: "USD", account_provider: provider)
+    account.holdings.create!(security: replacement, date: Date.current, qty: 6, price: 30, amount: 180, currency: "USD", account_provider: provider)
+    Holding::Materializer.new(account, strategy: :reverse).materialize_holdings
+    assert_equal [ 5, 6 ], [ original, replacement ].map { |security| HoldingLot.opening.find_by!(security: security).qty }
+
+    provider_row.remap_security!(replacement)
+    Holding::Materializer.new(account.reload, strategy: :reverse).materialize_holdings
+    merged = account.holdings.find_by!(security: replacement, date: Date.current)
+
+    post reset_security_holding_path(merged)
+
+    assert_redirected_to account_path(account, tab: "holdings")
+    assert_not HoldingLot.exists?(security: replacement), "the replacement holds nothing once its row is reset"
+    assert_equal [ [ account.id, original.id ] ].to_set, HoldingLot.in_partition([ account.id ], [ original.id ]),
+      "the original's lots add up to its position again"
+  end
+
+  # The reset and its restatement are one change: a restatement that fails
+  # leaves the holding, its trades and its lots where they were, and says so.
+  test "a reset whose restatement fails is not applied" do
+    @holding.account.update!(plaid_account: plaid_accounts(:one))
+    @holding.update!(security: securities(:msft), provider_security: securities(:aapl), security_locked: true)
+    create_trade(securities(:msft), account: @account, qty: 3, price: 10, date: Date.current)
+    HoldingLot.create!(account: @account, security: securities(:msft), origin_security: securities(:aapl), qty: 3, currency: "USD")
+    Balance::Materializer.any_instance.stubs(:materialize_balances).raises(RuntimeError, "restatement failed")
+
+    assert_error_reported(RuntimeError) { post reset_security_holding_path(@holding) }
+
+    assert_equal I18n.t("holdings.reset_security.failed"), flash[:alert]
+    @holding.reload
+    assert_equal [ securities(:msft), securities(:aapl) ], [ @holding.security, @holding.provider_security ]
+    assert_equal 1, @account.trades.where(security: securities(:msft)).count, "the trade stays on the remapped security"
+    assert_equal 1, @account.holding_lots.where(security: securities(:msft)).count, "the lot stays on the remapped security"
+  end
+
+  # Both take the account row lock before any write, as a sync and a lot edit
+  # do, so they serialise with them in one lock order.
+  test "a reset locks the account before changing anything" do
+    linked_remapped_holding
+    expect_locked_change(:reset_security_to_provider!)
+
+    post reset_security_holding_path(@holding)
+
+    assert_redirected_to account_path(@holding.account, tab: "holdings")
+  end
+
+  test "a remap locks the account before changing anything" do
+    linked_remapped_holding
+    expect_locked_change(:remap_security!, saving: Security)
+
+    patch remap_security_holding_path(@holding), params: { security_id: "NVDA|XNAS" }
+
+    assert_redirected_to account_path(@holding.account, tab: "holdings")
   end
 
   test "remap_security brings offline security back online" do
@@ -300,13 +423,9 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "Yahoo Finance rate limit exceeded", flash[:alert]
   end
 
-  # #301 — a remap whose negative-amount row the old save!/update! rejected
-  # must now succeed and reach the user as a success notice (not an error).
   test "remap_security on a negative-amount holding redirects with success notice" do
-    # Force the holding into the materializer-produced negative state (upsert_all
-    # bypasses the >=0 validation), which the old model code raised on.
+    # The materializer writes such rows with upsert_all, skipping validations.
     @holding.update_columns(qty: -22, amount: BigDecimal("-3187.80"))
-
     msft = securities(:msft)
     Balance::Materializer.any_instance.stubs(:materialize_balances)
 
@@ -320,9 +439,6 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
     assert @holding.security_locked?
   end
 
-  # #314 review (cubic, Gatekeeper): a failure after the remap has written must
-  # undo the remap, so "Nothing was changed" is true. Re-materialising is made
-  # to fail; the real remap runs before it, so this exercises the real writes.
   test "remap_security rolls the remap back when re-materialising fails" do
     old_security_id = @holding.security_id
     create_trade(@holding.security, account: @account, qty: 3, price: 10, date: Date.current)
@@ -343,10 +459,8 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
     assert_equal trades_before, @account.trades.where(security_id: old_security_id).count
   end
 
-  # #301 triage review note 1: saving the chosen security can fail too (an
-  # unknown price provider fails its inclusion check). That must also reach the
-  # user as an alert, not an error response.
   test "remap_security with a security that cannot be saved shows an alert" do
+    # An unknown price provider fails the Security inclusion validation.
     old_security_id = @holding.security_id
 
     assert_no_difference -> { Security.count } do
@@ -358,9 +472,26 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
     assert_equal old_security_id, @holding.reload.security_id
   end
 
-  # #314 review (Gatekeeper): a failure inside the reset's own transaction,
-  # after the trades have moved back, must undo that move and reach the user
-  # as an alert. Only the holding write is made to fail.
+  # The drawer's remap form submits as a turbo-stream inside the drawer's
+  # turbo-frame, where a plain redirect lands as "Content missing".
+  test "remap_security failure answers a turbo-stream request with a redirect action" do
+    Balance::Materializer.any_instance.stubs(:materialize_balances).raises(StandardError, "forced test failure")
+
+    assert_error_reported(StandardError) do
+      patch remap_security_holding_path(@holding), params: { security_id: "MSFT|XNAS" }, as: :turbo_stream
+    end
+
+    assert_turbo_stream_redirect_to account_path(@holding.account, tab: "holdings")
+    assert_equal I18n.t("holdings.remap_security.failed"), flash[:alert]
+  end
+
+  test "remap_security without a ticker answers a turbo-stream request with a redirect action" do
+    patch remap_security_holding_path(@holding), params: { security_id: "" }, as: :turbo_stream
+
+    assert_turbo_stream_redirect_to account_path(@holding.account, tab: "holdings")
+    assert_equal I18n.t("holdings.remap_security.security_not_found"), flash[:alert]
+  end
+
   test "reset_security rolls the reset back when a holding write fails" do
     original = @holding.security
     remapped = securities(:msft)
@@ -369,7 +500,9 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
     trades_on_remapped = @account.trades.where(security: remapped).count
     assert_operator trades_on_remapped, :>, 0
 
-    Holding.any_instance.expects(:update_columns).at_least_once.raises(ActiveRecord::StatementInvalid, "forced test failure")
+    # Fail the last step, the lot move, after the holdings and the trades have
+    # already been written back, so the rollback has real writes to undo.
+    HoldingLot.stubs(:move!).raises(ActiveRecord::StatementInvalid, "forced test failure")
 
     assert_error_reported(ActiveRecord::StatementInvalid) do
       post reset_security_holding_path(@holding)
@@ -381,4 +514,81 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
     assert_equal remapped.id, @holding.reload.security_id
     assert_equal trades_on_remapped, @account.trades.where(security: remapped).count
   end
+
+  # The holding's account is linked but its provider sends no holdings, so its
+  # positions come from trades (#4302). Refreshing one security's prices must
+  # keep them.
+  test "sync_prices keeps trade-derived positions on a linked account without a provider snapshot" do
+    account, security = linked_account_with_trade(users(:family_admin).family)
+    Balance::Materializer.new(account, strategy: :reverse).materialize_balances
+    holding = account.current_holdings.find_by!(security: security)
+    Security.any_instance.stubs(:import_provider_prices).returns([ 1, nil ])
+    Security.any_instance.stubs(:import_provider_details)
+
+    post sync_prices_holding_path(holding)
+
+    assert_redirected_to account_path(account, tab: "holdings")
+    assert_equal 2, account.reload.current_holdings.find_by!(security: security).qty
+    assert_equal 10_000 - 2 * 200, account.cash_balance
+  end
+
+  test "remap_security keeps trade-derived positions on a linked account without a provider snapshot" do
+    account, security = linked_account_with_trade(users(:family_admin).family)
+    Balance::Materializer.new(account, strategy: :reverse).materialize_balances
+    holding = account.current_holdings.find_by!(security: security)
+    remapped = Security.create!(ticker: "RMPX", name: "Remapped", exchange_operating_mic: "XNAS")
+    (5.days.ago.to_date..Date.current).each { |date| Security::Price.create!(security: remapped, date: date, price: 200) }
+
+    patch remap_security_holding_path(holding), params: { security_id: "RMPX|XNAS" }
+
+    assert_redirected_to account_path(account, tab: "holdings")
+    assert_equal 2, account.reload.current_holdings.find_by!(security: remapped).qty
+    assert_equal 10_000 - 2 * 200, account.cash_balance
+  end
+
+  private
+    def assert_turbo_stream_redirect_to(url)
+      assert_response :success
+      assert_equal "text/vnd.turbo-stream.html", response.media_type
+      assert_includes response.body, %(action="redirect")
+      assert_includes response.body, %(target="#{ERB::Util.html_escape(url)}")
+    end
+
+    # A linked account whose provider sends no holdings, holding 2 shares
+    # bought five days ago at 200.
+    def linked_account_with_trade(family)
+      account = family.accounts.create!(
+        name: "Linked brokerage", balance: 10_000, cash_balance: 10_000, currency: "USD", accountable: Investment.new
+      )
+      item = family.coinstats_items.create!(name: "CoinStats", api_key: "test-key")
+      account.account_providers.create!(provider: item.coinstats_accounts.create!(name: "Provider", currency: "USD"))
+      security = Security.create!(ticker: "TRDX", name: "Traded")
+      (5.days.ago.to_date..Date.current).each { |date| Security::Price.create!(security: security, date: date, price: 200) }
+      account.entries.create!(
+        name: "Buy", date: 5.days.ago.to_date, amount: 400, currency: "USD",
+        entryable: Trade.new(qty: 2, price: 200, security: security, currency: "USD", investment_activity_label: "Buy")
+      )
+      account.entries.create!(
+        name: "Balance", date: 1.day.ago.to_date, amount: 10_000, currency: "USD",
+        entryable: Valuation.new(kind: "current_anchor")
+      )
+      account.auto_share_with_family!
+      [ account, security ]
+    end
+
+    def linked_remapped_holding
+      @holding.account.update!(plaid_account: plaid_accounts(:one))
+      @holding.update!(security: securities(:msft), provider_security: securities(:aapl), security_locked: true)
+    end
+
+    # Mocha verifies these at teardown, so a request that skips the lock, the
+    # change or the restatement fails.
+    # `saving` names a model whose save! must come after the lock too.
+    def expect_locked_change(change, saving: nil)
+      order = sequence(change.to_s)
+      Account.any_instance.expects(:lock!).at_least_once.in_sequence(order).returns(true)
+      saving.any_instance.expects(:save!).in_sequence(order).returns(true) if saving
+      Holding.any_instance.expects(change).in_sequence(order).returns(true)
+      Balance::Materializer.any_instance.expects(:materialize_balances).in_sequence(order)
+    end
 end

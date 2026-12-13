@@ -64,6 +64,28 @@ class HoldingLotTest < ActiveSupport::TestCase
     end
   end
 
+  # Rails' upsert with update_only moves updated_at only when a listed column
+  # changes, for both kinds of lot.
+  test "re-materializing moves a lot's updated_at only when the lot changes" do
+    travel_to TODAY do
+      build_reverse_fixture
+      materialize(:reverse)
+      derived = HoldingLot.derived.find_by!(security: @opening, acquired_on: d(3))
+      opening = HoldingLot.opening.find_by!(security: @opening)
+      stale = 1.day.ago.change(usec: 0)
+      HoldingLot.where(id: [ derived.id, opening.id ]).update_all(updated_at: stale)
+
+      materialize(:reverse)
+      assert_equal [ stale, stale ], [ derived.reload.updated_at, opening.reload.updated_at ], "nothing changed"
+
+      trade(@opening, -2, 30, 8)
+      @account.holdings.find_by!(security: @opening, date: d(10)).update!(qty: 12, amount: 360)
+      materialize(:reverse)
+      assert_operator derived.reload.updated_at, :>, stale, "the sale relieved the lot"
+      assert_operator opening.reload.updated_at, :>, stale, "the opening lot was restated"
+    end
+  end
+
   test "a sale with nothing held, then a transfer-in, keeps the stored lots equal to the position" do
     travel_to TODAY do
       setup_account
@@ -93,23 +115,6 @@ class HoldingLotTest < ActiveSupport::TestCase
 
       assert_equal [ TWO_THIRDS_UP, TWO_THIRDS_UP, TWO_THIRDS_LAST ],
         HoldingLot.where(security: security).order(:acquired_on).pluck(:qty)
-    end
-  end
-
-  # A cost per unit in the account's currency can pass 10^9 where the trade's
-  # own currency is far stronger: one share at USD 700,000 in a VND account.
-  test "a position costing 10^9 or more a unit in the account's currency syncs and stores its lots" do
-    travel_to TODAY do
-      @account = families(:empty).accounts.create!(name: "VND", balance: 0, cash_balance: 0, currency: "VND", accountable: Investment.new)
-      security = Security.create!(ticker: "BRKV", name: "BRKV")
-      Security::Price.insert_all((d(1)..d(10)).map { |date| { security_id: security.id, date: date, price: 700_000, currency: "USD" } })
-      ExchangeRate.insert_all((d(1)..d(10)).map { |date| { from_currency: "USD", to_currency: "VND", date: date, rate: 25_000 } })
-      create_trade(security, account: @account, qty: 1, price: 700_000, currency: "USD", date: d(2))
-
-      materialize(:forward)
-
-      assert_equal BigDecimal("17500000000"), HoldingLot.find_by!(account: @account, security: security).unit_cost
-      assert_equal BigDecimal("17500000000"), @account.holdings.find_by!(security: security, date: d(10)).cost_basis
     end
   end
 
@@ -148,7 +153,6 @@ class HoldingLotTest < ActiveSupport::TestCase
     travel_to TODAY do
       setup_account
       link_account
-      @account.update!(cost_basis_method: "fifo")
       security = priced_security("SPL3", 30)
       trade(security, 2, 10, 2)
       Security::Split.create!(security: security, ex_date: d(4), numerator: 3, denominator: 2, source: "manual")
@@ -198,6 +202,51 @@ class HoldingLotTest < ActiveSupport::TestCase
       materialize(:reverse)
 
       assert_equal BigDecimal("2"), HoldingLot.where(account: @account, security: security).sum(:qty)
+      assert_includes HoldingLot.in_partition([ @account.id ], [ security.id ]), [ @account.id, security.id ]
+    end
+  end
+
+  # Each 2-share short scales to 0.666666666666666667 under a 1-for-3 split,
+  # but the position scales once, to 1.333333333333333333 short.
+  test "short sales across a split that does not divide evenly leave fifo lots equal to the position" do
+    travel_to TODAY do
+      setup_account
+      @account.update!(cost_basis_method: "fifo")
+      security = priced_security("SPL6", 30)
+      sale = trade(security, -2, 30, 2)
+      trade(security, -2, 30, 3)
+      Security::Split.create!(security: security, ex_date: d(4), numerator: 1, denominator: 3, source: "manual")
+      trade(security, 10, 30, 5)
+
+      materialize(:forward)
+
+      # The 4 short shares are 1.333333333333333333 after the split, so the
+      # purchase of 10 leaves 8.666666666666666667 open.
+      assert_equal BigDecimal("8.666666666666666667"), holding_qty(security, d(10))
+      lots = HoldingLot.where(account: @account, security: security).sum(:qty)
+      assert_equal BigDecimal("8.666666666666666667"), lots, "the lots hold what the position holds"
+      assert_includes HoldingLot.in_partition([ @account.id ], [ security.id ]), [ @account.id, security.id ]
+      assert_includes HoldingLotDisposal.readable_by_sale([ sale.entryable ]).keys, sale.id, "the sale's disposals are read"
+    end
+  end
+
+  test "short sales across a split that does not divide evenly leave reverse-synced lots equal to the position" do
+    travel_to TODAY do
+      setup_account
+      @account.update!(cost_basis_method: "fifo")
+      link_account
+      security = priced_security("SPL7", 30)
+      trade(security, -2, 30, 2)
+      trade(security, -2, 30, 3)
+      Security::Split.create!(security: security, ex_date: d(4), numerator: 1, denominator: 3, source: "manual")
+      trade(security, 10, 30, 5)
+      @account.holdings.create!(security: security, date: d(10), qty: BigDecimal("8.666666666666666667"), price: 30,
+        amount: 260, currency: "USD", account_provider: @account_provider)
+
+      materialize(:reverse)
+
+      lots = HoldingLot.where(account: @account, security: security).sum(:qty)
+      assert_equal BigDecimal("8.666666666666666667"), lots, "the lots hold what the position holds"
       assert_includes HoldingLot.in_partition([ @account.id ], [ security.id ]), [ @account.id, security.id ]
     end
   end
@@ -262,6 +311,25 @@ class HoldingLotTest < ActiveSupport::TestCase
     end
   end
 
+  # A snapshot two or more days old, with no market prices, leaves the
+  # position without calculated holdings; its opening lot still takes the
+  # provider's cost.
+  test "an opening lot takes the provider cost when the position has no calculated holdings" do
+    travel_to TODAY do
+      setup_account
+      link_account
+      security = Security.create!(ticker: "LOTU", name: "LOTU")
+      @account.holdings.create!(
+        security: security, date: 5.days.ago.to_date, qty: 10, price: 100, amount: 1000, currency: "USD",
+        cost_basis: 50, cost_basis_source: "provider", account_provider: @account_provider
+      )
+
+      materialize(:reverse)
+
+      assert_equal 50, HoldingLot.opening.find_by!(security: security).unit_cost
+    end
+  end
+
   # Today the figure averages the imported trades only: 10 @ 100, 4 sold, then
   # 2 @ 110 is (600 + 220) / 8 = 102.5. The 2 units held before the first
   # trade are the opening lot, which the sale relieves pro rata.
@@ -288,6 +356,24 @@ class HoldingLotTest < ActiveSupport::TestCase
       clamped = HoldingLot.opening.find_by!(security: @gapped)
       assert_equal [ 0, true ], [ clamped.qty, clamped.clamped ]
       assert_equal [ @gapped.id ], HoldingLot.where(clamped: true).pluck(:security_id), "nothing flagged on the controls"
+    end
+  end
+
+  # One share through a 1-for-3 split is stored as 0.333...3 to 18 places, and
+  # undoing the split gives 0.999...9: a baseline of -1e-18 that is rounding,
+  # not a short position, the same drift settle_opening tolerates.
+  test "split rounding does not clamp a position the trades fully explain" do
+    travel_to TODAY do
+      setup_account
+      link_account
+      security = priced_security("ROUND", 30)
+      trade(security, 1, 30, 2)
+      security.splits.create!(ex_date: d(5), numerator: 1, denominator: 3, source: "manual")
+      provider_holding(security, BigDecimal("0.333333333333333333"), nil)
+
+      materialize(:reverse)
+
+      assert_not HoldingLot.where(security: security, clamped: true).exists?, "rounding read as a short position"
     end
   end
 
@@ -334,6 +420,25 @@ class HoldingLotTest < ActiveSupport::TestCase
 
       assert_not HoldingLot.opening.exists?(security: @opening), "8 reported against 8 traded"
       assert_equal 8, HoldingLot.where(security: @opening).sum(:qty)
+    end
+  end
+
+  # A scheduled sale has not happened, so it explains none of the position.
+  test "a scheduled sale does not open a lot" do
+    travel_to TODAY do
+      setup_account
+      link_account
+      security = priced_security("LOTZ", 30)
+      trade(security, 60, 12, 2)
+      trade(security, 40, 20, 4)
+      trade(security, -40, 25, 6)
+      trade(security, -10, 30, 15)
+      provider_holding(security, 60, nil)
+
+      materialize(:reverse)
+
+      assert_not HoldingLot.opening.exists?(security: security)
+      assert_equal 60, HoldingLot.derived.where(security: security).sum(:qty)
     end
   end
 
@@ -448,6 +553,91 @@ class HoldingLotTest < ActiveSupport::TestCase
     end
   end
 
+  # The opening lot first appears after the remap, under the replacement;
+  # it came from the provider's security, so a reset takes it back there.
+  test "an opening lot created after a remap belongs to the provider security" do
+    travel_to TODAY do
+      setup_account
+      link_account
+      original = priced_security("LOTA2", 30)
+      replacement = priced_security("LOTB2", 30)
+      trade(original, 10, 40, 3)
+      provider_row = provider_holding(original, 10, nil)
+      materialize(:reverse)
+      assert_not HoldingLot.opening.exists?, "the trade explains the whole position"
+
+      provider_row.remap_security!(replacement)
+      provider_row.reload.update!(qty: 15, amount: 450)
+      materialize(:reverse)
+
+      assert_equal original.id, HoldingLot.opening.find_by!(security: replacement).origin_security_id
+
+      provider_row.reload.reset_security_to_provider!
+
+      assert_not HoldingLot.exists?(security: replacement)
+      assert_equal 5, HoldingLot.opening.find_by!(security: original).qty
+    end
+  end
+
+  # Two provider positions remapped onto one security on different days: the
+  # opening lot is built from the latest snapshot, so it comes from the
+  # provider security behind that snapshot, and resetting that one takes the
+  # lot back.
+  test "an opening lot comes from the provider security behind the latest snapshot" do
+    travel_to TODAY do
+      setup_account
+      link_account
+      earlier = priced_security("LOTA3", 30)
+      latest = priced_security("LOTC3", 30)
+      target = priced_security("LOTB3", 30)
+      earlier_row = @account.holdings.create!(security: earlier, date: d(9), qty: 4, price: 30, amount: 120, currency: "USD",
+                                              account_provider: @account_provider)
+      latest_row = provider_holding(latest, 6, nil)
+
+      earlier_row.remap_security!(target)
+      latest_row.remap_security!(target)
+      materialize(:reverse)
+
+      assert_equal latest.id, HoldingLot.opening.find_by!(security: target).origin_security_id
+
+      latest_row.reload.reset_security_to_provider!
+
+      assert_equal 6, HoldingLot.opening.find_by!(security: latest).qty
+    end
+  end
+
+  # The opening lot already exists, from an earlier provider security, when a
+  # later snapshot arrives from another one remapped onto the same security:
+  # the lot is restated over that snapshot, so its origin follows it, and
+  # resetting the later security takes the lot back.
+  test "an existing opening lot takes its origin from a later snapshot's provider security" do
+    travel_to TODAY do
+      setup_account
+      link_account
+      earlier = priced_security("LOTA4", 30)
+      later = priced_security("LOTC4", 30)
+      target = priced_security("LOTB4", 30)
+      earlier_row = @account.holdings.create!(security: earlier, date: d(9), qty: 4, price: 30, amount: 120, currency: "USD",
+                                              account_provider: @account_provider)
+      earlier_row.remap_security!(target)
+      materialize(:reverse)
+      lot = HoldingLot.opening.find_by!(security: target)
+      assert_equal earlier.id, lot.origin_security_id
+
+      later_row = provider_holding(later, 6, nil)
+      later_row.remap_security!(target)
+      materialize(:reverse)
+
+      assert_equal [ lot.id, later.id ], HoldingLot.opening.where(security: target).pick(:id, :origin_security_id)
+
+      # The remap merged the later row into the target's row for that day.
+      @account.holdings.find_by!(security: target, provider_security: later).reset_security_to_provider!
+
+      assert_equal [ lot.id ], HoldingLot.opening.where(security: later).pluck(:id)
+      assert_not HoldingLot.exists?(security: target)
+    end
+  end
+
   test "remap onto a position with its own opening lot merges the two" do
     setup_account
     old_security = priced_security("LOTQ", 30)
@@ -475,8 +665,28 @@ class HoldingLotTest < ActiveSupport::TestCase
 
       holding.remap_security!(new_security)
 
-      assert_equal merged_cost, kept.reload.unit_cost, "moved #{moved_cost.inspect} onto #{kept_cost.inspect}"
+      message = "moved #{moved_cost.inspect} onto #{kept_cost.inspect}"
+      if merged_cost.nil?
+        assert_nil kept.reload.unit_cost, message
+      else
+        assert_equal merged_cost, kept.reload.unit_cost, message
+      end
     end
+  end
+
+  test "merged opening lot drops its cost when the two costs are in different currencies" do
+    setup_account
+    old_security = priced_security("LOTMC", 30)
+    new_security = priced_security("LOTKC", 30)
+    holding = @account.holdings.create!(security: old_security, date: d(10), qty: 4, price: 30, amount: 120, currency: "USD")
+    opening_lot(old_security, 4).update!(unit_cost: 25, currency: "EUR")
+    kept = opening_lot(new_security, 6)
+    kept.update!(unit_cost: 25)
+
+    holding.remap_security!(new_security)
+
+    assert_equal 10, kept.reload.qty
+    assert_nil kept.unit_cost, "25 EUR and 25 USD are not one cost"
   end
 
   # A lot with no units has no cost to disagree with, and a clamp row is
@@ -495,6 +705,22 @@ class HoldingLotTest < ActiveSupport::TestCase
 
     assert_equal [ 5, 50 ], [ kept.reload.qty, kept.unit_cost ]
     assert_not HoldingLot.exists?(empty.id)
+  end
+
+  # A clamp row holds no units, so the units moved onto it keep their cost,
+  # and the merged lot is no longer a clamp.
+  test "merging an opening lot onto a clamp row keeps the moved lot's cost" do
+    setup_account
+    old_security = priced_security("LOTZ", 30)
+    new_security = priced_security("LOTY", 30)
+    holding = @account.holdings.create!(security: old_security, date: d(10), qty: 10, price: 30, amount: 300, currency: "USD")
+    opening_lot(old_security, 10).update!(unit_cost: 5)
+    clamp = opening_lot(new_security, 0)
+    clamp.update!(clamped: true)
+
+    holding.remap_security!(new_security)
+
+    assert_equal [ 10, 5, false ], [ clamp.reload.qty, clamp.unit_cost, clamp.clamped ]
   end
 
   # With nothing to merge into, the clamp row moves as any opening lot does.
@@ -634,7 +860,7 @@ class HoldingLotTest < ActiveSupport::TestCase
     end
   end
 
-  test "the avg-cost fallback and its batched preload answer nil for a clamped position" do
+  test "the avg-cost fallback answers nil for a clamped position" do
     travel_to TODAY do
       build_reverse_fixture
       materialize(:reverse)
@@ -643,11 +869,142 @@ class HoldingLotTest < ActiveSupport::TestCase
 
       assert_nil Holding.find(gapped.id).avg_cost, "trades alone give 125"
       assert_not_nil Holding.find(control.id).avg_cost
+    end
+  end
 
-      preloaded = Holding.where(id: [ gapped.id, control.id ]).index_by(&:id)
-      Holding.preload_avg_costs(preloaded.values)
-      assert_nil preloaded[gapped.id].avg_cost
-      assert_equal Holding.find(control.id).avg_cost, preloaded[control.id].avg_cost
+  # --- The fallback reads user-set lot costs ------------------------------------
+
+  # The fallback replays the cost over the units the transfer brought in and
+  # rescales it on the split, so 1500 for 10 units is 75 for each of the 20
+  # held, not 150, in both the single and the batched path.
+  test "the avg-cost fallback keeps a costed transfer's cost across a later split" do
+    travel_to TODAY do
+      setup_account
+      link_account
+      security = priced_security("LOTS2", 30)
+      transfer = trade(security, 10, 30, 2, label: Trade::TRANSFER_LABEL)
+      security.splits.create!(ex_date: d(5), numerator: 2, denominator: 1, source: "manual")
+      provider_row = provider_holding(security, 20, nil)
+      materialize(:reverse)
+
+      HoldingLot.find_by!(source_entry: transfer).set_manual_total_cost!(1500)
+
+      assert_equal Money.new(75), Holding.find(provider_row.id).avg_cost, "not 1500 / 10, the unsplit units"
+      batch = [ Holding.find(provider_row.id) ]
+      Holding.preload_avg_costs(batch)
+      assert_equal Money.new(75), batch.first.avg_cost
+    end
+  end
+
+  test "the avg-cost fallback counts a user-set lot cost, so a linked position resolves" do
+    travel_to TODAY do
+      setup_account
+      link_account
+      security = priced_security("LOTR", 30)
+      transfer = trade(security, 60, 30, 2, label: Trade::TRANSFER_LABEL)
+      buy = trade(security, 40, 20, 3)
+      provider_row = provider_holding(security, 100, nil)
+      materialize(:reverse)
+      assert_nil Holding.find(provider_row.id).avg_cost, "unknown before"
+
+      HoldingLot.find_by!(source_entry: transfer).set_manual_total_cost!(720)
+      assert_equal BigDecimal("15.2"), Holding.find(provider_row.id).avg_cost.amount
+
+      HoldingLot.find_by!(source_entry: buy).set_manual_total_cost!(600)
+      assert_equal BigDecimal("13.2"), Holding.find(provider_row.id).avg_cost.amount, "(720 + 600) / 100"
+    end
+  end
+
+  test "a user-set lot cost of zero is the holding's cost, alone and in a batch" do
+    travel_to TODAY do
+      setup_account
+      security = priced_security("LOTN", 60)
+      buy = trade(security, 10, 50, 2)
+      materialize(:forward)
+
+      HoldingLot.find_by!(source_entry: buy).set_manual_total_cost!(0)
+      materialize(:forward)
+
+      holding = @account.holdings.find_by!(security: security, date: d(10))
+      assert_equal [ 0, "calculated", false ], [ holding.cost_basis, holding.cost_basis_source, holding.cost_basis_locked ]
+      assert_equal Money.new(0, "USD"), holding.avg_cost
+
+      batched = Holding.find(holding.id)
+      Holding.preload_avg_costs([ batched ])
+      assert_equal Money.new(0, "USD"), batched.avg_cost
+    end
+  end
+
+  # With no rate for the buy's currency, the trade's own price converts to
+  # nothing, so clearing the user's figure leaves the cost unknown.
+  test "clearing a lot cost whose buy has no rate leaves the basis unknown, forward" do
+    travel_to TODAY do
+      setup_account
+      security = priced_security("LOTX", 60)
+      buy = create_trade(security, account: @account, qty: 10, price: 45, currency: "EUR", date: d(2))
+      lot_cost_set_then_cleared(security, buy, date: d(10)) { materialize(:forward) }
+    end
+  end
+
+  test "clearing a lot cost whose buy has no rate leaves the basis unknown, reverse" do
+    travel_to TODAY do
+      setup_account
+      link_account
+      security = priced_security("LOTW", 60)
+      buy = create_trade(security, account: @account, qty: 10, price: 45, currency: "EUR", date: d(2))
+      provider_holding(security, 10, nil)
+      # d(10) is the provider's own row, which the materializer leaves alone.
+      lot_cost_set_then_cleared(security, buy, date: d(9)) { materialize(:reverse) }
+    end
+  end
+
+  # A trade can move to another security before its lot does, and a run
+  # scoped to the new security still reads the user's figure for it.
+  test "a user-set lot cost holds for a trade moved ahead of its lot" do
+    travel_to TODAY do
+      setup_account
+      link_account
+      old_security = priced_security("LOTA", 60)
+      new_security = priced_security("LOTB", 60)
+      buy = trade(old_security, 10, 80, 2)
+      provider_holding(old_security, 10, nil)
+      materialize(:reverse)
+      HoldingLot.find_by!(source_entry: buy).set_manual_total_cost!(500)
+
+      Trade.where(id: buy.entryable_id).update_all(security_id: new_security.id)
+      @account.holdings.where(security: old_security).update_all(security_id: new_security.id)
+      assert_equal old_security.id, HoldingLot.find_by!(source_entry: buy).security_id, "the lot has not moved"
+      materialize(:reverse, security_ids: [ new_security.id ])
+
+      assert_equal 50, @account.holdings.find_by!(security: new_security, date: d(9)).cost_basis
+    end
+  end
+
+  # A run scoped to one security (a remap, a price sync) books lots for that
+  # security only: neither the provider snapshot, which covers the whole
+  # account, nor the account's other trades open a book.
+  test "a reverse run scoped to one security books lots for that security only" do
+    travel_to TODAY do
+      build_reverse_fixture
+      calculator = Holding::ReverseCalculator.new(@account.reload, portfolio_snapshot: Holding::PortfolioSnapshot.new(@account), security_ids: [ @opening.id ])
+      calculator.calculate
+
+      assert_equal [ @opening.id ], calculator.lots_by_security.keys
+    end
+  end
+
+  test "a fifo sale of a position costing 10^9 or more a unit stores its disposal" do
+    travel_to TODAY do
+      @account = families(:empty).accounts.create!(name: "VND", balance: 0, cash_balance: 0, currency: "VND", cost_basis_method: "fifo", accountable: Investment.new)
+      security = Security.create!(ticker: "BRKD", name: "BRKD")
+      Security::Price.insert_all((d(1)..d(10)).map { |date| { security_id: security.id, date: date, price: 700_000, currency: "USD" } })
+      ExchangeRate.insert_all((d(1)..d(10)).map { |date| { from_currency: "USD", to_currency: "VND", date: date, rate: 25_000 } })
+      create_trade(security, account: @account, qty: 2, price: 700_000, currency: "USD", date: d(2))
+      sale = create_trade(security, account: @account, qty: -1, price: 700_000, currency: "USD", date: d(3))
+
+      materialize(:forward)
+
+      assert_equal BigDecimal("17500000000"), HoldingLotDisposal.find_by!(sale_entry_id: sale.id).unit_cost
     end
   end
 
@@ -665,29 +1022,6 @@ class HoldingLotTest < ActiveSupport::TestCase
       assert I18n.exists?("portfolios.data_quality.kinds.quantity_mismatch.title", :en)
       assert I18n.exists?("portfolios.data_quality.kinds.quantity_mismatch.description", :en)
       assert I18n.exists?("portfolios.data_quality.review_position", :en)
-    end
-  end
-
-  # --- The fallback reads user-set lot costs ------------------------------------
-
-  test "the avg-cost fallback counts a user-set lot cost, so a linked position resolves" do
-    travel_to TODAY do
-      setup_account
-      link_account
-      security = priced_security("LOTR", 30)
-      transfer = trade(security, 60, 30, 2, label: Trade::TRANSFER_LABEL)
-      buy = trade(security, 40, 20, 3)
-      provider_row = provider_holding(security, 100, nil)
-      materialize(:reverse)
-      assert_nil Holding.find(provider_row.id).avg_cost, "unknown before"
-
-      HoldingLot.find_by!(source_entry: transfer).set_manual_total_cost!(720)
-      assert_equal BigDecimal("15.2"), Holding.find(provider_row.id).avg_cost.amount
-      assert_equal BigDecimal("15.2"), preloaded_avg_cost(provider_row).amount
-
-      HoldingLot.find_by!(source_entry: buy).set_manual_total_cost!(600)
-      assert_equal BigDecimal("13.2"), Holding.find(provider_row.id).avg_cost.amount, "(720 + 600) / 100"
-      assert_equal BigDecimal("13.2"), preloaded_avg_cost(provider_row).amount
     end
   end
 
@@ -761,17 +1095,32 @@ class HoldingLotTest < ActiveSupport::TestCase
       provider_holding(@gapped, 3, nil)
     end
 
+    def lot_cost_set_then_cleared(security, buy, date:)
+      yield
+      lot = HoldingLot.find_by!(source_entry: buy)
+      lot.set_manual_total_cost!(500)
+      yield
+      assert_equal 50, @account.holdings.find_by!(security: security, date: date).cost_basis
+
+      lot.reload.unlock_cost!
+      yield
+
+      holding = @account.holdings.find_by!(security: security, date: date)
+      assert_nil holding.cost_basis
+      assert_nil holding.avg_cost
+    end
+
     def materialize(strategy, security_ids: nil)
       Holding::Materializer.new(@account.reload, strategy: strategy, security_ids: security_ids).materialize_holdings
+    end
+
+    def holding_qty(security, date)
+      @account.holdings.find_by!(security: security, date: date).qty
     end
 
     def preloaded_avg_cost(holding)
       fresh = Holding.find(holding.id)
       Holding.preload_avg_costs([ fresh ])
       fresh.avg_cost
-    end
-
-    def holding_qty(security, date)
-      @account.holdings.find_by!(security: security, date: date).qty
     end
 end

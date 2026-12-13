@@ -1,10 +1,11 @@
 require "test_helper"
 
+RakeTaskTestHelper.load_task("rules:apply_all", "rules")
+
 class RulesRakeTest < ActiveJob::TestCase
   include EntriesTestHelper
 
   setup do
-    RakeTaskTestHelper.load_task("rules:apply_all", "rules")
     RakeTaskTestHelper.prepare("rules:apply_all")
 
     @family = families(:empty)

@@ -13,7 +13,11 @@ module InsightsHelper
     "maintained_goal_depleted" => "shield-alert",
     "spending_pace" => "gauge",
     "top_movers" => "arrow-up-down",
-    "stale_valuation" => "calendar-clock"
+    "stale_valuation" => "calendar-clock",
+    "bill_not_covered" => "calendar-x",
+    "loan_payment_change" => "landmark",
+    "bank_fees" => "receipt",
+    "fixed_commitments_ratio" => "scale"
   }.freeze
 
   def insight_icon_key(insight)
@@ -64,7 +68,7 @@ module InsightsHelper
     when "savings_rate_change"
       return nil unless facts["change_pp"]
       sign = insight_sentiment(insight) == :positive ? "+" : "−"
-      [ "#{sign}#{facts["change_pp"]} pp", t("insights.figures.vs_previous") ]
+      [ "#{sign}#{facts["change_pp"]} pp", t("insights.figures.vs_previous_three_months") ]
     when "net_worth_milestone"
       facts["net_worth"] && [ facts["net_worth"], t("insights.figures.today") ]
     when "spending_anomaly"
@@ -100,6 +104,14 @@ module InsightsHelper
     when "top_movers"
       sign = insight.metadata&.dig("direction") == "down" ? "−" : "+"
       facts["top_change"] && [ "#{sign}#{facts["top_change"]}", t("insights.figures.vs_prior_period") ]
+    when "bill_not_covered"
+      facts["shortfall"] && [ facts["shortfall"], t("insights.figures.short_on", date: facts["due_on"]) ]
+    when "loan_payment_change"
+      facts["new_payment"] && [ facts["new_payment"], facts["effective_on"] ]
+    when "bank_fees"
+      facts["amount"] && [ facts["amount"], t("insights.figures.fee_charges", count: facts["count"].to_i) ]
+    when "fixed_commitments_ratio"
+      facts["current_ratio"] && [ "#{facts["current_ratio"]}%", t("insights.figures.of_income") ]
     end
   end
 
@@ -117,13 +129,20 @@ module InsightsHelper
         text: t("insights.actions.spending_anomaly", category: category.name),
         href: transactions_path(q: { categories: [ category.name ] })
       }
-    when "idle_cash"
-      account = insight.family.accounts.visible.find_by(id: metadata["account_id"])
-      account && { text: t("insights.actions.idle_cash"), href: account_path(account) }
+    when "idle_cash", "bill_not_covered", "loan_payment_change"
+      account = insight_account(insight)
+      account && { text: t("insights.actions.#{insight.insight_type}"), href: account_path(account) }
+    when "bank_fees"
+      account = insight_account(insight)
+      fee_names = insight.family.categories.fees.pluck(:name)
+      return nil unless account && fee_names.any? && insight.period_start && insight.period_end
+      { text: t("insights.actions.bank_fees"),
+        href: transactions_path(q: { account_ids: [ account.id ], categories: fee_names, status: [ "confirmed" ], types: [ "expense", "income" ],
+                                     start_date: insight.period_start.to_s, end_date: insight.period_end.to_s }) }
     when "subscription_audit"
       { text: t("insights.actions.subscription_audit"), href: recurring_transactions_path }
-    when "cash_flow_warning"
-      { text: t("insights.actions.cash_flow_warning"), href: recurring_transactions_path }
+    when "cash_flow_warning", "fixed_commitments_ratio"
+      { text: t("insights.actions.#{insight.insight_type}"), href: recurring_transactions_path }
     when "savings_rate_change"
       return nil unless insight.period_start && insight.period_end
       { text: t("insights.actions.savings_rate_change"),
@@ -149,7 +168,7 @@ module InsightsHelper
       # read-only member and fails closed: no action until the next full page load
       # renders the card for a real viewer. Showing it would offer a link that
       # ends in "not authorised" to every read-only member.
-      account = nil if account && !(Current.user && AccountAuthorizable::PERMISSION_LEVELS[:write].include?(account.permission_for(Current.user)))
+      account = nil if account && !(Current.user && AccountPolicy.new(Current.user, account).permits?(:write))
       # The valuation form is a modal, so the card's link has to target the
       # modal frame; every other action navigates the page.
       account && { text: t("insights.actions.stale_valuation"), href: new_valuation_path(account_id: account.id), frame: :modal }
@@ -163,7 +182,7 @@ module InsightsHelper
     family = insight.family
     return false unless family.assistant_enabled?
 
-    family.effective_assistant_type == "external" ? Assistant::External.configured? : Provider::Registry.preferred_llm_provider.present?
+    family.effective_assistant_type == "external" ? Assistant::External.configured? : Assistant.builtin_provider.present?
   end
 
   # Fills only these placeholders, so a mistyped one in an override stays as typed.
@@ -219,7 +238,12 @@ module InsightsHelper
       metadata["direction"] == "down" ? :positive : :warning
     when "cash_flow_warning"
       metadata["negative"] ? :negative : :warning
-    when "budget_at_risk", "maintained_goal_depleted", "spending_pace", "stale_valuation"
+    when "bill_not_covered"
+      # Paying the bill would take the account below zero.
+      :negative
+    when "loan_payment_change"
+      metadata["new_payment"].to_f < metadata["previous_payment"].to_f ? :positive : :warning
+    when "budget_at_risk", "maintained_goal_depleted", "spending_pace", "stale_valuation", "bank_fees", "fixed_commitments_ratio"
       # Warning, not negative: the reserve is short, not overdrawn, and red is
       # reserved here for money actually going the wrong side of zero.
       :warning
@@ -229,6 +253,10 @@ module InsightsHelper
   end
 
   private
+    def insight_account(insight)
+      insight.family.accounts.visible.find_by(id: (insight.metadata || {})["account_id"])
+    end
+
     # "June" for month-aligned periods, "Next 30 days" / "Last 30 days" for
     # rolling windows, an explicit range otherwise; subject name (account,
     # merchant) for insights without a period.
@@ -247,8 +275,9 @@ module InsightsHelper
       elsif rolling_period_insight?(insight) && end_date >= Date.current - 1
         t("insights.meta.last_n_days", count: days)
       elsif start_date == start_date.beginning_of_month && end_date == start_date.end_of_month
-        format = start_date.year == Date.current.year ? "%B" : "%B %Y"
-        I18n.l(start_date, format: format)
+        insight_month_name(start_date)
+      elsif start_date == start_date.beginning_of_month && end_date == end_date.end_of_month
+        t("insights.meta.date_range", from: insight_month_name(start_date), to: insight_month_name(end_date))
       elsif start_date >= Date.current - 1
         t("insights.meta.next_n_days", count: days)
       elsif end_date >= Date.current - 1
@@ -256,6 +285,10 @@ module InsightsHelper
       else
         t("insights.meta.date_range", from: I18n.l(start_date, format: :short), to: I18n.l(end_date, format: :short))
       end
+    end
+
+    def insight_month_name(date)
+      I18n.l(date, format: date.year == Date.current.year ? "%B" : "%B %Y")
     end
 
     def rolling_period_insight?(insight)

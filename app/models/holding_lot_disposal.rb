@@ -21,6 +21,11 @@ class HoldingLotDisposal < ApplicationRecord
       end
 
       transaction do
+        # READ COMMITTED would let a request-initiated restate and a background
+        # sync of the same account both delete, then both insert: duplicate
+        # disposals whose cost sums exceed the sale. The account row lock
+        # serialises the replace, as the family advisory lock does elsewhere.
+        account.lock!
         scope.delete_all
         insert_all(rows) if rows.any?
       end
@@ -28,8 +33,9 @@ class HoldingLotDisposal < ApplicationRecord
 
     # The stored disposals of each of `trades`, by sale entry id, for the
     # trades whose account sells by fifo and whose position's lots can be read
-    # (HoldingLot.in_partition). Any other trade is absent, and reads its basis
-    # from the holding snapshot. Expects each trade's entry and account loaded.
+    # (HoldingLot.in_partition). Any other trade is absent: one in an average
+    # account reads its basis from the holding snapshot, and a fifo one has an
+    # unknown gain. Expects each trade's entry and account loaded.
     def readable_by_sale(trades)
       fifo = trades.select { |trade| trade.entry.account.cost_basis_fifo? }
       return {} if fifo.empty?

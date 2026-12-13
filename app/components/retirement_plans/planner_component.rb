@@ -24,6 +24,8 @@ class RetirementPlans::PlannerComponent < ViewComponent::Base
   def missing_input
     return :birth_year if plan.birth_year.nil?
     return :retirement_date if !fire? && plan.retirement_date.nil?
+    # No years left between today and the end age, or retirement after it.
+    return :horizon if (fire? ? solution : simulation).nil?
 
     nil
   end

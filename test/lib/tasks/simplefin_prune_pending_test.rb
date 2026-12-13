@@ -2,9 +2,10 @@
 
 require "test_helper"
 
+RakeTaskTestHelper.load_task("sure:simplefin:prune_pending", "simplefin_prune_pending")
+
 class SimplefinPrunePendingTest < ActiveSupport::TestCase
   setup do
-    RakeTaskTestHelper.load_task("sure:simplefin:prune_pending", "simplefin_prune_pending")
     RakeTaskTestHelper.prepare("sure:simplefin:prune_pending")
 
     @family = families(:dylan_family)

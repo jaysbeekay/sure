@@ -39,6 +39,10 @@
                 <% end %>
               <% when :stale_price %>
                 <%= issue.detail ? t("portfolios.data_quality.last_priced", date: l(issue.detail, format: :long)) : t("portfolios.data_quality.never_priced") %>
+              <% when :negative_position %>
+                <span class="mr-2"><%= issue.account.name %></span>
+                <%= link_to t("portfolios.data_quality.below_zero", date: l(issue.detail.first_date, format: :long)),
+                      account_path(issue.account, tab: "holdings"), class: "text-link hover:underline" %>
               <% when :provider %>
                 <%= t("portfolios.data_quality.provider_statuses.#{issue.detail}", default: issue.detail.to_s) %>
               <% when :ambiguous_constituent %>

@@ -7,12 +7,17 @@ require Rails.root.join("db/migrate/20261017090000_drop_fork_loan_tables_and_col
 # test that needs them builds them with the migration's own `down` first. DDL
 # is transactional in PostgreSQL, so the test's rollback puts the schema back.
 class DropForkLoanTablesAndColumnsMigrationTest < ActiveSupport::TestCase
+  # Migration#verbose= writes a class-wide setting, and other migration tests
+  # turn it off without restoring it; the `up` tests read the `say` output.
   setup do
+    @verbose = ActiveRecord::Migration.verbose
+    ActiveRecord::Migration.verbose = true
     @migration = DropForkLoanTablesAndColumns.new
     @loan = loans(:one)
   end
 
   teardown do
+    ActiveRecord::Migration.verbose = @verbose
     connection.schema_cache.clear!
     Loan.reset_column_information
   end
@@ -26,7 +31,7 @@ class DropForkLoanTablesAndColumnsMigrationTest < ActiveSupport::TestCase
     end
     assert connection.column_exists?(:loans, :collateral_account_id)
     assert connection.column_exists?(:loans, :day_count_convention, :string, default: "actual_365", null: false)
-    assert_equal DropForkLoanTablesAndColumns::LOAN_CHECKS.sort, loan_check_names & DropForkLoanTablesAndColumns::LOAN_CHECKS
+    assert_equal DropForkLoanTablesAndColumns::LOAN_CHECKS.sort, (loan_check_names & DropForkLoanTablesAndColumns::LOAN_CHECKS).sort
     assert_equal FORK_DAY_COUNT_CHECK, day_count_check_expression
   end
 

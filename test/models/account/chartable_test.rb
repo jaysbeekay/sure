@@ -2,6 +2,7 @@ require "test_helper"
 
 class Account::ChartableTest < ActiveSupport::TestCase
   include PortfolioReturnsTestHelper
+
   test "batched sparkline versions match each account's own" do
     AccountProvider.create!(account: accounts(:depository), provider: plaid_accounts(:one))
     accounts(:depository).balances.create!(date: 400.days.ago.to_date, balance: 1, currency: "USD")
@@ -457,8 +458,8 @@ class Account::ChartableTest < ActiveSupport::TestCase
     assert_equal Money.new(0, "USD"), series.values.first.value
   end
 
-  # #326. The view is accepted beside the others and is drawn on the value
-  # line's own dates.
+  # The view is accepted beside the others and is drawn on the value line's
+  # own dates.
   test "balance_series accepts the net contributions view on the value line's dates" do
     day_one = Date.new(2026, 3, 2)
     account = create_portfolio_account(family: families(:empty))
@@ -474,15 +475,30 @@ class Account::ChartableTest < ActiveSupport::TestCase
     assert_raises(ArgumentError) { account.balance_series(view: :contributions) }
   end
 
-  # #382, owner decision 2026-10-08 (reading b). A linked account's value
-  # line is trimmed to its first broker activity, and #4009 resets its point
+  # The view arrives from a request parameter, and DailyReturns reads asset
+  # accounts that hold trades only. Any other account draws its balance
+  # instead of raising.
+  test "the net contributions view falls back to the balance for an account that holds no trades" do
+    loan = accounts(:loan)
+    period = Period.last_30_days
+    lay_balance account: loan, date: 2.days.ago.to_date, opening: 1_000, closing: 1_000
+    lay_balance account: loan, date: 1.day.ago.to_date, opening: 1_000, closing: 900, cash_flow: -100
+
+    series = loan.balance_series(period: period, view: :net_contributions)
+
+    assert_equal loan.balance_series(period: period).values.map(&:value), series.values.map(&:value)
+  end
+
+  # A linked account's value line is trimmed to its first broker activity,
+  # and the normalizer resets its point
   # there to the balance before that day's activity (0, as no opening anchor
-  # sits on that date). The contributions line starts from the balance
+  # sits on that date). The contributions line counts from the balance
   # actually held before that activity (DailyReturns' value_open, 1,000
-  # here) and counts the day's 500 deposit, so from the next point the gap
+  # here) and the day's 500 deposit, so from the next point the gap
   # between the lines is the 100 the market added on the trim day. Opened at
   # the day's close instead, the day's whole change counted as money put in
-  # and the gap read 0.
+  # and the gap read 0. On the anchor point itself the line is drawn at the
+  # value line's own point, so the two do not open 1,000 apart.
   test "a linked account's net contributions count the anchor day's flows, not its market gain" do
     day_one = Date.new(2026, 3, 2)
     account = create_portfolio_account(family: families(:empty))
@@ -501,8 +517,8 @@ class Account::ChartableTest < ActiveSupport::TestCase
     assert_equal [ day_one + 2, day_one + 3 ], value.values.map(&:date), "the value line is trimmed to the first broker activity"
     assert_equal value.values.map(&:date), contributions.values.map(&:date)
     assert_equal [ 0, 1_900 ], value.values.map { |v| v.value.amount }
-    assert_equal [ 1_000, 1_800 ], contributions.values.map { |v| v.value.amount }
-    assert_equal 100, gaps(value, contributions).last, "the gap is the anchor day's market gain, not 0"
+    assert_equal [ 0, 1_800 ], contributions.values.map { |v| v.value.amount }
+    assert_equal [ 0, 100 ], gaps(value, contributions), "both open at the value line's point; the gap is the anchor day's market gain"
     assert_equal 1_000, contributions.values[1].trend.previous.amount, "the trend follows the line's own opening"
   end
 
@@ -513,7 +529,9 @@ class Account::ChartableTest < ActiveSupport::TestCase
     day_one = Date.new(2026, 3, 2)
     account = create_portfolio_account(family: families(:empty))
     account.stubs(:linked?).returns(true)
-    lay_balance account: account, date: day_one, opening: 0, closing: 600, cash_flow: 500, market_flow: 100
+    buy_trade account: account, date: day_one, qty: 5, price: 100
+    holding_snapshot account: account, date: day_one, qty: 5, price: 120, cost_basis: nil
+    lay_balance account: account, date: day_one, opening: 0, closing: 600, cash_flow: 500, market_flow: 100, bought: 500
     lay_balance account: account, date: day_one + 1, opening: 600, closing: 900, cash_flow: 300
     provider_deposit account: account, date: day_one, amount: 500
     deposit account: account, date: day_one + 1, amount: 300
@@ -528,7 +546,7 @@ class Account::ChartableTest < ActiveSupport::TestCase
   end
 
   # An opening anchor on the first activity date sets the balance held
-  # before it, and #4009 opens the value line there. The contributions line
+  # before it, and the normalizer opens the value line there. The contributions line
   # starts from that balance too and adds the day's deposit from the next
   # point.
   test "a linked account opened with an anchor on its first activity date counts the anchor as held" do
@@ -537,7 +555,7 @@ class Account::ChartableTest < ActiveSupport::TestCase
     account.stubs(:linked?).returns(true)
     account.set_opening_anchor_balance(balance: 1_000, date: day_one)
     account.balances.delete_all
-    lay_balance account: account, date: day_one, opening: 1_000, closing: 1_600, cash_flow: 500, market_flow: 100
+    lay_balance account: account, date: day_one, opening: 1_000, closing: 1_600, cash_flow: 500, market_flow: 100, start_non_cash: 1_000
     lay_balance account: account, date: day_one + 1, opening: 1_600, closing: 1_900, cash_flow: 300
     provider_deposit account: account, date: day_one, amount: 500
     deposit account: account, date: day_one + 1, amount: 300
@@ -551,7 +569,7 @@ class Account::ChartableTest < ActiveSupport::TestCase
     assert_equal [ 0, 100 ], gaps(value, contributions)
   end
 
-  # #4009's reset point can equal the day's close: here a 500 deposit is
+  # The normalizer's reset point can equal the day's close: here a 500 deposit is
   # offset by a 500 market loss, so the balance before the day's activity
   # and the close are both 1,000. The point is still the balance before the
   # activity, so the contributions line opens at 1,000 and counts the
@@ -563,7 +581,7 @@ class Account::ChartableTest < ActiveSupport::TestCase
     account.stubs(:linked?).returns(true)
     account.set_opening_anchor_balance(balance: 1_000, date: day_one)
     account.balances.delete_all
-    lay_balance account: account, date: day_one, opening: 1_000, closing: 1_000, cash_flow: 500, market_flow: -500
+    lay_balance account: account, date: day_one, opening: 1_000, closing: 1_000, cash_flow: 500, market_flow: -500, start_non_cash: 1_000
     lay_balance account: account, date: day_one + 1, opening: 1_000, closing: 1_300, cash_flow: 300
     provider_deposit account: account, date: day_one, amount: 500
     deposit account: account, date: day_one + 1, amount: 300
@@ -628,14 +646,14 @@ class Account::ChartableTest < ActiveSupport::TestCase
     assert_equal [ 1_000, 1_000, 1_500 ], contributions.values.map { |v| v.value.amount }
   end
 
-  # cubic on #337, re-expressed for #382. On a coarse interval the trim date
+  # On a coarse interval the trim date
   # is not sampled, so the normalizer prepends a synthetic opening point
   # (here 0) to the value line: a point before the day's activity. The
-  # contributions line opens there at the balance actually held before that
-  # activity, 1,000 -- the cost the owner accepted on 2026-10-08 where there
-  # is history before the trim -- and from the next point the gap is the
-  # anchor day's 100 market gain. Before #382 it jumped to the day's 1,600
-  # close, counting the gain as money put in.
+  # contributions line is drawn at that point too and counts from the balance
+  # actually held before that activity, 1,000, even where there is history
+  # before the trim, and from
+  # the next point the gap is the anchor day's 100 market gain. Opened at the
+  # day's 1,600 close, it would count the gain as money put in.
   test "on a coarse interval a linked account's net contributions open before the anchor day's activity" do
     day_one = Date.new(2026, 3, 2)
     account = create_portfolio_account(family: families(:empty))
@@ -653,9 +671,25 @@ class Account::ChartableTest < ActiveSupport::TestCase
     assert_equal day_one + 2, value.values.first.date, "the normalizer prepends the trim date"
     assert_equal value.values.map(&:date), contributions.values.map(&:date)
     assert_equal [ 0, 1_600, 1_900 ], value.values.map { |v| v.value.amount }
-    assert_equal [ 1_000, 1_500, 1_800 ], contributions.values.map { |v| v.value.amount }
+    assert_equal [ 0, 1_500, 1_800 ], contributions.values.map { |v| v.value.amount }
     assert_equal [ 100, 100 ], gaps(value, contributions).drop(1), "the gap is the market's, from the next point"
     assert_equal 1_000, contributions.values[1].trend.previous.amount, "the trend follows the line's own opening"
+  end
+
+  # The incomplete check reads the same flows as the line: a deposit in a
+  # currency with no rate at all makes it true.
+  test "net_contributions_incomplete? reports a flow with no rate" do
+    day_one = Date.new(2026, 3, 2)
+    account = create_portfolio_account(family: families(:empty))
+    lay_balance account: account, date: day_one, opening: 1_000, closing: 1_000
+    period = Period.custom(start_date: day_one, end_date: day_one + 1)
+
+    refute account.net_contributions_incomplete?(period: period, interval: "1 day"), "every flow valued"
+
+    deposit account: account, date: day_one + 1, amount: 100, currency: "EUR"
+
+    assert Account.find(account.id).net_contributions_incomplete?(period: period, interval: "1 day"),
+           "a flow with no rate, read by a fresh instance since the builder is memoized"
   end
 
   # The same coarse path with no history before the trim: both lines open
@@ -664,7 +698,9 @@ class Account::ChartableTest < ActiveSupport::TestCase
     day_one = Date.new(2026, 3, 2)
     account = create_portfolio_account(family: families(:empty))
     account.stubs(:linked?).returns(true)
-    lay_balance account: account, date: day_one + 2, opening: 0, closing: 600, cash_flow: 500, market_flow: 100
+    buy_trade account: account, date: day_one + 2, qty: 5, price: 100
+    holding_snapshot account: account, date: day_one + 2, qty: 5, price: 120, cost_basis: nil
+    lay_balance account: account, date: day_one + 2, opening: 0, closing: 600, cash_flow: 500, market_flow: 100, bought: 500
     lay_balance account: account, date: day_one + 10, opening: 600, closing: 900, cash_flow: 300
     provider_deposit account: account, date: day_one + 2, amount: 500
     deposit account: account, date: day_one + 10, amount: 300
@@ -678,10 +714,10 @@ class Account::ChartableTest < ActiveSupport::TestCase
     assert_equal [ 0, 100, 100 ], gaps(value, contributions)
   end
 
-  # #382: the understated note reads the same rows as the line, so a flow on
+  # The incomplete note reads the same rows as the line, so a flow on
   # the anchor day that could not be valued is reported now that the line
   # counts that day's flows.
-  test "a linked account's unvalued flow on its anchor day makes net contributions understated" do
+  test "a linked account's unvalued flow on its anchor day makes net contributions incomplete" do
     day_one = Date.new(2026, 3, 2)
     account = create_portfolio_account(family: families(:empty))
     account.stubs(:linked?).returns(true)
@@ -690,14 +726,14 @@ class Account::ChartableTest < ActiveSupport::TestCase
     provider_deposit account: account, date: day_one + 2, amount: 500, currency: "EUR" # no EUR rate at all
     period = Period.custom(start_date: day_one, end_date: day_one + 2)
 
-    assert account.net_contributions_understated?(period: period, interval: "1 day")
+    assert account.net_contributions_incomplete?(period: period, interval: "1 day")
   end
 
   # value_point_before_activity? decides how the line is measured on the
   # anchor date. It follows the normalizer's own rule rather than comparing
   # values: the point was supplied before the day's activity when the
   # balance query never sampled that date (a prepended opening), or when the
-  # date is the first provider activity date (#4009's reset). Any other
+  # date is the first provider activity date (the normalizer's reset). Any other
   # sampled point is the day's close, whatever its value.
   test "the value line's anchor point is read as before activity only when the normalizer supplied it" do
     day_one = Date.new(2026, 3, 2)
@@ -724,6 +760,65 @@ class Account::ChartableTest < ActiveSupport::TestCase
     builder = account.send(:chart_series_builder, period: period, interval: "1 day")
     refute account.send(:value_point_before_activity?, Series.new(start_date: day_one, end_date: day_one, interval: "1 day", values: []), builder: builder, date: day_one),
            "no point on the anchor date"
+  end
+
+  # A period ending before a linked account's supported history starts keeps
+  # every point of its value line: the normalizer trims only when some point
+  # is on or after the start. Net contributions count from that start, so
+  # beside those raw balances the line reads 0. A period ending on the start
+  # is trimmed to it and compares as before.
+  test "a linked account's period ending before its supported history is not comparable" do
+    day_one = Date.new(2026, 3, 2)
+    account = create_portfolio_account(family: families(:empty))
+    account.stubs(:linked?).returns(true)
+    lay_balance account: account, date: day_one, opening: 1_000, closing: 1_000
+    lay_balance account: account, date: day_one + 1, opening: 1_000, closing: 1_000
+    lay_balance account: account, date: day_one + 2, opening: 1_000, closing: 1_600, cash_flow: 500, market_flow: 100
+    provider_deposit account: account, date: day_one + 2, amount: 500
+    before = Period.custom(start_date: day_one, end_date: day_one + 1)
+    through = Period.custom(start_date: day_one, end_date: day_one + 2)
+
+    value = account.balance_series(period: before, interval: "1 day")
+    contributions = account.balance_series(period: before, view: :net_contributions, interval: "1 day")
+    assert_equal [ 1_000, 1_000 ], value.values.map { |v| v.value.amount }, "the value line is not trimmed"
+    assert_equal [ 0, 0 ], contributions.values.map { |v| v.value.amount }
+    refute account.net_contributions_comparable?(value_dates: value.values.map(&:date))
+    refute account.net_contributions_incomplete?(period: before, interval: "1 day")
+
+    trimmed = account.balance_series(period: through, interval: "1 day")
+    assert_equal [ day_one + 2 ], trimmed.values.map(&:date)
+    assert account.net_contributions_comparable?(value_dates: trimmed.values.map(&:date)), "a period ending on the start is trimmed"
+
+    unlinked = create_portfolio_account(family: families(:empty))
+    assert unlinked.net_contributions_comparable?(value_dates: [ day_one ]), "an unlinked account counts from its first balance"
+  end
+
+  # The chart asks for the anchor three times per render: whether to compare,
+  # whether the line is incomplete, and the line itself. Each read is an
+  # entries and a holdings query, so the account keeps the first. A reload
+  # reads it again.
+  test "one chart's comparison checks read the net contributions anchor once" do
+    day_one = Date.new(2026, 3, 2)
+    account = create_portfolio_account(family: families(:empty))
+    account.stubs(:linked?).returns(true)
+    lay_balance account: account, date: day_one, opening: 1_000, closing: 1_600, cash_flow: 500, market_flow: 100
+    provider_deposit account: account, date: day_one, amount: 500
+    period = Period.custom(start_date: day_one, end_date: day_one)
+    value = account.balance_series(period: period, interval: "1 day")
+    dates = value.values.map(&:date)
+
+    anchor_reads = 0
+    counter = ->(*, payload) { anchor_reads += 1 if payload[:sql].include?("array_agg(security_id") }
+    ActiveSupport::Notifications.subscribed(counter, "sql.active_record") do
+      assert account.net_contributions_comparable?(value_dates: dates)
+      account.net_contributions_incomplete?(period: period, interval: "1 day", value_dates: dates)
+      account.balance_series(period: period, view: :net_contributions, interval: "1 day", value_series: value)
+    end
+    assert_equal 1, anchor_reads
+
+    provider_deposit account: account, date: day_one - 1, amount: 100
+    refute account.net_contributions_comparable?(value_dates: [ day_one - 1 ]), "kept until reloaded"
+    assert account.reload.net_contributions_comparable?(value_dates: [ day_one - 1 ]), "a reload reads the earlier deposit"
   end
 
   private

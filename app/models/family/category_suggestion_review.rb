@@ -19,7 +19,7 @@ class Family::CategorySuggestionReview
   end
 
   def provider_configured?
-    family.resolved_categorization_provider.present?
+    Ai.available?(:categorize, family:)
   end
 
   # Transactions the review can offer a category for. Narrower than the
