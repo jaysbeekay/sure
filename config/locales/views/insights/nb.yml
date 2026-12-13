@@ -39,6 +39,7 @@ nb:
       loan_payment_change: "Terminbeløp"
       bank_fees: "Gebyrer"
       spending_pace: "Forbrukstempo"
+      top_movers: "Største endringer"
       fixed_commitments_ratio: "Faste utgifter"
     meta:
       next_n_days:
@@ -62,6 +63,7 @@ nb:
       vs_previous_three_months: "mot de tre foregående månedene"
       of_income: "av inntekten"
       over_budget: "over budsjettet"
+      vs_prior_period: "mot forrige periode"
       short_on: "mangler %{date}"
       fee_charges:
         one: "%{count} gebyr"
@@ -105,6 +107,9 @@ nb:
       spending_pace:
         approaching: "Forbruket ditt ligger foran budsjettempoet"
         over: "Du er over budsjettet denne måneden"
+      top_movers:
+        up: "%{category} økte mest i forbruket ditt"
+        down: "%{category} falt mest i forbruket ditt"
       fixed_commitments_ratio:
         up: "Faste utgifter tar en større del av inntekten din"
         over_half: "Faste utgifter tar nå halvparten av inntekten din eller mer"
@@ -134,6 +139,9 @@ nb:
       spending_pace:
         approaching: "Du har brukt %{spent_pct} % av budsjettet på %{budgeted}, og %{elapsed_pct} % av måneden har gått. I dette tempoet bruker du rundt %{projected_spend}."
         over: "Du har brukt %{spent} mot et budsjett på %{budgeted}, altså %{over_by} over."
+      top_movers:
+        up: "Forbruket økte mest i %{categories} sammenlignet med de forrige %{days} dagene, med den største økningen på %{top_change}."
+        down: "Forbruket falt mest i %{categories} sammenlignet med de forrige %{days} dagene, med den største nedgangen på %{top_change}."
       bank_fees:
         recurring: "%{account} hadde %{amount} i gebyrer de siste %{days} dagene."
         new: "%{account} hadde %{amount} i gebyrer de siste %{days} dagene, etter ingen i de %{days} dagene før."
