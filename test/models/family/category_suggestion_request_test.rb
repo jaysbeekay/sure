@@ -332,12 +332,20 @@ class Family::CategorySuggestionRequestTest < ActiveSupport::TestCase
     assert_equal 1, Family::CategorySuggestionReview.new(@family, user: @user).batch(request).remaining
   end
 
-  test "a review run is shadow-sampled like any categorize run" do
+  # Review answers are shown, never applied, and the Suggest estimate prices one model, so a
+  # review run is never shadow-compared; the write path's run at the same rate still is.
+  test "a review run is not shadow-compared, while a categorize run at the same rate is" do
     @family.update!(categorization_shadow_rate: 1.0)
     txn = create_transaction(account: @account, name: "Coffee").transaction
     stub_answers({ transaction_id: txn.id, category_name: @category.name })
-    start
+    request = start
 
+    assert_no_enqueued_jobs only: Ai::ShadowJob do
+      perform_enqueued_jobs(only: Ai::GenerationJob)
+    end
+    assert request.reload.complete?
+
+    @family.auto_categorize_transactions_later(Transaction.where(id: txn.id))
     assert_enqueued_jobs 1, only: Ai::ShadowJob do
       perform_enqueued_jobs(only: Ai::GenerationJob)
     end

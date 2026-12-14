@@ -135,7 +135,13 @@ class Family::AutoCategorizer
     end
 
     transactions = scope_for(ids).preload(:merchant, :entry).in_order_of(:id, ids)
-    Ai::Generations::CategorizeTransactions.new(transactions: transactions_input(transactions), categories: categories_input, family:)
+    ReviewGeneration.new(transactions: transactions_input(transactions), categories: categories_input, family:)
+  end
+
+  # A review's answers are shown, never applied, and Suggest prices one model, so they are not
+  # shadow-compared (Ai::Shadow.enqueue skips a generation without shadow_compare).
+  class ReviewGeneration < Ai::Generations::CategorizeTransactions
+    self.shadow_compare = nil
   end
 
   # The review's answer as [transaction_id, category_id] pairs, WITHOUT applying them: nothing is
