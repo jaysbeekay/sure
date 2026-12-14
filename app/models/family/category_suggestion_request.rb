@@ -18,13 +18,14 @@ class Family::CategorySuggestionRequest < ApplicationRecord
 
   # One pending request per person: a second click reuses the row, and the unique index is the
   # backstop when two clicks insert at once. A new row and its generation run commit together, so
-  # a process that dies in between leaves neither.
+  # a process that dies in between leaves neither. The click that loses the insert gets the
+  # winner's row, the person's newest, which may already have failed or finished by now.
   def self.find_or_start!(family:, user:)
     transaction do
       find_or_create_by!(family:, user:, status: :pending).tap { _1.start_run if _1.previously_new_record? }
     end
   rescue ActiveRecord::RecordNotUnique
-    find_by!(family:, user:, status: :pending)
+    where(family:, user:).order(:created_at).last
   end
 
   # The run holds just this request; reading it moves the window's cursor past it. A model that
@@ -91,9 +92,10 @@ class Family::CategorySuggestionRequest < ApplicationRecord
     with_lock { update!(pairs: Array(pairs), status: :complete) if pending? }
   end
 
-  # A step that fails after earlier steps stored answers completes the request with them: the
-  # transactions it never asked about stay counted as remaining. Only a request with nothing
-  # stored is failed.
+  # A step that fails after earlier steps were answered completes the request with what they
+  # stored, none if every answer was filtered out: the transactions it never asked about stay
+  # counted as remaining. A request that asked nothing is failed, and so is one with nothing to
+  # show when AI became unavailable, so the person sees why.
   def ai_failed(error)
     return if error.is_a?(Ai::Error::Cancelled)
 
@@ -110,7 +112,8 @@ class Family::CategorySuggestionRequest < ApplicationRecord
     with_lock do
       next unless pending?
 
-      pairs.present? ? update!(status: :complete) : update!(status: :failed, error: code)
+      answered = pairs.present? || (asked_transaction_ids.present? && !error.is_a?(Ai::Error::Unavailable))
+      answered ? update!(status: :complete) : update!(status: :failed, error: code)
     end
   end
 

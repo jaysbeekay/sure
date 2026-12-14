@@ -225,6 +225,18 @@ class Family::CategorySuggestionRequestTest < ActiveSupport::TestCase
     assert_equal [ [ at.id, @category.id ] ], request.reload.pairs
   end
 
+  test "a start that loses the race to a request already finished returns that request" do
+    %i[failed complete].each do |status|
+      winner = Family::CategorySuggestionRequest.create!(family: @family, user: @user, status:, pairs: [])
+      Family::CategorySuggestionRequest.stubs(:find_or_create_by!).raises(ActiveRecord::RecordNotUnique)
+
+      assert_no_difference "Family::CategorySuggestionRequest.count" do
+        assert_equal winner, start, "a #{status} winner is the answer to the click"
+      end
+      Family::CategorySuggestionRequest.unstub(:find_or_create_by!)
+    end
+  end
+
   test "a batch larger than the route takes per call is asked across steps and stored whole" do
     use_ai_model_settings(batch_size: 10)
     backlog = Array.new(25) { |i| create_transaction(account: @account, name: "Backlog #{i}", date: i.days.ago.to_date).transaction }
@@ -302,6 +314,67 @@ class Family::CategorySuggestionRequestTest < ActiveSupport::TestCase
     assert_equal first_step.sort, request.pairs.map(&:first).sort
     assert_nil request.error
     assert_equal 15, Family::CategorySuggestionReview.new(@family, user: @user).batch(request).remaining
+  end
+
+  test "a later step that fails after an earlier step was answered with nothing completes with no pairs" do
+    use_ai_model_settings(batch_size: 10)
+    create_backlog(25)
+    first_step = nil
+    stub_ai(:categorize) do |r|
+      raise Ai::Error::Refused, "provider refused" if first_step
+
+      first_step = ids_in(r)
+
+      { categorizations: ids_in(r).map { { transaction_id: _1, category_name: nil } } }
+    end
+    request = start
+
+    perform_generation_steps
+
+    assert request.reload.complete?, "the model answered, so the person sees none rather than an error"
+    assert_equal [], request.pairs
+    assert_nil request.error
+    assert_equal first_step.sort, request.asked_transaction_ids.sort
+    assert_equal 15, Family::CategorySuggestionReview.new(@family, user: @user).batch(request).remaining
+  end
+
+  # With nothing to show, why AI stopped (consent withdrawn, no route) is the useful answer.
+  test "a later step that finds AI unavailable after an earlier step was answered with nothing is failed with the reason" do
+    use_ai_model_settings(batch_size: 10)
+    create_backlog(25)
+    first_step = nil
+    stub_ai(:categorize) do |r|
+      raise Ai::Error::Unavailable.new(:no_family_consent) if first_step
+
+      first_step = ids_in(r)
+
+      { categorizations: ids_in(r).map { { transaction_id: _1, category_name: nil } } }
+    end
+    request = start
+
+    perform_generation_steps
+
+    assert request.reload.failed?
+    assert_equal "no_family_consent", request.error
+  end
+
+  test "a later step that finds AI unavailable after an earlier step stored answers completes with them" do
+    use_ai_model_settings(batch_size: 10)
+    create_backlog(25)
+    first_step = nil
+    stub_ai(:categorize) do |r|
+      raise Ai::Error::Unavailable.new(:no_family_consent) if first_step
+
+      first_step = ids_in(r)
+
+      { categorizations: ids_in(r).map { { transaction_id: _1, category_name: @category.name } } }
+    end
+    request = start
+
+    perform_generation_steps
+
+    assert request.reload.complete?
+    assert_equal first_step.sort, request.pairs.map(&:first).sort
   end
 
   test "a first step that fails is failed, with nothing stored" do
