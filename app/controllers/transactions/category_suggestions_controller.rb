@@ -11,7 +11,8 @@ class Transactions::CategorySuggestionsController < ApplicationController
   before_action :set_breadcrumbs
   before_action :set_suggestion_request, only: %i[show destroy]
 
-  # A pending request shows its waiting frame; otherwise the latest answer still has rows to review.
+  # A pending request shows its waiting frame. Otherwise the newest finished answer shows while it
+  # still has a row to review and AI is available; an older answer never comes back.
   def index
     load_overview
     @suggestion_request = own_requests.pending.order(:created_at).last || unreviewed_answer
@@ -89,12 +90,12 @@ class Transactions::CategorySuggestionsController < ApplicationController
       Family::CategorySuggestionRequest.where(family: Current.family, user: Current.user)
     end
 
-    # The newest of the last few finished answers that still has a row to review, while AI is
-    # still available to the family.
+    # A newer answer supersedes older ones, even once its own rows are dealt with.
     def unreviewed_answer
       return unless @provider_configured
 
-      own_requests.complete.order(created_at: :desc).limit(5).find { unreviewed?(_1) }
+      request = own_requests.complete.order(:created_at).last
+      request if unreviewed?(request)
     end
 
     # Finished, with a row still in the person's backlog: accepting or categorising every row ends it.
@@ -111,9 +112,9 @@ class Transactions::CategorySuggestionsController < ApplicationController
       render_answer
     end
 
-    # Expects load_overview to have run.
+    # Expects load_overview to have run. Without AI the stored rows can't be accepted, so they aren't listed.
     def render_answer
-      @batch = batch_for(@suggestion_request) if @suggestion_request.complete?
+      @batch = batch_for(@suggestion_request) if @suggestion_request.complete? && @provider_configured
       @failure_message = failure_message if @suggestion_request.failed?
       render :show
     end
