@@ -43,4 +43,27 @@ class CategorySuggestionsTest < ApplicationSystemTestCase
     assert Family::CategorySuggestionRequest.sole.cancelled?
     assert_nil @transaction.reload.category_id
   end
+
+  test "Suggest again after Stop starts a new request" do
+    visit transactions_category_suggestions_path
+    click_on I18n.t("transactions.category_suggestions.index.suggest")
+    click_on I18n.t("transactions.category_suggestions.waiting.stop")
+    assert_text I18n.t("transactions.category_suggestions.show.stopped")
+
+    click_on I18n.t("transactions.category_suggestions.index.suggest")
+
+    assert_text I18n.t("transactions.category_suggestions.waiting.message")
+    assert_equal 1, Family::CategorySuggestionRequest.pending.count
+  end
+
+  test "Suggest on a directly loaded stopped request starts a new request" do
+    stopped = Family::CategorySuggestionRequest.create!(family: @user.family, user: @user, status: :cancelled)
+    visit transactions_category_suggestion_path(stopped)
+    assert_text I18n.t("transactions.category_suggestions.show.stopped")
+
+    click_on I18n.t("transactions.category_suggestions.index.suggest")
+
+    assert_text I18n.t("transactions.category_suggestions.waiting.message")
+    assert_equal 1, Family::CategorySuggestionRequest.pending.count
+  end
 end

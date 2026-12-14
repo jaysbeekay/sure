@@ -17,7 +17,8 @@
       <% end %>
     </p>
 
-    <%= form_with url: transactions_category_suggestions_path, method: :post do %>
+    <%# show renders this inside the request's own frame, which index lacks: the answer goes to the outer frame. %>
+    <%= form_with url: transactions_category_suggestions_path, method: :post, data: { turbo_frame: "category_suggestions" } do %>
       <%= render DS::Button.new(text: t("transactions.category_suggestions.index.suggest"), icon: "sparkles", type: "submit") %>
     <% end %>
   </div>
