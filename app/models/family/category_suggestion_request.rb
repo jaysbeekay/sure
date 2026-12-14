@@ -36,7 +36,15 @@ class Family::CategorySuggestionRequest < ApplicationRecord
       read.concat(ids)
       where(id: ids, family_id:).pending.pluck(:id)
     end
-    find_by!(id:, family_id:).tap { _1.left_to_ask = read - [ id ] }
+    find_by(id:, family_id:)&.tap { _1.left_to_ask = read - [ id ] } || Gone.new
+  end
+
+  # Answers for a request deleted while its run was open (its user removed, or DataCleanerJob's
+  # week up): it has nothing to ask, so the job ends the run instead of leaving it to redeliver.
+  class Gone
+    include Ai::Requester
+
+    def ai_generation = nil
   end
 
   attr_writer :left_to_ask

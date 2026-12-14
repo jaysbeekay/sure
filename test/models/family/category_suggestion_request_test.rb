@@ -157,6 +157,34 @@ class Family::CategorySuggestionRequestTest < ActiveSupport::TestCase
     assert_not Ai::GenerationRun.exists?(family: @family)
   end
 
+  test "a run whose request was deleted ends at its next step, and another person's run still answers" do
+    create_transaction(account: @account, name: "Coffee")
+    requests = answer_everything
+    mine = start
+    theirs = Family::CategorySuggestionRequest.find_or_start!(family: @family, user: users(:family_member))
+    theirs.delete   # as the user's cascade or DataCleanerJob's week removes it
+
+    assert_difference -> { Ai::GenerationRun.count }, -2 do
+      assert_no_error_reported { perform_generation_steps }
+    end
+
+    assert_equal 1, requests.size
+    assert mine.reload.complete?
+    assert_equal 1, mine.pairs.size
+  end
+
+  test "a run whose request was deleted is ended by the sweep's give-up" do
+    create_transaction(account: @account, name: "Coffee")
+    requests = answer_nothing
+    start.delete
+    Ai::GenerationRun.where(family: @family).update_all(updated_at: (Ai::GenerationRun::IDLE_BEFORE_GIVE_UP + 1.day).ago)
+
+    assert_difference -> { Ai::GenerationRun.count }, -1 do
+      Ai::GenerationRun.sweep
+    end
+    assert_empty requests
+  end
+
   test "an answer that arrives after Stop is not stored" do
     txn = create_transaction(account: @account, name: "Coffee").transaction
     request = start
