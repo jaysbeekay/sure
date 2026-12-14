@@ -220,6 +220,85 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
     assert_select "input[type=hidden][name$='[transaction_id]'][value='#{newer.id}']", count: 1
   end
 
+  test "index skips a newer answer whose rows were all categorised and shows the older one that still has rows" do
+    older = create_transaction(account: @account, name: "Starbucks").transaction
+    newer = create_transaction(account: @account, name: "Shell").transaction
+    Family::CategorySuggestionRequest.create!(family: @family, user: @user, status: :complete, pairs: [ [ older.id, @category.id ] ], created_at: 2.hours.ago)
+    Family::CategorySuggestionRequest.create!(family: @family, user: @user, status: :complete, pairs: [ [ newer.id, @category.id ] ], created_at: 1.hour.ago)
+    newer.update!(category: @other_category)
+
+    get transactions_category_suggestions_url
+
+    assert_select "input[type=hidden][name$='[transaction_id]']", count: 1
+    assert_select "input[type=hidden][name$='[transaction_id]'][value='#{older.id}']", count: 1
+  end
+
+  test "failed re-runs do not crowd an answer out of the recent rows index looks at" do
+    txn = create_transaction(account: @account, name: "Starbucks").transaction
+    Family::CategorySuggestionRequest.create!(family: @family, user: @user, status: :complete, pairs: [ [ txn.id, @category.id ] ], created_at: 1.day.ago)
+    5.times { |i| Family::CategorySuggestionRequest.create!(family: @family, user: @user, status: :failed, created_at: (i + 1).hours.ago) }
+
+    get transactions_category_suggestions_url
+
+    assert_select "input[type=hidden][name$='[transaction_id]'][value='#{txn.id}']", count: 1
+  end
+
+  test "index builds the answer's batch once" do
+    txn = create_transaction(account: @account, name: "Starbucks").transaction
+    Family::CategorySuggestionRequest.create!(family: @family, user: @user, status: :complete, pairs: [ [ txn.id, @category.id ] ])
+    Family::CategorySuggestionReview.any_instance.expects(:batch).once
+      .returns(Family::CategorySuggestionReview::Batch.new(pairs: [ [ txn, @category ] ], remaining: 0))
+
+    get transactions_category_suggestions_url
+
+    assert_select "input[type=hidden][name$='[transaction_id]'][value='#{txn.id}']", count: 1
+  end
+
+  test "index does not show a stored answer once AI is unavailable to the family" do
+    txn = create_transaction(account: @account, name: "Starbucks").transaction
+    Family::CategorySuggestionRequest.create!(family: @family, user: @user, status: :complete, pairs: [ [ txn.id, @category.id ] ])
+    use_no_ai
+
+    get transactions_category_suggestions_url
+
+    assert_response :success
+    assert_select "input[type=hidden][name$='[transaction_id]']", count: 0
+    assert_match I18n.t("transactions.category_suggestions.index.no_provider"), response.body
+  end
+
+  test "create does not show a stored answer once AI is unavailable to the family" do
+    txn = create_transaction(account: @account, name: "Starbucks").transaction
+    Family::CategorySuggestionRequest.create!(family: @family, user: @user, status: :complete, pairs: [ [ txn.id, @category.id ] ])
+    use_no_ai
+
+    post transactions_category_suggestions_url
+
+    assert_response :unprocessable_entity
+    assert_select "input[type=hidden][name$='[transaction_id]']", count: 0
+  end
+
+  test "the answer offers Suggest again with the next run's cost" do
+    txn = create_transaction(account: @account, name: "Starbucks").transaction
+    request = Family::CategorySuggestionRequest.create!(family: @family, user: @user, status: :complete, pairs: [ [ txn.id, @category.id ] ])
+    use_ai_routes(categorize: %w[openai/gpt-4.1-mini])
+    LlmUsage.stubs(:estimate_auto_categorize_cost).returns(0.0123)
+
+    get transactions_category_suggestion_url(request)
+
+    assert_select "button", text: I18n.t("transactions.category_suggestions.show.suggest_again"), count: 1
+    assert_match "0.0123", response.body
+  end
+
+  test "the answer offers no Suggest again without a provider" do
+    txn = create_transaction(account: @account, name: "Starbucks").transaction
+    request = Family::CategorySuggestionRequest.create!(family: @family, user: @user, status: :complete, pairs: [ [ txn.id, @category.id ] ])
+    use_no_ai
+
+    get transactions_category_suggestion_url(request)
+
+    assert_select "button", text: I18n.t("transactions.category_suggestions.show.suggest_again"), count: 0
+  end
+
   test "index does not show an answer whose rows were all categorised since" do
     txn = create_transaction(account: @account, name: "Starbucks").transaction
     create_backlog(1)
@@ -546,6 +625,21 @@ class Transactions::CategorySuggestionsControllerTest < ActionDispatch::Integrat
     assert_equal @category.id, open_txn.reload.category_id
     assert_equal I18n.t("transactions.category_suggestions.accept.applied", count: 1), flash[:notice]
     assert_equal I18n.t("transactions.category_suggestions.accept.skipped", count: 1), flash[:alert]
+  end
+
+  test "accept applies nothing once AI is unavailable to the family" do
+    txn = create_transaction(account: @account, name: "Starbucks").transaction
+    rows = rows_for([ txn ], @category)
+    use_no_ai
+
+    assert_no_difference "DataEnrichment.count" do
+      post accept_transactions_category_suggestions_url, params: { suggestions: rows }
+    end
+
+    assert_redirected_to transactions_category_suggestions_path
+    assert_nil txn.reload.category_id
+    assert_nil flash[:notice]
+    assert_equal I18n.t("transactions.category_suggestions.accept.unavailable"), flash[:alert]
   end
 
   test "accept rejects a transaction from another family" do

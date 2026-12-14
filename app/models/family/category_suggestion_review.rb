@@ -10,7 +10,8 @@ class Family::CategorySuggestionReview
   Batch = Data.define(:pairs, :remaining)
   Applied = Data.define(:applied, :skipped)
 
-  # How long a signed suggestion may be accepted after it was made.
+  # How long a rendered page's signed rows stay acceptable. Each render signs afresh, so a stored
+  # answer stays acceptable until its rows are accepted or categorised, or the request is cleaned up.
   TOKEN_LIFETIME = 1.hour
   TOKEN_PURPOSE = :category_suggestion
 

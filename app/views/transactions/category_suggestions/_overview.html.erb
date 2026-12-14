@@ -9,17 +9,8 @@
   <div class="bg-container shadow-border-xs rounded-xl p-4 space-y-3">
     <p class="text-sm text-primary"><%= t("transactions.category_suggestions.index.backlog", count: backlog_count) %></p>
     <p class="text-sm text-secondary"><%= t("transactions.category_suggestions.index.batch_note", count: batch_size) %></p>
-    <p class="text-sm text-secondary privacy-sensitive">
-      <% if estimated_cost.nil? %>
-        <%= t("transactions.category_suggestions.index.cost_unavailable") %>
-      <% else %>
-        <%= t("transactions.category_suggestions.index.cost_with_estimate", cost: sprintf("%.4f", estimated_cost), model: selected_model) %>
-      <% end %>
-    </p>
-
-    <%# show renders this inside the request's own frame, which index lacks: the answer goes to the outer frame. %>
-    <%= form_with url: transactions_category_suggestions_path, method: :post, data: { turbo_frame: "category_suggestions" } do %>
-      <%= render DS::Button.new(text: t("transactions.category_suggestions.index.suggest"), icon: "sparkles", type: "submit") %>
-    <% end %>
+    <%= render "transactions/category_suggestions/suggest_form",
+          estimated_cost: estimated_cost, selected_model: selected_model,
+          text: t("transactions.category_suggestions.index.suggest"), variant: "primary" %>
   </div>
 <% end %>

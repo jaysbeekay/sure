@@ -13,10 +13,9 @@ class Transactions::CategorySuggestionsController < ApplicationController
 
   # A pending request shows its waiting frame; otherwise the latest answer still has rows to review.
   def index
-    @suggestion_request = own_requests.pending.order(:created_at).last || unreviewed_answer
-    return render_result if @suggestion_request&.complete?
-
     load_overview
+    @suggestion_request = own_requests.pending.order(:created_at).last || unreviewed_answer
+    render_answer if @suggestion_request&.complete?
   end
 
   def create
@@ -29,7 +28,7 @@ class Transactions::CategorySuggestionsController < ApplicationController
 
     # The click that lost a race gets the winner's row, which may already hold the answer.
     @suggestion_request = @review.suggest
-    return render_result if unreviewed?(@suggestion_request)
+    return render_answer if unreviewed?(@suggestion_request)
 
     render :index
   end
@@ -52,7 +51,13 @@ class Transactions::CategorySuggestionsController < ApplicationController
     end
   end
 
+  # A stored answer is only applied while the family still allows AI categorisation.
   def accept
+    unless @review.provider_configured?
+      redirect_to transactions_category_suggestions_path, alert: t(".unavailable")
+      return
+    end
+
     result = @review.accept(posted_rows)
 
     flash[:notice] = t(".applied", count: result.applied) if result.applied.positive?
@@ -84,19 +89,31 @@ class Transactions::CategorySuggestionsController < ApplicationController
       Family::CategorySuggestionRequest.where(family: Current.family, user: Current.user)
     end
 
+    # The newest of the last few finished answers that still has a row to review, while AI is
+    # still available to the family.
     def unreviewed_answer
-      request = own_requests.complete.order(:created_at).last
-      request if unreviewed?(request)
+      return unless @provider_configured
+
+      own_requests.complete.order(created_at: :desc).limit(5).find { unreviewed?(_1) }
     end
 
     # Finished, with a row still in the person's backlog: accepting or categorising every row ends it.
     def unreviewed?(request)
-      request&.complete? && @review.batch(request).pairs.present?
+      request&.complete? && batch_for(request).pairs.present?
+    end
+
+    def batch_for(request)
+      (@batches ||= {})[request.id] ||= @review.batch(request)
     end
 
     def render_result
       load_overview
-      @batch = @review.batch(@suggestion_request) if @suggestion_request.complete?
+      render_answer
+    end
+
+    # Expects load_overview to have run.
+    def render_answer
+      @batch = batch_for(@suggestion_request) if @suggestion_request.complete?
       @failure_message = failure_message if @suggestion_request.failed?
       render :show
     end

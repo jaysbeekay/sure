@@ -53,3 +53,4 @@ en:
           one: "1 suggestion skipped because the transaction was categorized in the meantime or is no longer eligible."
           other: "%{count} suggestions skipped because the transactions were categorized in the meantime or are no longer eligible."
         none_selected: "No suggestions were selected."
+        unavailable: "AI categorization is no longer available, so no suggestions were applied."
