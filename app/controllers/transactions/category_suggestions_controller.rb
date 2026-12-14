@@ -11,9 +11,12 @@ class Transactions::CategorySuggestionsController < ApplicationController
   before_action :set_breadcrumbs
   before_action :set_suggestion_request, only: %i[show destroy]
 
+  # A pending request shows its waiting frame; otherwise the latest answer still has rows to review.
   def index
+    @suggestion_request = own_requests.pending.order(:created_at).last || unreviewed_answer
+    return render_result if @suggestion_request&.complete?
+
     load_overview
-    @suggestion_request = pending_requests.order(:created_at).last
   end
 
   def create
@@ -24,7 +27,10 @@ class Transactions::CategorySuggestionsController < ApplicationController
       return
     end
 
+    # The click that lost a race gets the winner's row, which may already hold the answer.
     @suggestion_request = @review.suggest
+    return render_result if unreviewed?(@suggestion_request)
+
     render :index
   end
 
@@ -74,8 +80,18 @@ class Transactions::CategorySuggestionsController < ApplicationController
       @suggestion_request = Family::CategorySuggestionRequest.where(family: Current.family, user: Current.user).find(params[:id])
     end
 
-    def pending_requests
-      Family::CategorySuggestionRequest.pending.where(family: Current.family, user: Current.user)
+    def own_requests
+      Family::CategorySuggestionRequest.where(family: Current.family, user: Current.user)
+    end
+
+    def unreviewed_answer
+      request = own_requests.complete.order(:created_at).last
+      request if unreviewed?(request)
+    end
+
+    # Finished, with a row still in the person's backlog: accepting or categorising every row ends it.
+    def unreviewed?(request)
+      request&.complete? && @review.batch(request).pairs.present?
     end
 
     def render_result

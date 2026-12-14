@@ -24,6 +24,7 @@ en:
         stop: "Stop"
       show:
         stopped: "Stopped. The model may still finish this request; no suggestions from it will be shown."
+        suggest_again: "Suggest again"
       suggestions:
         heading:
           one: "1 suggestion"

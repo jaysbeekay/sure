@@ -7,6 +7,10 @@
         <%= render "transactions/category_suggestions/waiting", suggestion_request: @suggestion_request %>
       <% elsif @batch&.pairs.present? %>
         <%= render "transactions/category_suggestions/suggestions", batch: @batch, review: @review %>
+        <%# Outside the accept form; the new request's waiting frame goes to the outer frame. %>
+        <%= form_with url: transactions_category_suggestions_path, method: :post, data: { turbo_frame: "category_suggestions" } do %>
+          <%= render DS::Button.new(text: t(".suggest_again"), icon: "sparkles", variant: "outline", type: "submit") %>
+        <% end %>
       <% else %>
         <% if @suggestion_request.failed? %>
           <%= render DS::Alert.new(message: @failure_message, variant: :error, live: :alert) %>
