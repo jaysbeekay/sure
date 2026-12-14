@@ -10,13 +10,18 @@ class CreditCard < ApplicationRecord
   StatementSummary = Data.define(
     :balance, :remaining, :charges, :credits, :payments_applied, :accrued, :adjustments, :statement_gap,
     :due_date, :last_due_date, :next_close, :status, :scheduled_payment,
-    :estimated_interest, :residual_interest, :daily_rate, :minimum, :earlier_bill_remaining
+    :estimated_interest, :residual_interest, :daily_rate, :minimum, :earlier_bill, :earlier_bill_remaining, :interest_awaiting_sync
   ) do
     # A payment since the close has cleared part, not all, of the statement.
     def partly_paid?
       return false if balance.nil? || remaining.nil?
 
       remaining.positive? && remaining < balance
+    end
+
+    # An earlier statement sets the deadline, but what is left of it is unknown.
+    def earlier_bill_unknown?
+      earlier_bill && earlier_bill_remaining.nil?
     end
   end
   ScheduledPayment = Data.define(:payment, :due_date)
@@ -288,9 +293,7 @@ class CreditCard < ApplicationRecord
     return Money.new(0, currency) if last_day < first_day
 
     scoped = account.entries.excluding_pending.excluding_split_parents
-    return nil unless all_in_currency?(scoped.where(date: ..last_day), currency)
-    return nil if balance_records_behind?(scoped, last_day)
-    return nil if balance_records_awaiting_sync?(last_day)
+    return nil if cycle_records_unreadable(scoped, last_day)
 
     grace = cycle_grace(scoped, last_close, last_day)
     return nil if grace.nil?
@@ -327,6 +330,7 @@ class CreditCard < ApplicationRecord
     earlier_bill = earlier_unpaid_bill(last_close, as_of)
     # The bill whose deadline the cardholder has to meet first decides the status.
     status_bill = earlier_bill || { balance: balance, remaining: remaining, due: last_due_date }
+    estimated_interest = cycle_interest_money(last_close: last_close, as_of: as_of)
 
     StatementSummary.new(
       balance: balance,
@@ -337,16 +341,18 @@ class CreditCard < ApplicationRecord
       accrued: accrued_after_bill_settlement(ledger),
       adjustments: ledger[:adjustments],
       statement_gap: ledger[:statement_gap],
-      due_date: earlier_bill&.dig(:due) || statement_due_date(last_due_date, remaining, as_of),
+      due_date: earlier_bill&.dig(:due) || statement_due_date(last_due_date, balance, remaining, as_of),
       last_due_date: last_due_date,
       next_close: next_statement_close_date(as_of: as_of),
       status: statement_status(balance: status_bill[:balance], remaining: status_bill[:remaining], due_date: status_bill[:due], as_of: as_of),
       scheduled_payment: next_scheduled_payment(as_of: as_of, viewer: viewer),
-      estimated_interest: cycle_interest_money(last_close: last_close, as_of: as_of),
+      estimated_interest: estimated_interest,
       residual_interest: residual_interest?(last_close: last_close, as_of: as_of),
       daily_rate: daily_rate,
       minimum: minimum_payment_for(balance, as_of: as_of),
-      earlier_bill_remaining: earlier_bill&.dig(:remaining)
+      earlier_bill: earlier_bill.present?,
+      earlier_bill_remaining: earlier_bill&.dig(:remaining),
+      interest_awaiting_sync: estimated_interest.nil? && interest_awaiting_sync?(last_close, as_of)
     )
   ensure
     @statement_lookups = nil
@@ -502,10 +508,13 @@ class CreditCard < ApplicationRecord
 
     # Once the closed bill is settled, its due date is no longer the next one
     # the cardholder has to meet. Keep an unpaid bill's date in place even when
-    # it has passed, so the Overview still says it is overdue.
-    def statement_due_date(last_due_date, remaining, as_of)
-      return last_due_date if last_due_date.nil? || remaining.nil?
-      return last_due_date if remaining.positive? || last_due_date >= as_of
+    # it has passed, so the Overview still says it is overdue. When what was
+    # owed at the close is unknown, the date stays only until it passes:
+    # nothing says there was a bill to leave unpaid.
+    def statement_due_date(last_due_date, balance, remaining, as_of)
+      return last_due_date if last_due_date.nil? || last_due_date >= as_of
+      return nil if balance.nil?
+      return last_due_date if remaining.nil? || remaining.positive?
 
       payment_due_date_for(next_statement_close_date(as_of: as_of))
     end
@@ -568,7 +577,9 @@ class CreditCard < ApplicationRecord
     # last one due on or after the last close. While payments since its close
     # have not covered the oldest of them, its deadline, passed or not, is the
     # one the cardholder has to meet first. Returns that deadline, that
-    # statement's balance and what is still owed on it, or nil.
+    # statement's balance and what is still owed on it, or nil. What is owed
+    # is nil when the payments that can be added up do not cover it and some
+    # cannot be.
     def earlier_unpaid_bill(last_close, as_of)
       scoped = account.entries.excluding_pending.excluding_split_parents
       open_earlier_closes(last_close, as_of).each do |earlier_close, due|
@@ -576,10 +587,10 @@ class CreditCard < ApplicationRecord
         next if balance.nil? || !balance.positive?
 
         credits = scoped.where(entryable_type: "Transaction", date: (earlier_close + 1)..as_of).where("amount < 0")
-        return nil unless all_in_currency?(credits, account.currency)
-
-        paid = credits.sum(:amount).abs
-        return { due: due, balance: balance, remaining: Money.new(balance.amount - paid, account.currency) } if paid < balance.amount
+        paid = credits.where(currency: account.currency).sum(:amount).abs
+        next if paid >= balance.amount
+        return { due: due, balance: balance, remaining: nil } unless all_in_currency?(credits, account.currency)
+        return { due: due, balance: balance, remaining: Money.new(balance.amount - paid, account.currency) }
       end
       nil
     end
@@ -592,8 +603,12 @@ class CreditCard < ApplicationRecord
     # next close. Only that one: a balance that keeps rolling over is held
     # against its latest passed deadline, not ever older ones. A due date
     # before the following close never stays open: that statement's bill
-    # rolls into the next one.
+    # rolls into the next one. A fixed due day falls before the cycle's next
+    # fixed close, so only a due offset leaves a statement open, even when an
+    # uploaded statement closes early.
     def open_earlier_closes(last_close, as_of)
+      return [] if due_days_after_close.blank?
+
       open = []
       following = last_close
       loop do
@@ -602,7 +617,7 @@ class CreditCard < ApplicationRecord
         break if due.nil? || due < following
 
         if due < last_close
-          open.unshift([ close, due ]) if statement_unpaid?(close, as_of)
+          open.unshift([ close, due ]) unless statement_unpaid?(close, as_of) == false
           break
         end
 
@@ -613,16 +628,18 @@ class CreditCard < ApplicationRecord
     end
 
     # Payments since `close` up to `as_of` have not covered what was owed at
-    # it. False when that balance is unknown, nothing, or in another currency.
+    # it. False when that balance is unknown or nothing; nil when the payments
+    # that can be added up do not cover it and some cannot be.
     def statement_unpaid?(close, as_of)
       scoped = account.entries.excluding_pending.excluding_split_parents
       balance = closed_balance(close, scoped.where(date: ..close))
       return false if balance.nil? || !balance.positive?
 
       credits = scoped.where(entryable_type: "Transaction", date: (close + 1)..as_of).where("amount < 0")
-      return false unless all_in_currency?(credits, account.currency)
+      return false if credits.where(currency: account.currency).sum(:amount).abs >= balance.amount
+      return nil unless all_in_currency?(credits, account.currency)
 
-      credits.sum(:amount).abs < balance.amount
+      true
     end
 
     # An entry up to `last_day` is dated after the newest balance record, so
@@ -669,6 +686,26 @@ class CreditCard < ApplicationRecord
       return syncs.exists? if account.linked?
 
       syncs.where("syncs.full_resync_requested OR syncs.window_start_date IS NULL OR syncs.window_start_date <= ?", last_day).exists?
+    end
+
+    # Why the cycle's interest cannot be read from its records up to
+    # `last_day`, or nil: an entry in another currency, a sync that rebuilds
+    # the records still to complete, or an entry the records do not include
+    # yet with no such sync.
+    def cycle_records_unreadable(scoped, last_day)
+      return :currency unless all_in_currency?(scoped.where(date: ..last_day), account.currency)
+      return :awaiting_sync if balance_records_awaiting_sync?(last_day)
+
+      :behind if balance_records_behind?(scoped, last_day)
+    end
+
+    # Whether cycle_interest_money is unknown first of all because a sync that
+    # rebuilds the cycle's balance records is still to complete.
+    def interest_awaiting_sync?(last_close, as_of)
+      return false if apr.blank?
+
+      last_day = [ as_of, close_after(last_close) ].min
+      cycle_records_unreadable(account.entries.excluding_pending.excluding_split_parents, last_day) == :awaiting_sync
     end
 
     def residual_interest?(last_close:, as_of:)
