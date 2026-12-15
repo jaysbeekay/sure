@@ -25,6 +25,19 @@ class DataCleanerJobTest < ActiveSupport::TestCase
     assert_equal "1.2.3.4", active.reload.last_psu_ip
   end
 
+  test "deletes category suggestion requests older than a week and keeps recent ones" do
+    family = families(:dylan_family)
+    old = Family::CategorySuggestionRequest.create!(family:, user: users(:family_admin), status: :complete, created_at: 8.days.ago)
+    recent = Family::CategorySuggestionRequest.create!(family:, user: users(:family_admin), status: :complete, created_at: 6.days.ago)
+    recent_pending = Family::CategorySuggestionRequest.create!(family:, user: users(:family_member), created_at: 1.hour.ago)
+
+    DataCleanerJob.perform_now
+
+    assert_not Family::CategorySuggestionRequest.exists?(old.id)
+    assert Family::CategorySuggestionRequest.exists?(recent.id)
+    assert Family::CategorySuggestionRequest.exists?(recent_pending.id)
+  end
+
   test "deletes bill suggestions older than a week and keeps recent ones" do
     family = families(:dylan_family)
     create_series = ->(name:) do

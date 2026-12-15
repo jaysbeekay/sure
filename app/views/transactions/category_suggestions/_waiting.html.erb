@@ -1,0 +1,5 @@
+<%# locals: (suggestion_request:) %>
+<%= render "shared/ai_suggestion_waiting", suggestion: suggestion_request,
+      waiting_key: "transactions.category_suggestions.waiting.message",
+      worker_key: "transactions.category_suggestions.waiting.worker_unhealthy",
+      stop_key: "transactions.category_suggestions.waiting.stop" %>
