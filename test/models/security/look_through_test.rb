@@ -1,84 +1,12 @@
 require "test_helper"
 
-# 3.1 deliberately refuses to give an ETF an asset class -- a bond ETF and an
-# equity ETF are the same wrapper around different things. The consequence is
-# that a portfolio held through funds produces an allocation chart that is almost
-# entirely "Unclassified", and misleading where it is not: someone holding VWRA
-# and a US tech stock sees one equity slice, when their real technology exposure
-# is the stock plus roughly a fifth of the fund.
-#
-# The load-bearing tests here are the skip gate (which decides whether the call
-# happens at all, and is the whole cost of the feature) and the normalisation.
+# A fund's asset class says nothing about what it holds: a bond ETF and an
+# equity ETF are the same wrapper around different things. Looking through the
+# fund to its constituents is what answers that. These tests cover what the
+# stored rows mean, which is the rule every reader of them depends on.
 class Security::LookThroughTest < ActiveSupport::TestCase
-  include ProviderTestHelper
-
   setup do
     @security = securities(:aapl)
-    # Metadata present from the outset. `import_provider_details` refetches for
-    # METADATA reasons when a name plus a logo or website is missing, and the
-    # fixture has neither -- so without this the provider is called again for a
-    # reason that has nothing to do with the constituents gate, and these tests
-    # would be asserting the wrong thing.
-    @security.update!(name: "Apple", logo_url: "https://example.com/aapl.png")
-  end
-
-  # --------------------------------------------------------------- the gate
-
-  test "a fund is asked once, and not asked again" do
-    provider = capable_provider("provider")
-    provider.stubs(:class).returns(Provider::TwelveData)
-    provider.expects(:fetch_security_info).once.returns(
-      provider_success_response(info(constituents: [ constituent("MSFT", "Microsoft", 10) ]))
-    )
-    @security.stubs(:price_data_provider).returns(provider)
-
-    @security.import_provider_details(include_constituents: true)
-    assert_equal 1, @security.reload.constituents.count
-
-    second = capable_provider("provider")
-    second.expects(:fetch_security_info).never
-    @security.stubs(:price_data_provider).returns(second)
-    @security.import_provider_details(include_constituents: true)
-  end
-
-  # The negative, and the reason the gate is keyed on a timestamp rather than on
-  # "does it have constituents". Most securities are not funds, so the provider
-  # returns nothing for them -- and under a presence-keyed gate every one of them
-  # would be re-asked on every sync, for ever.
-  test "a security the provider has no holdings for is also not asked again" do
-    import(info(constituents: nil))
-
-    assert_empty @security.reload.constituents
-    assert_not_nil @security.constituents_fetched_at, "nothing recorded that we asked"
-
-    provider = capable_provider("provider")
-    provider.expects(:fetch_security_info).never
-    @security.stubs(:price_data_provider).returns(provider)
-
-    @security.import_provider_details(include_constituents: true)
-  end
-
-  # The importers walk every security on every sync, so a caller that has not
-  # opted in must not inherit that cost -- the same reason
-  # `include_classification:` defaults to false.
-  test "a caller that has not opted in makes no provider call" do
-    provider = capable_provider("provider")
-    provider.expects(:fetch_security_info).never
-    @security.stubs(:price_data_provider).returns(provider)
-
-    @security.import_provider_details
-
-    assert_empty @security.reload.constituents
-  end
-
-  test "re-importing a fund replaces its holdings rather than duplicating them" do
-    import(info(constituents: [ constituent("MSFT", "Microsoft", 10), constituent("AAPL", "Apple", 5) ]))
-    @security.update!(constituents_fetched_at: nil)
-
-    import(info(constituents: [ constituent("MSFT", "Microsoft", 12) ]))
-
-    assert_equal [ "MSFT" ], @security.reload.constituents.pluck(:ticker)
-    assert_equal BigDecimal("12"), @security.constituents.sole.weight
   end
 
   # --------------------------------------------------- what the weights mean
@@ -89,37 +17,33 @@ class Security::LookThroughTest < ActiveSupport::TestCase
   # it by 100 would silently under-report every constituent. Dividing by the
   # actual sum is what makes the expansion add up.
   test "weights are normalised against their actual sum, not against 100" do
-    import(info(constituents: [
-      constituent("MSFT", "Microsoft", 50.0),
-      constituent("NVDA", "Nvidia", 30.0),
-      constituent("TSLA", "Tesla", 19.4)
-    ]))
+    hold("MSFT", 50.0)
+    hold("NVDA", 30.0)
+    hold("TSLA", 19.4)
 
-    weights = @security.reload.look_through_weights
+    weights = @security.look_through_weights
 
     assert_in_delta 1.0, weights.values.sum.to_f, 0.000001,
                     "the expansion does not add up to the whole fund"
-    assert_in_delta 50.0 / 99.4, weights["MSFT"].to_f, 0.000001
-    assert_in_delta 19.4 / 99.4, weights["TSLA"].to_f, 0.000001
+    assert_in_delta 50.0 / 99.4, weights[[ "MSFT", nil ]].to_f, 0.000001
+    assert_in_delta 19.4 / 99.4, weights[[ "TSLA", nil ]].to_f, 0.000001
 
     naive = 50.0 / 100
-    assert_not_in_delta naive, weights["MSFT"].to_f, 0.000001,
+    assert_not_in_delta naive, weights[[ "MSFT", nil ]].to_f, 0.000001,
                         "dividing by 100 would give the same answer, so this asserts nothing"
   end
 
-  # The same rule the portfolio applies (#269): a list well short of 100 is
-  # divided by 100, so each name keeps its reported share and the rest stays
-  # unlisted rather than being spread over the names that were listed.
+  # A list well short of 100 is a partial one (a "top holdings" feed that stops
+  # at 80). It is divided by 100, so each name keeps its reported share and the
+  # rest stays unlisted rather than being spread over the names that were listed.
   test "a list well short of 100 is divided by 100, not by its own sum" do
-    import(info(constituents: [
-      constituent("MSFT", "Microsoft", 50.0),
-      constituent("NVDA", "Nvidia", 30.0)
-    ]))
+    hold("MSFT", 50.0)
+    hold("NVDA", 30.0)
 
-    weights = @security.reload.look_through_weights
+    weights = @security.look_through_weights
 
-    assert_in_delta 0.5, weights["MSFT"].to_f, 0.000001, "50 of the fund is half of it, not 50/80"
-    assert_in_delta 0.3, weights["NVDA"].to_f, 0.000001
+    assert_in_delta 0.5, weights[[ "MSFT", nil ]].to_f, 0.000001, "50 of the fund is half of it, not 50/80"
+    assert_in_delta 0.3, weights[[ "NVDA", nil ]].to_f, 0.000001
     assert_in_delta 0.8, weights.values.sum.to_f, 0.000001, "the listed names were scaled up to the whole fund"
   end
 
@@ -128,7 +52,7 @@ class Security::LookThroughTest < ActiveSupport::TestCase
   end
 
   test "a fund whose weights are all missing looks through to nothing" do
-    @security.constituents.create!(ticker: "MSFT", name: "Microsoft", weight: nil)
+    hold("MSFT", nil)
 
     assert_empty @security.look_through_weights
   end
@@ -137,281 +61,190 @@ class Security::LookThroughTest < ActiveSupport::TestCase
   # with rows present, so it is the only case that reaches the divide. Without
   # the guard this raises ZeroDivisionError rather than declining to answer.
   test "a fund whose weights are all zero declines to answer rather than dividing" do
-    @security.constituents.create!(ticker: "MSFT", name: "Microsoft", weight: 0)
-    @security.constituents.create!(ticker: "NVDA", name: "Nvidia", weight: 0)
+    hold("MSFT", 0)
+    hold("NVDA", 0)
 
     result = nil
     assert_nothing_raised { result = @security.look_through_weights }
     assert_empty result
   end
 
-  # The defect that boundary hides. EODHD rounds `Assets_%`, so a position too
-  # small to round up to 0.01 comes back as 0 -- and a validation refusing zero
-  # made `create!` raise inside `store_constituents`, taking the whole fund's
-  # holdings down with it.
-  test "a negligible holding reported as zero does not lose the rest of the fund" do
-    import(info(constituents: [
-      constituent("MSFT", "Microsoft", 60.0),
-      constituent("TINY", "Negligible Co", 0),
-      constituent("NVDA", "Nvidia", 40.0)
-    ]))
+  # ------------------------------------------- the whole-fund threshold, 99
 
-    assert_equal 3, @security.reload.constituents.count,
-                 "a zero-weight holding aborted the whole import"
-    assert_in_delta 0.6, @security.look_through_weights["MSFT"].to_f, 0.000001
+  # Both sides of the boundary, through the shared rule, so the unlisted
+  # remainder is under test as well as the listed fractions.
+  test "a list summing to exactly 99 is the whole fund, with nothing unlisted" do
+    shares = Security::Constituent.fund_shares([ row("MSFT", "60"), row("NVDA", "39") ])
+
+    assert_equal 0, shares.unlisted
+    assert_equal BigDecimal("60") / BigDecimal("99"), shares.listed[[ "MSFT", nil ]]
+    assert_in_delta 1.0, shares.listed.values.sum.to_f, 0.000001
   end
 
-  # ------------------------------------------------ #212 provider capability
+  test "a list summing to 98.99 is partial, and leaves 1.01 percent of the fund unlisted" do
+    shares = Security::Constituent.fund_shares([ row("MSFT", "60"), row("NVDA", "38.99") ])
 
-  # THE REPORTED DEFECT. A security first synced under a provider that supplies
-  # no constituents was stamped with an empty table, and the stamp then closed
-  # the gate for ever -- so configuring a capable provider later never filled
-  # it. `price_data_provider` falls back to the first configured provider, so no
-  # action on the security is needed to land in that state.
-  #
-  # Asserts the DELTA: empty after the incapable sync, filled after the capable
-  # one. Asserting "constituents exist" at the end would pass without the fix,
-  # because the capable provider would have been asked on a fresh security.
-  test "a security stamped under an incapable provider is filled when a capable one arrives" do
-    incapable = capable_provider("incapable", constituents: false)
-    incapable.stubs(:class).returns(Provider::TwelveData)
-    incapable.stubs(:fetch_security_info).returns(provider_success_response(info(constituents: nil)))
-    @security.stubs(:price_data_provider).returns(incapable)
-    @security.import_provider_details(include_constituents: true)
-
-    assert_empty @security.reload.constituents, "an incapable provider stored constituents"
-
-    capable = capable_provider("capable")
-    capable.stubs(:class).returns(Provider::Eodhd)
-    capable.stubs(:fetch_security_info).returns(
-      provider_success_response(info(constituents: [ constituent("MSFT", "Microsoft", 10) ]))
-    )
-    @security.stubs(:price_data_provider).returns(capable)
-    @security.import_provider_details(include_constituents: true)
-
-    assert_equal 1, @security.reload.constituents.count,
-                 "a capable provider was never asked, because the incapable one had stamped the gate shut"
+    assert_equal BigDecimal("0.0101"), shares.unlisted
+    assert_equal BigDecimal("0.6"), shares.listed[[ "MSFT", nil ]]
+    assert_equal BigDecimal("0.3899"), shares.listed[[ "NVDA", nil ]]
   end
 
-  # The cost half of the same rule. Gating the STAMP rather than the ask would
-  # have left this flag true on every sync, and `!wants_constituents` is a
-  # separate AND-term that `has_metadata` cannot short-circuit -- so nine of the
-  # ten providers would have re-fetched every security, for ever.
-  test "an incapable provider is not asked at all" do
-    incapable = capable_provider("incapable", constituents: false, classification: false)
-    incapable.stubs(:class).returns(Provider::TwelveData)
-    incapable.expects(:fetch_security_info).never
-    @security.stubs(:price_data_provider).returns(incapable)
+  # Overlapping share classes or leverage can push a list past 100. It is
+  # divided by its own sum, so the names are scaled down to the whole fund and
+  # nothing is reported unlisted.
+  test "a list over 100 is divided by its own sum" do
+    shares = Security::Constituent.fund_shares([ row("MSFT", "60"), row("NVDA", "50") ])
 
-    @security.import_provider_details(include_constituents: true)
-
-    assert_nil @security.reload.constituents_fetched_at,
-               "an incapable provider left a stamp, which would close the gate against a capable one"
+    assert_equal 0, shares.unlisted
+    assert_equal BigDecimal("60") / BigDecimal("110"), shares.listed[[ "MSFT", nil ]]
   end
 
-  # The second lock on the same door. `store_constituents` runs `destroy_all`
-  # before deciding whether to stamp, so an incapable provider reaching it would
-  # wipe a set it was never in a position to replace (raised on the #212 gate).
-  test "an incapable provider cannot wipe a stored set" do
-    import(info(constituents: [ constituent("MSFT", "Microsoft", 10) ]))
-    assert_equal 1, @security.reload.constituents.count
+  test "rows without a weight are left out of the split" do
+    shares = Security::Constituent.fund_shares([ row("MSFT", "50"), row("CASH", nil), row("NVDA", "30") ])
 
-    incapable = capable_provider("incapable", constituents: false)
-    @security.stubs(:price_data_provider).returns(incapable)
-    @security.send(:store_constituents, nil)
-
-    assert_equal 1, @security.reload.constituents.count,
-                 "an incapable provider emptied the table and stamped the emptiness as fact"
+    assert_equal [ [ "MSFT", nil ], [ "NVDA", nil ] ], shares.listed.keys
+    assert_equal BigDecimal("0.2"), shares.unlisted
   end
 
-  # ------------------------------------- jaysbeekay/sure#542 malformed lists
-  #
-  # One row the table refuses used to raise out of `store_constituents`, roll
-  # the fund back unstamped, and stop both market data importers at that fund
-  # on every run. Each shape below raised before the fix, so the stamp and row
-  # count are the assertions that fail without it.
+  # ------------------------------------------------------------ the rows
 
-  test "a duplicated ticker keeps its first occurrence and stores the rest" do
-    assert_difference -> { holdings_log_count }, 1 do
-      import(info(constituents: [
-        constituent("AAA", "First", 5),
-        constituent("AAA", "Second", 3),
-        constituent("BBB", "Other", 2)
-      ]))
+  # EODHD reports a rounded `Assets_%` and returns 0 for a position too small to
+  # round up to 0.01. A validation refusing zero would make that one row fail,
+  # and with it whatever stores the rest of the fund alongside it.
+  test "a negligible holding reported as zero is a valid row, and a negative weight is not" do
+    assert @security.constituents.new(ticker: "TINY", weight: 0).valid?
+    assert_not @security.constituents.new(ticker: "SHORT", weight: -0.01).valid?
+  end
+
+  # `weight` is numeric(9,6). A model that accepted 1000 would pass `valid?`
+  # and then raise at the INSERT, so the two must refuse the same values.
+  test "the model refuses a weight the column cannot hold, and accepts the largest it can" do
+    assert @security.constituents.new(ticker: "MAX", weight: BigDecimal("999.999999")).valid?
+    assert_not @security.constituents.new(ticker: "OVER", weight: 1000).valid?
+  end
+
+  # Nothing listed means none of the fund is accounted for, so a reader that
+  # allocates listed plus unlisted still places the whole fund.
+  test "a fund with no weighted rows reports the whole fund unlisted" do
+    shares = Security::Constituent.fund_shares([])
+    assert_kind_of BigDecimal, shares.unlisted
+    assert_equal BigDecimal("1"), shares.unlisted
+    assert_equal({}, shares.listed)
+    assert_not shares.listed.frozen?, "an empty answer must be safe to add to, like any other"
+  end
+
+  # Tickers are not unique across exchanges, so the same code on two venues is
+  # two holdings, each with its own share of the fund.
+  test "the same ticker on two exchanges is two holdings" do
+    @security.constituents.create!(ticker: "7203", exchange: "TSE", weight: 30)
+    @security.constituents.create!(ticker: "7203", exchange: "KO", weight: 20)
+    @security.constituents.create!(ticker: "MSFT", weight: 50)
+
+    weights = @security.look_through_weights
+    assert_equal BigDecimal("0.3"), weights[[ "7203", "TSE" ]]
+    assert_equal BigDecimal("0.2"), weights[[ "7203", "KO" ]]
+    assert_not @security.constituents.new(ticker: "7203", exchange: "TSE", weight: 1).valid?
+  end
+
+  # A delete that skips callbacks (a raw `delete`, a bulk cleanup) must not
+  # be refused by the fund's rows.
+  # The unique index reads a missing exchange and an empty one as the same
+  # venue (COALESCE), so the validation must too, in either order, including
+  # a row a bulk insert stored with "".
+  test "a missing exchange and an empty one are the same holding, in either order" do
+    @security.constituents.create!(ticker: "MSFT", exchange: nil, weight: 10)
+    assert_not @security.constituents.new(ticker: "MSFT", exchange: "", weight: 1).valid?
+
+    other = Security.create!(ticker: "VXUS", name: "Total International")
+    Security::Constituent.insert_all!([ { security_id: other.id, ticker: "MSFT", exchange: "", weight: 10 } ])
+    assert_not other.constituents.new(ticker: "MSFT", exchange: nil, weight: 1).valid?
+    assert_equal [ [ "MSFT", nil ] ], other.look_through_weights.keys,
+      "the stored empty exchange must key like a missing one, as the index treats it"
+
+    assert @security.constituents.new(ticker: "MSFT", exchange: "XNAS", weight: 1).valid?,
+      "a named exchange is still a different holding"
+  end
+
+  test "deleting a security without callbacks removes its constituents" do
+    fund = Security.create!(ticker: "FUND3", name: "Fund")
+    fund.constituents.create!(ticker: "MSFT", weight: 60)
+
+    assert_difference -> { Security::Constituent.count }, -1 do
+      fund.delete
     end
-
-    assert_not_nil @security.reload.constituents_fetched_at, "the fund was left unstamped"
-    assert_equal %w[AAA BBB], @security.constituents.order(:ticker).pluck(:ticker)
-    assert_equal BigDecimal("5"), @security.constituents.find_by!(ticker: "AAA").weight,
-                 "the second occurrence replaced the first"
-    assert_equal "duplicate_ticker", last_holdings_log.metadata["reason"]
   end
 
-  test "a negative weight skips that row and stores the rest" do
-    assert_difference -> { holdings_log_count }, 1 do
-      import(info(constituents: [ constituent("AAA", "Short", -1), constituent("BBB", "Other", 2) ]))
-    end
+  # A bulk insert skips the model's validation, so the column refuses a
+  # negative weight itself. Zero and an unknown weight are still stored.
+  test "the database refuses a negative weight a bulk insert would otherwise store" do
+    now = Time.current
+    row = ->(ticker, weight) { { security_id: @security.id, ticker: ticker, weight: weight, created_at: now, updated_at: now } }
 
-    assert_not_nil @security.reload.constituents_fetched_at, "the fund was left unstamped"
-    assert_equal %w[BBB], @security.constituents.pluck(:ticker)
-    assert_equal "negative_weight", last_holdings_log.metadata["reason"]
-  end
-
-  test "a non-numeric weight skips that row and stores the rest" do
-    assert_difference -> { holdings_log_count }, 1 do
-      import(info(constituents: [ constituent("AAA", "Unknown", "n/a"), constituent("BBB", "Other", 2) ]))
-    end
-
-    assert_not_nil @security.reload.constituents_fetched_at, "the fund was left unstamped"
-    assert_equal %w[BBB], @security.constituents.pluck(:ticker)
-    assert_equal "non_numeric_weight", last_holdings_log.metadata["reason"]
-  end
-
-  test "a blank ticker skips that row and stores the rest" do
-    [ nil, "", "  " ].each do |blank|
-      @security.update_columns(constituents_fetched_at: nil)
-
-      assert_difference -> { holdings_log_count }, 1, "for ticker #{blank.inspect}" do
-        import(info(constituents: [ constituent(blank, "Nameless", 4), constituent("BBB", "Other", 2) ]))
+    error = assert_raises(ActiveRecord::StatementInvalid) do
+      Security::Constituent.transaction(requires_new: true) do
+        Security::Constituent.insert_all([ row.call("SHORT", -2) ])
       end
-
-      assert_not_nil @security.reload.constituents_fetched_at, "unstamped for ticker #{blank.inspect}"
-      assert_equal %w[BBB], @security.constituents.pluck(:ticker), "for ticker #{blank.inspect}"
-      assert_equal "blank_ticker", last_holdings_log.metadata["reason"]
     end
-  end
-
-  # `BigDecimal("NaN")` and `BigDecimal("Infinity")` do not raise, so a rescue
-  # alone let them through to `create!` (NaN fails `>= 0`) or to the column
-  # (Infinity overflows it), and either rolled the fund back unstamped.
-  test "a non-finite weight skips that row and stores the rest" do
-    [ "NaN", "Infinity", "-Infinity" ].each do |weight|
-      @security.update_columns(constituents_fetched_at: nil)
-
-      assert_difference -> { holdings_log_count }, 1, "for weight #{weight}" do
-        import(info(constituents: [ constituent("AAA", "Odd", weight), constituent("BBB", "Other", 2) ]))
+    assert_match "chk_security_constituents_weight_nonnegative", error.message
+    nan = assert_raises(ActiveRecord::StatementInvalid) do
+      Security::Constituent.transaction(requires_new: true) do
+        Security::Constituent.insert_all([ row.call("NAN", BigDecimal("NaN")) ])
       end
-
-      assert_not_nil @security.reload.constituents_fetched_at, "unstamped for weight #{weight}"
-      assert_equal %w[BBB], @security.constituents.pluck(:ticker), "for weight #{weight}"
-      assert_equal "non_numeric_weight", last_holdings_log.metadata["reason"]
+    end
+    assert_match "chk_security_constituents_weight_nonnegative", nan.message
+    assert_difference -> { @security.constituents.count }, 2 do
+      Security::Constituent.insert_all([ row.call("ZERO", 0), row.call("UNKNOWN", nil) ])
     end
   end
 
-  # `weight` is numeric(9,6), so 1000 passes the model and is refused by
-  # Postgres. Both sides of the boundary are pinned, and the largest value the
-  # column holds is still stored.
-  test "a weight the column cannot hold skips that row and stores the rest" do
-    [ 1000, "1e3", "999.9999995" ].each do |weight|
-      @security.update_columns(constituents_fetched_at: nil)
+  test "destroying a security removes its constituents in one statement" do
+    fund = Security.create!(ticker: "FUND2", name: "Fund")
+    3.times { |i| fund.constituents.create!(ticker: "T#{i}", weight: 10) }
 
-      assert_difference -> { holdings_log_count }, 1, "for weight #{weight}" do
-        import(info(constituents: [ constituent("AAA", "Huge", weight), constituent("BBB", "Other", 2) ]))
-      end
+    deletes = 0
+    counter = ->(*, payload) { deletes += 1 if payload[:sql].match?(/\ADELETE FROM "security_constituents"/) }
+    ActiveSupport::Notifications.subscribed(counter, "sql.active_record") { fund.destroy! }
 
-      assert_not_nil @security.reload.constituents_fetched_at, "unstamped for weight #{weight}"
-      assert_equal %w[BBB], @security.constituents.pluck(:ticker), "for weight #{weight}"
-      assert_equal "out_of_range_weight", last_holdings_log.metadata["reason"]
-    end
-
-    @security.update_columns(constituents_fetched_at: nil)
-    assert_no_difference -> { holdings_log_count } do
-      import(info(constituents: [ constituent("AAA", "Largest", "999.999999") ]))
-    end
-    assert_equal BigDecimal("999.999999"), @security.reload.constituents.find_by!(ticker: "AAA").weight
+    assert_equal 1, deletes, "each constituent was loaded and deleted on its own"
   end
 
-  test "an entry that is not a hash skips that entry and stores the rest" do
-    assert_difference -> { holdings_log_count }, 1 do
-      import(info(constituents: [ "AAA", constituent("BBB", "Other", 2) ]))
+  test "a negligible holding reported as zero does not disturb the rest of the fund" do
+    hold("MSFT", 60.0)
+    hold("TINY", 0)
+    hold("NVDA", 40.0)
+
+    assert_in_delta 0.6, @security.look_through_weights[[ "MSFT", nil ]].to_f, 0.000001
+    assert_equal 0, @security.look_through_weights[[ "TINY", nil ]]
+  end
+
+  test "a fund lists each ticker once, and another fund may list the same ticker" do
+    hold("MSFT", 10)
+
+    assert_not @security.constituents.new(ticker: "MSFT", weight: 5).valid?
+    assert securities(:msft).constituents.new(ticker: "MSFT", weight: 5).valid?
+    assert_not @security.constituents.new(ticker: nil, weight: 5).valid?
+  end
+
+  # Securities are deleted by `Security.destroy_all` in the demo data cleaner
+  # and by `securities:` rake tasks. The foreign key would refuse those deletes
+  # if the fund's rows were left behind.
+  test "destroying a security removes its constituents" do
+    fund = Security.create!(ticker: "FUND", name: "Fund")
+    fund.constituents.create!(ticker: "MSFT", weight: 60)
+    fund.constituents.create!(ticker: "NVDA", weight: 40)
+    securities(:msft).constituents.create!(ticker: "AAPL", weight: 10)
+
+    assert_difference -> { Security::Constituent.count }, -2 do
+      fund.destroy!
     end
-
-    assert_not_nil @security.reload.constituents_fetched_at, "the fund was left unstamped"
-    assert_equal %w[BBB], @security.constituents.pluck(:ticker)
-    assert_equal "malformed_entry", last_holdings_log.metadata["reason"]
-    assert_equal "AAA", last_holdings_log.metadata["entry"]
-  end
-
-  test "a padded name is stored stripped" do
-    import(info(constituents: [ constituent("AAA", "  Padded Inc  ", 5) ]))
-
-    assert_equal "Padded Inc", @security.reload.constituents.find_by!(ticker: "AAA").name
-  end
-
-  # Duplicates are compared as the uniqueness validation compares them: after
-  # the strip, and case-sensitively. `securities` compares tickers without
-  # case, so a reader resolving these rows to securities sees `AAA` and `aaa`
-  # as one instrument; merging them is that reader's decision, not storage's.
-  test "a padded ticker is stored stripped, and tickers differing in case are both kept" do
-    assert_no_difference -> { holdings_log_count } do
-      import(info(constituents: [ constituent(" AAA ", "Padded", 5), constituent("aaa", "Lower", 3) ]))
-    end
-
-    assert_equal %w[AAA aaa], @security.reload.constituents.order(:weight).reverse.map(&:ticker)
-  end
-
-  test "the skipped row is logged with the fund, its ticker and the raw entry" do
-    import(info(constituents: [ constituent("AAA", "Short", -1) ]))
-
-    log = last_holdings_log
-    assert_equal "warn", log.level
-    assert_equal @security.id, log.metadata["security_id"]
-    assert_equal @security.ticker, log.metadata["security_ticker"]
-    assert_equal "AAA", log.metadata["ticker"]
-    assert_equal({ "ticker" => "AAA", "name" => "Short", "weight" => -1 }, log.metadata["entry"])
-  end
-
-  test "a clean list writes no holdings log" do
-    assert_no_difference -> { holdings_log_count } do
-      import(info(constituents: [ constituent("AAA", "One", 5), constituent("BBB", "Two", 0) ]))
-    end
-    assert_equal 2, @security.reload.constituents.count
-  end
-
-  test "an empty list stamps, stores nothing and logs nothing" do
-    assert_no_difference -> { holdings_log_count } do
-      import(info(constituents: []))
-    end
-    assert_empty @security.reload.constituents
-    assert_not_nil @security.constituents_fetched_at
-  end
-
-  test "an incapable provider handed a malformed list writes nothing" do
-    incapable = capable_provider("incapable", constituents: false)
-    @security.stubs(:price_data_provider).returns(incapable)
-
-    assert_no_difference -> { holdings_log_count } do
-      @security.send(:store_constituents, [ constituent("AAA", "Short", -1), constituent("BBB", "Other", 2) ])
-    end
-    assert_empty @security.reload.constituents
-    assert_nil @security.constituents_fetched_at
   end
 
   private
-    def holdings_log_count
-      DebugLogEntry.where(category: "security_holdings").count
+    def hold(ticker, weight)
+      @security.constituents.create!(ticker: ticker, name: ticker, weight: weight)
     end
 
-    def last_holdings_log
-      DebugLogEntry.where(category: "security_holdings").order(:created_at, :id).last
-    end
-
-    def constituent(ticker, name, weight)
-      { ticker: ticker, name: name, weight: weight }
-    end
-
-    def info(constituents:)
-      Provider::SecurityConcept::SecurityInfo.new(
-        symbol: "AAPL", name: nil, links: nil, logo_url: nil, description: nil,
-        kind: nil, exchange_operating_mic: "XNAS", constituents: constituents
-      )
-    end
-
-    def import(data)
-      provider = capable_provider("provider")
-      provider.stubs(:class).returns(Provider::TwelveData)
-      provider.stubs(:fetch_security_info).returns(provider_success_response(data))
-      @security.stubs(:price_data_provider).returns(provider)
-      @security.import_provider_details(include_constituents: true)
+    def row(ticker, weight)
+      Security::Constituent.new(ticker: ticker, weight: weight && BigDecimal(weight))
     end
 end

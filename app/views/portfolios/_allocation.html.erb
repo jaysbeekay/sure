@@ -18,7 +18,8 @@
       <% sc.with_segment(
         t("portfolios.allocation.groupings.#{grouping}"),
         active: active_by == grouping,
-        href: portfolio_path({ period: period.key, by: grouping, sort: sort, dir: dir,
+        href: portfolio_path({ **portfolio_request_params(:start_date, :end_date, :account_id),
+                                period: period.key, by: grouping, sort: sort, dir: dir,
                                 look_through: ("1" if look_through) }.compact),
         data: { turbo_frame: "portfolio_sections" }
       ) %>
@@ -29,7 +30,8 @@
       fund we have constituents for -- see SectionRegistry#look_through_available?. %>
   <% if look_through_available %>
     <div class="flex items-center justify-end gap-2">
-      <%= link_to portfolio_path({ period: period.key, by: by, sort: sort, dir: dir,
+      <%= link_to portfolio_path({ **portfolio_request_params(:start_date, :end_date, :account_id),
+                                   period: period.key, by: by, sort: sort, dir: dir,
                                    look_through: ("1" unless look_through) }.compact),
             class: "text-sm #{look_through ? "text-primary font-medium" : "text-secondary"} hover:text-primary",
             data: { turbo_frame: "portfolio_sections" } do %>

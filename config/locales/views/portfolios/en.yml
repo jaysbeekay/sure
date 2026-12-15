@@ -99,6 +99,9 @@ en:
       unreconciled_title: These figures do not reconcile
       value_close: Closing value
       value_open: Opening value
+    account_filter:
+      all: All accounts
+      aria_label: "Accounts shown: %{account}"
     empty_state:
       add_account: Add an investment account
       description: Connect or add a brokerage, retirement or crypto account and this page will show its value, returns and holdings.
@@ -112,7 +115,7 @@ en:
         day_change: Day
         qty: Qty
         security: Security
-        unrealized: Unrealised P&L
+        unrealized: Unrealized P&L
         value: Value
         weight: Weight
       day_change_partial: "%{covered} of %{total} positions"

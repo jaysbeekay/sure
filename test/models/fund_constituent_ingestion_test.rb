@@ -1,11 +1,9 @@
 require "test_helper"
 require "ostruct"
 
-# #200 added constituent storage, the look-through model and the provider
-# mapping, and nothing ever asked for them: both importers pass
-# `include_classification: true` and neither passes `include_constituents:`, so
-# `constituents_fetched_at` stayed nil for every security in production and the
-# look-through was dead code the moment it merged.
+# The provider mapping and `store_constituents` do nothing on their own: unless
+# a caller passes `include_constituents: true`, `constituents_fetched_at` stays
+# nil for every security and the table never fills.
 #
 # These assert the opt-in at the two call sites that walk every security, which
 # is the only place it can come from.
@@ -15,13 +13,7 @@ class FundConstituentIngestionTest < ActiveSupport::TestCase
   # Both tests drive the importer end to end against a stubbed provider and
   # assert the CONSTITUENTS LAND, rather than asserting the keyword is passed.
   # A signature assertion would pass even if the gate downstream refused the
-  # request, and it was an unexercised code path -- not a missing keyword --
-  # that made this feature inert in the first place.
-
-  # The end-to-end assertion, and the one that would have caught the gap: drive
-  # the importer against a stubbed provider returning a fund's holdings, and
-  # require that the constituents actually land. A test that only asserts the
-  # keyword is passed would still pass if the gate refused it downstream.
+  # request.
   test "a fund's holdings land in the table when the per-account importer runs" do
     account = accounts(:investment)
     fund = Security.create!(ticker: "VWRA", exchange_operating_mic: "XLON", country_code: "GB")
@@ -61,15 +53,14 @@ class FundConstituentIngestionTest < ActiveSupport::TestCase
 
     assert_equal %w[MSFT], fund.reload.constituents.pluck(:ticker),
                  "the family-wide importer stores no constituents, so look-through stays inert"
-    # The same gate the per-account test checks. The production gap was
-    # precisely that this stayed nil, so asserting the rows without the
-    # timestamp would leave half of what broke untested (raised by cubic).
+    # The same gate the per-account test checks. Asserting the rows without the
+    # timestamp would leave the gate's half of the opt-in untested.
     assert_not_nil fund.constituents_fetched_at
   end
 
-  # jaysbeekay/sure#542. A malformed holdings list used to raise out of
+  # A malformed holdings list would raise out of
   # `import_provider_details`, and this loop has no rescue, so every security
-  # after the fund lost its prices on every run. The other security's prices
+  # after the fund would lose its prices on every run. The other security's prices
   # are what this asserts, not the fund's own rows.
   test "a fund with a malformed holdings list does not stop prices for the next security" do
     family = Family.create!(name: "Smith", currency: "USD")
@@ -85,12 +76,11 @@ class FundConstituentIngestionTest < ActiveSupport::TestCase
       )
     end
     # The fund must be reached first, or the stock is priced before anything
-    # raises and the test proves nothing. The windows come from a grouped
-    # query with no order, so the importer is handed them fund first.
-    importer = Account::MarketDataImporter.new(account)
-    windows = importer.price_windows
-    assert_equal [ fund.id, stock.id ].sort, windows.keys.sort, "precondition: both securities need prices"
-    importer.stubs(:price_windows).returns(windows.slice(fund.id, stock.id))
+    # raises and the test proves nothing. Neither query that builds the
+    # importer's windows orders its rows, so the order is set here.
+    windows = Security::Price::ImportWindows.new(account).to_h
+    assert_equal [ fund.id, stock.id ].sort, windows.keys.sort, "precondition: both securities need a price window"
+    Security::Price::ImportWindows.any_instance.stubs(:to_h).returns(windows.slice(fund.id, stock.id))
 
     provider = capable_provider("provider")
     provider.stubs(:class).returns(Provider::TwelveData)
@@ -111,7 +101,7 @@ class FundConstituentIngestionTest < ActiveSupport::TestCase
     # The importer fills forward from the one provider price, so the count is
     # asserted to rise rather than pinned to a figure the filler decides.
     before = Security::Price.where(security: stock).count
-    importer.import_security_prices
+    Account::MarketDataImporter.new(account).import_security_prices
     assert_operator Security::Price.where(security: stock).count, :>, before,
                     "the security after the malformed fund received no prices"
     assert_not_nil fund.reload.constituents_fetched_at
@@ -125,6 +115,12 @@ class FundConstituentIngestionTest < ActiveSupport::TestCase
     fund = Security.create!(id: "00000000-0000-0000-0000-000000000001", ticker: "BADF", exchange_operating_mic: "XLON")
     stock = Security.create!(id: "ffffffff-ffff-ffff-ffff-ffffffffffff", ticker: "GOOD", exchange_operating_mic: "XNAS")
     assert_equal fund.id, Security.online.order(:id).first.id, "precondition: the fund is not first in the importer's loop"
+    # Holdings are only asked for securities an account holds.
+    [ fund, stock ].each do |security|
+      accounts(:investment).holdings.create!(
+        security: security, date: Date.current, qty: 1, price: 10, amount: 10, currency: "USD"
+      )
+    end
     assert_nil stock.name
 
     provider = capable_provider("provider")

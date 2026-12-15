@@ -260,7 +260,7 @@ class AccountTest < ActiveSupport::TestCase
     # a tie makes one.
     family.users.create!(
       email: "tie-break-admin@example.com", role: "admin",
-      password: "password", first_name: "Tie", last_name: "Break"
+      password: "Tie-break-1!", first_name: "Tie", last_name: "Break"
     )
     tied_admins = family.users.where(role: "admin")
     tied_admins.update_all(created_at: 1.hour.ago)

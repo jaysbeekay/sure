@@ -62,7 +62,7 @@ class Provider::YahooFinance < Provider
   MAX_LOOKBACK_WINDOW = 10.years
 
   # Returns `sector` and `industry` from its own metadata response, so the
-  # classification gate must ask it (#212). Constituents it does not supply.
+  # classification gate in `Security::Provided` must ask it.
   def supplies_classification?
     true
   end

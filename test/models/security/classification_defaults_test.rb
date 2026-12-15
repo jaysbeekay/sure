@@ -81,6 +81,22 @@ class Security::ClassificationDefaultsTest < ActiveSupport::TestCase
     assert_nil security.region
   end
 
+  # A blank string is no answer, as nil is. The region is derived after
+  # validation, so the blank must become nil before validation sees it.
+  test "a blank region is derived from the country rather than refused" do
+    security = Security.create!(ticker: "REG-BLANK", country_code: "US", region: "")
+
+    assert_equal "north_america", security.reload.region
+  end
+
+  test "clearing a region to blank derives it again from the country" do
+    security = Security.create!(ticker: "REG-CLEAR", country_code: "US", region: "europe")
+
+    security.update!(region: "")
+
+    assert_equal "north_america", security.reload.region
+  end
+
   # `region` is filled even when a provider already answered the asset class,
   # because no provider supplies region -- so the two must not be gated on each
   # other. The source stays `provider`: this did not classify the instrument,
@@ -156,11 +172,222 @@ class Security::ClassificationDefaultsTest < ActiveSupport::TestCase
     assert_nil security.development_status
   end
 
+  # The guard above holds only while the row stays offline. The daily health
+  # check includes offline rows, prices them through `providers.first` and,
+  # on success, flips them online. The row records that its country is the
+  # family's hint, so neither `region` nor `development_status` reads it once
+  # it is online.
+  # Assert after the WHOLE `run_check`, not after `handle_success`, because
+  # its `ensure` saves the row a second time. A guard keyed on the
+  # offline->online transition would see no change on that second save and
+  # fill the region anyway.
+  test "a hint-country security the health check brings online takes no region from the hint" do
+    family = families(:dylan_family)
+    # Not the column default ("US"), so the region below can only come from
+    # the hint this test sets.
+    family.update_columns(country: "GB")
+
+    Security.expects(:search_provider).returns([])
+    security = Security::Resolver.new(
+      "REG-HINT", exchange_operating_mic: "XNAS", country_code: family.country
+    ).resolve
+
+    assert security.offline?, "precondition: the resolver created the row offline"
+    assert_equal "GB", security.country_code
+    region_before = security.reload.region
+    development_before = security.development_status
+
+    provider = mock
+    provider.expects(:fetch_security_prices).returns(
+      Provider::Response.new(success?: true, data: [ OpenStruct.new(price: 100, date: Date.current, currency: "USD") ], error: nil)
+    )
+    Security.any_instance.stubs(:price_data_provider).returns(provider)
+
+    Security::HealthChecker.new(security).run_check
+    security.reload
+
+    refute security.offline?, "the health check did not bring the row online"
+    assert_nil region_before
+    assert_nil development_before
+    assert_nil security.region, "the family's hint country became the security's region"
+    assert_nil security.development_status
+  end
+
+  # A provider match replaces the hint with the listing country, which is a
+  # fact about the instrument, so the region follows it once the row is online.
+  test "a provider match on a hint-country security derives its region from the listing country" do
+    Security.expects(:search_provider).returns([])
+    hinted = Security::Resolver.new("REG-MATCH", exchange_operating_mic: "XNAS", country_code: "GB").resolve
+    assert_equal "user_hint", hinted.country_source
+    # A row whose search failed technically is searched again; any other
+    # offline row is returned from the database without asking a provider.
+    hinted.update_columns(offline_reason: "resolution_pending")
+
+    match = Security.new(ticker: "REG-MATCH", exchange_operating_mic: "XNAS", country_code: "US")
+    Security.expects(:search_provider).returns([ match ])
+    matched = Security::Resolver.new("REG-MATCH", exchange_operating_mic: "XNAS").resolve
+    matched.update!(offline: false)
+
+    assert_equal hinted.id, matched.id
+    assert_equal [ "US", "provider" ], [ matched.country_code, matched.country_source ]
+    assert_equal "north_america", matched.region
+    assert_equal "developed", matched.development_status
+  end
+
+  # A provider's own country is a fact about the listing even when it is the
+  # family's country too.
+  test "a provider country equal to the hint is recorded as the provider's" do
+    match = Security.new(ticker: "REG-SAME", exchange_operating_mic: "XNAS", country_code: "GB")
+    Security.expects(:search_provider).returns([ match ])
+
+    security = Security::Resolver.new("REG-SAME", exchange_operating_mic: "XNAS", country_code: "GB").resolve
+    security.update!(offline: false)
+
+    assert_equal [ "GB", "provider" ], [ security.country_code, security.country_source ]
+    assert_equal "europe", security.region
+  end
+
+  # A family whose country is where the exchange is: the hint is the listing
+  # country, so the region follows it.
+  test "a hint country the exchange confirms still gives a region" do
+    Security.expects(:search_provider).returns([])
+    security = Security::Resolver.new("REG-CONFIRMED", exchange_operating_mic: "XNAS", country_code: "US").resolve
+    security.update!(offline: false)
+
+    assert_equal "user_hint", security.country_source
+    assert_equal "north_america", security.region
+    assert_equal "developed", security.development_status
+  end
+
+  # The confirmation belongs to the exchange, so moving the listing to one in
+  # another country takes back the region the hint gave.
+  test "a confirmed hint moved to an exchange elsewhere loses its region" do
+    Security.expects(:search_provider).returns([])
+    security = Security::Resolver.new("REG-MOVED", exchange_operating_mic: "XNAS", country_code: "US").resolve
+    security.update!(offline: false)
+    assert_equal "north_america", security.region
+
+    security.update!(exchange_operating_mic: "XLON")
+
+    assert_nil security.reload.region
+    assert_nil security.development_status
+  end
+
+  # Neither exchange confirmed the hint, so the region on the row did not come
+  # from it and the move has nothing to take back.
+  test "a hint moved between exchanges that never confirmed it keeps its region" do
+    Security.expects(:search_provider).returns([])
+    security = Security::Resolver.new("REG-UNCONFIRMED-MOVE", exchange_operating_mic: "XNAS", country_code: "GB").resolve
+    security.update!(offline: false, region: "europe")
+
+    security.update!(exchange_operating_mic: "XNYS")
+
+    assert security.country_hint?
+    assert_equal "europe", security.reload.region
+  end
+
+  # Rows stored before an alias was mapped keep it until a remap, and the
+  # exchange is the same venue either way.
+  test "a legacy MIC alias confirms a hint as its canonical exchange does" do
+    security = Security.create!(ticker: "REG-ALIAS", exchange_operating_mic: "XETR", country_code: "DE", country_source: "user_hint")
+    security.update_column(:exchange_operating_mic, "GER")
+
+    assert_not security.reload.country_hint?
+    assert_equal "developed", security.development_status
+  end
+
+  # A fund's region never came from its listing country, so losing the
+  # exchange's confirmation takes nothing back.
+  test "a fund moved off the exchange that confirmed its hint keeps its region" do
+    fund = Security.create!(ticker: "REG-FUND-MOVED", exchange_operating_mic: "XNAS", country_code: "US", country_source: "user_hint",
+                            asset_class: "equity", asset_sub_class: "etf", region: "north_america")
+
+    fund.update!(exchange_operating_mic: "XLON")
+
+    assert fund.country_hint?
+    assert_equal "north_america", fund.reload.region
+  end
+
+  test "a region given with the exchange in the same save is kept on a hint row" do
+    security = Security.create!(ticker: "REG-SAME-SAVE", exchange_operating_mic: "XNAS", country_code: "GB",
+                                country_source: "user_hint", region: "europe")
+
+    assert security.country_hint?
+    assert_equal "europe", security.reload.region
+  end
+
+  test "a region set by hand on a hint row survives other edits" do
+    Security.expects(:search_provider).returns([])
+    security = Security::Resolver.new("REG-HAND", exchange_operating_mic: "XNAS", country_code: "GB").resolve
+    security.update!(offline: false, region: "europe")
+
+    security.update!(name: "Renamed")
+
+    assert_equal "europe", security.reload.region
+  end
+
+  test "assigning the country a row already has writes nothing" do
+    security = Security.create!(ticker: "REG-SAME-WRITE", country_code: "US", country_source: "provider")
+
+    security.assign_country("US", source: "provider")
+
+    assert_not security.changed?, "an unchanged country marked the row for a write"
+  end
+
+  test "a provider correcting its own country keeps the provider source" do
+    security = Security.create!(ticker: "REG-MOVE", exchange_operating_mic: "XNAS", country_code: "US", country_source: "provider",
+                                offline: true, offline_reason: "resolution_pending")
+    match = Security.new(ticker: "REG-MOVE", exchange_operating_mic: "XNAS", country_code: "CA")
+    Security.expects(:search_provider).returns([ match ])
+
+    Security::Resolver.new("REG-MOVE", exchange_operating_mic: "XNAS").resolve
+
+    assert_equal %w[CA provider], security.reload.slice(:country_code, :country_source).values
+  end
+
+  # A writer that does not record a source (Trade Republic's exchange lookup,
+  # say) correcting a hint row's country has replaced the hint.
+  test "a country corrected without a source is no longer a hint" do
+    Security.expects(:search_provider).returns([])
+    security = Security::Resolver.new("REG-FIXED", exchange_operating_mic: "XNAS", country_code: "GB").resolve
+    assert_equal "user_hint", security.country_source
+
+    security.country_code = "DE"
+    security.offline = false
+    security.save!
+
+    assert_nil security.reload.country_source
+    assert_equal "europe", security.region
+    assert_equal "developed", security.development_status
+  end
+
+  # A hint the exchange confirms is the listing country, so another family's
+  # hint must not replace it.
+  test "the offline fallback keeps a hint country the exchange confirms" do
+    security = Security.create!(ticker: "VOD", exchange_operating_mic: "XLON", country_code: "GB",
+                                country_source: "user_hint", offline: true)
+    Security.expects(:search_provider).returns([])
+
+    Security::Resolver.new("VOD", exchange_operating_mic: "XLON", country_code: "US").resolve
+
+    assert_equal %w[GB user_hint], security.reload.slice(:country_code, :country_source).values
+  end
+
+  # The offline fallback reaches a row by ticker and exchange alone, so it can
+  # land on one a provider classified; the family's country must not replace it.
+  test "the offline fallback keeps a country the row already trusts" do
+    security = Security.create!(ticker: "REG-KEEP", exchange_operating_mic: "XNAS", country_code: "US")
+    Security.expects(:search_provider).returns([])
+
+    Security::Resolver.new("REG-KEEP", exchange_operating_mic: "XNAS", country_code: "GB").resolve
+
+    assert_equal [ "US", nil, "north_america" ], security.reload.slice(:country_code, :country_source, :region).values
+  end
+
   # Named for what it verifies, not for a path it never takes. There is no
   # provider match and no Security::Resolver here -- a plain create with
   # `offline: false` exercises the `offline?` guard in `apply_default_region`
-  # and nothing more, and the old name implied coverage that does not exist
-  # (raised by cubic on #201).
+  # and nothing more.
   test "an online security gets a region from its country" do
     security = Security.create!(ticker: "REG-ONLINE", country_code: "US", offline: false)
 
@@ -290,6 +517,81 @@ class Security::ClassificationDefaultsTest < ActiveSupport::TestCase
     security.update_columns(region: "europe")
 
     security.update!(country_code: "JP", region: "north_america")
+
+    assert_equal "north_america", security.reload.region
+  end
+
+  # Validation can run before the save does. Taking the country back to the
+  # stored one before saving must leave the stored region too.
+  test "a country reverted after validation keeps the stored region" do
+    security = Security.create!(ticker: "REG-REVERT", exchange_operating_mic: "XNAS", country_code: "US")
+
+    security.country_code = "MX"
+    security.valid?
+
+    security.country_code = "US"
+    security.save!
+
+    assert_equal "north_america", security.reload.region
+  end
+
+  # A region worked out while validating must not read as the caller's on save.
+  test "a country changed twice before saving takes the last one's region" do
+    security = Security.create!(ticker: "REG-AGAIN", exchange_operating_mic: "XNAS", country_code: "US")
+
+    security.country_code = "MX"
+    security.valid?
+    security.country_code = "GB"
+    security.save!
+
+    assert_equal "europe", security.reload.region
+  end
+
+  test "a blank region is filled from the country saved, not one validated" do
+    security = Security.create!(ticker: "REG-FILLED", exchange_operating_mic: "XNAS", country_code: "US")
+    security.update_columns(region: nil)
+
+    security.country_code = "GB"
+    security.valid?
+
+    security.country_code = "JP"
+    security.save!
+
+    assert_equal "asia_pacific", security.reload.region
+  end
+
+  test "a region the caller sets after validation is kept" do
+    security = Security.create!(ticker: "REG-CALLER", exchange_operating_mic: "XNAS", country_code: "US")
+
+    security.country_code = "MX"
+    security.valid?
+    security.region = "europe"
+    security.country_code = "US"
+    security.save!
+
+    assert_equal "europe", security.reload.region
+  end
+
+  test "a caller restating the region validation would have derived is kept" do
+    security = Security.create!(ticker: "REG-SAME", exchange_operating_mic: "XNAS", country_code: "US")
+
+    security.country_code = "MX"
+    security.valid?
+    security.region = "latin_america"
+    security.country_code = "US"
+    security.save!
+
+    assert_equal "latin_america", security.reload.region
+  end
+
+  test "a region is not derived on a save that locks the classification" do
+    security = Security.create!(ticker: "REG-LOCK", exchange_operating_mic: "XNAS", country_code: "US")
+
+    security.country_code = "MX"
+    security.valid?
+    security.classification_locked = true
+    security.country_code = "US"
+    security.save!
 
     assert_equal "north_america", security.reload.region
   end

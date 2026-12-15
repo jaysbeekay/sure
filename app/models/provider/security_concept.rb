@@ -18,23 +18,41 @@ module Provider::SecurityConcept
   # legitimately returns and break ingestion for that provider.
   #
   # Defaulted in an `initialize` override, the same way the `Security` above
-  # defaults `currency:`. This Data has eleven implementers; without the
+  # defaults `currency:`. This Data has ten implementers; without the
   # defaults every one of them would raise at construction the day these
   # fields were added.
   #
   # `constituents` is a fund's own holdings -- an array of
-  # `{ticker:, name:, weight:}`, weight being the provider's percentage of fund
-  # assets. Nil for anything that is not a fund, which is most securities, and
-  # nil rather than `[]` so "not a fund" and "a fund we could not read" are the
-  # same answer to the caller: neither is worth asking about again.
+  # `{ticker:, exchange:, name:, weight:}`, weight being the provider's
+  # percentage of fund assets and exchange the provider's own code for the
+  # holding's venue (nil when it gives none). Nil for anything that is not a
+  # fund, which is most securities: a fund's stored holdings are then cleared.
+  # A fund whose holdings block could not be read returns
+  # UNREADABLE_CONSTITUENTS instead, which keeps the stored holdings.
+  #
+  # `fund_weights` is what a fund or ETF holds, keyed in this application's
+  # vocabulary so the provider owns the mapping of its own labels:
+  #   { asset_class: { "equity" => 99.1, ... },       # % of the fund
+  #     equity_region: { "north_america" => 62.0 },   # % of its equity sleeve
+  #     equity_sector: { "Technology" => 24.5 },      # % of its equity sleeve
+  #     category_asset_class: "commodity",            # from the fund's category
+  #     leveraged_or_inverse: true }
+  # Every key is optional. Nil for anything that is not a fund, or when the
+  # provider has no breakdown.
   SecurityInfo = Data.define(:symbol, :name, :links, :logo_url, :description, :kind, :exchange_operating_mic,
-                             :sector, :industry, :constituents) do
+                             :sector, :industry, :constituents, :fund_weights) do
     def initialize(symbol:, name:, links:, logo_url:, description:, kind:, exchange_operating_mic:,
-                   sector: nil, industry: nil, constituents: nil)
+                   sector: nil, industry: nil, constituents: nil, fund_weights: nil)
       super
     end
   end
   Price = Data.define(:symbol, :date, :price, :currency, :exchange_operating_mic)
+
+  # `SecurityInfo#constituents` when the provider sent a holdings block it
+  # cannot read. Distinct from nil, which means the fund lists nothing: an
+  # unreadable block keeps the stored holdings. The fund is still stamped as
+  # asked, so it is not fetched again on every sync.
+  UNREADABLE_CONSTITUENTS = :unreadable
 
   def search_securities(symbol, country_code: nil, exchange_operating_mic: nil)
     raise NotImplementedError, "Subclasses must implement #search_securities"
@@ -52,33 +70,40 @@ module Provider::SecurityConcept
     raise NotImplementedError, "Subclasses must implement #fetch_security_prices"
   end
 
-  # Whether this provider can answer at all for a fund's own holdings, and for a
-  # security's sector/industry. DECLARED, not inferred from a response, because
-  # the caller has to decide whether to ASK before it has one (#212).
+  # Whether this provider can answer for a security's sector/industry.
+  # DECLARED, not inferred from a response, because the caller has to decide
+  # whether to ASK before it has one.
   #
-  # `Security::Provided#import_provider_details` gates both fetches on evidence
-  # that it has already asked -- a `constituents_fetched_at` stamp, or a filled
-  # `sector`/`industry`. Without a capability to consult, those gates conflate
-  # "asked, nothing there" with "asked a provider that has nothing to give", and
-  # the two need opposite handling: the first should never be asked again, the
-  # second should be asked as soon as a capable provider is configured.
+  # `Security::Provided#import_provider_details` gates the fetch on evidence
+  # that it has already asked -- a filled `sector`/`industry`, or a
+  # `classification_fetched_at` stamp. Without a capability to consult, that
+  # gate conflates "asked, nothing there" with "asked a provider that has
+  # nothing to give", and the two need opposite handling: the first should
+  # never be asked again, the second should be asked as soon as a capable
+  # provider is configured.
   #
-  # DEFAULTS ARE FALSE, and that is a trade rather than an obvious choice. Nine
-  # of the ten security providers supply neither, so false is right for almost
-  # all of them today and stops a per-sync fetch that answers nothing. The cost:
-  # a provider added later that DOES supply them, and forgets to say so, is
-  # silently never asked -- look-through simply never populates for its users,
-  # and it reads as missing data rather than a missing line here. A new provider
-  # that returns `constituents:` or `sector:` from `fetch_security_info` must
-  # override the matching predicate.
+  # THE DEFAULT IS FALSE, and that is a trade rather than an obvious choice.
+  # Seven of the ten security providers supply no classification, so false is
+  # right for most of them and stops a per-sync fetch that answers nothing.
+  # The cost: a provider added later that DOES supply one, and forgets to say
+  # so, is silently never asked, and it reads as missing data rather than a
+  # missing line here. A new provider that returns `sector:` or `industry:`
+  # from `fetch_security_info` must override this.
   #
   # Same shape as `max_history_days` below: declared on the concept, safely
   # defaulted, overridden by the providers it applies to.
-  def supplies_constituents?
+  def supplies_classification?
     false
   end
 
-  def supplies_classification?
+  # Whether this provider can answer for a fund's own holdings. Declared for the
+  # same reason as `supplies_classification?`, and defaulting to false for the
+  # same trade: the gate keys on `constituents_fetched_at`, so without a
+  # capability to consult, a security synced under a provider with nothing to
+  # give would be stamped with an empty table and never asked again, even after
+  # a capable provider is configured. A new provider that returns
+  # `constituents:` from `fetch_security_info` must override this.
+  def supplies_constituents?
     false
   end
 

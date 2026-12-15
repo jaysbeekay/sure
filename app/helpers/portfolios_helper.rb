@@ -1,14 +1,28 @@
 module PortfoliosHelper
   # Where a holdings column header links: the same column flips direction,
   # another column opens on its natural direction (names ascending, figures
-  # descending). The period and grouping travel with it.
-  def holdings_sort_link(key, active_sort:, active_dir:, period: nil, by: nil)
+  # descending). A custom range, the account filter and the allocation
+  # grouping go with it, since they live only in the request. A named period
+  # does not: Periodable saves a `period` param as the user's default, and the
+  # page shows that default anyway.
+  def holdings_sort_link(key, active_sort:, active_dir:)
     next_dir = if active_sort == key
       active_dir == "asc" ? "desc" : "asc"
     else
       key == "name" ? "asc" : "desc"
     end
-    portfolio_path({ period: period&.key, sort: key, dir: next_dir, by: by }.compact)
+    portfolio_path(**portfolio_request_params(:start_date, :end_date, :account_id, :by, :look_through), sort: key, dir: next_dir)
+  end
+
+  # Where an account filter option links: the custom range, the holdings sort
+  # and the allocation grouping stay, the account changes. A nil account shows
+  # every account.
+  def portfolio_account_filter_path(account)
+    portfolio_path(**portfolio_request_params(:start_date, :end_date, :sort, :dir, :by, :look_through), account_id: account&.id)
+  end
+
+  def portfolio_request_params(*keys)
+    params.slice(*keys).permit(*keys).to_h.compact_blank.symbolize_keys
   end
 
   # The aria-sort value for a column header, or nil when it is not the
@@ -20,14 +34,12 @@ module PortfoliosHelper
   end
 
   # A sortable holdings column's header: a link to its next sort, with the
-  # direction's chevron on the active column. It reloads only the sections'
-  # frame, as the period picker and the allocation grouping do.
-  def holdings_sort_header(label, key, active_sort:, active_dir:, period: nil, by: nil)
+  # direction's chevron on the active column.
+  def holdings_sort_header(label, key, active_sort:, active_dir:)
     active = active_sort == key
 
-    link_to holdings_sort_link(key, active_sort: active_sort, active_dir: active_dir, period: period, by: by),
-            class: class_names("inline-flex items-center gap-1 hover:text-primary focus-ring rounded", "text-primary" => active),
-            data: { turbo_frame: "portfolio_sections" } do
+    link_to holdings_sort_link(key, active_sort: active_sort, active_dir: active_dir),
+            class: class_names("inline-flex items-center gap-1 hover:text-primary focus-ring rounded", "text-primary" => active) do
       safe_join([ label, (icon(active_dir == "asc" ? "chevron-up" : "chevron-down", size: "xs") if active) ].compact)
     end
   end

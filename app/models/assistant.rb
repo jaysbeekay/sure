@@ -34,23 +34,24 @@ module Assistant
     Function::CreateBill,
     Function::UpdateBill,
     Function::RecordBillPayment,
-    # Writes PROPOSALS, never classifications -- see the class comment. Preview
-    # because the portfolio classification surfaces it feeds are preview-gated.
+    # Prepares a broker trade CSV with the manual import's own steps and
+    # leaves it pending; nothing is imported until the user publishes it.
+    Function::PrepareTradeImport,
+    # Writes proposals that change nothing until a person approves them, and
+    # nothing in the app lists or approves them yet. Preview until it does.
     Function::SuggestSecurityClassification,
     # Read-only views of the portfolio pages' figures, preview because those
     # pages are (#131, 12.1).
     Function::GetPortfolioPerformance,
     Function::GetPortfolioAllocation,
-    Function::GetIncomeSummary,
-    # Prepares a trade CSV as the manual import does and leaves it pending;
-    # preview while the assistant-driven import is built out (#131, 12.2).
-    Function::PrepareTradeImport
+    Function::GetIncomeSummary
   ].freeze
 
   # Guests may view family configuration (tags, categories, rules) but not
   # change it, so these tools are left out of a guest's registry (chat and MCP
   # alike). PreviewRule writes nothing, but it issues the token ApplyRule needs,
-  # and the web blocks guests from a rule's confirmation page too.
+  # and the web blocks guests from a rule's confirmation page too. A
+  # classification proposal is a family-level write as well.
   FAMILY_CONFIG_FUNCTION_CLASSES = [
     Function::CreateTag,
     Function::UpdateTag,
@@ -60,7 +61,8 @@ module Assistant
     Function::CreateRule,
     Function::UpdateRule,
     Function::ApplyRule,
-    Function::PreviewRule
+    Function::PreviewRule,
+    Function::SuggestSecurityClassification
   ].freeze
 
   # These declare an AI feature but must stay visible so callers get the
@@ -128,6 +130,8 @@ module Assistant
         Function::UpdateRule,
         Function::ApplyRule,
         Function::UpdateTransaction,
+        Function::SplitTransaction,
+        Function::UnsplitTransaction,
         Function::CreateTransaction,
         Function::DeleteTransaction,
         Function::GetTransferMatchCandidates,

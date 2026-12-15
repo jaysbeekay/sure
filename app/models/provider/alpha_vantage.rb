@@ -13,14 +13,16 @@ class Provider::AlphaVantage < Provider
   # Maximum requests per day (Alpha Vantage free tier limit)
   MAX_REQUESTS_PER_DAY = 25
 
-  # Free tier "compact" returns ~100 trading days (~140 calendar days).
-  # "full" requires a paid plan.
-  # Returns `sector` and `industry` from its own metadata response, so the
-  # classification gate must ask it (#212). Constituents it does not supply.
+  # Its metadata response carries `sector` and `industry`, and they are stored
+  # when metadata is fetched anyway. It is not asked for them alone: OVERVIEW
+  # is a premium function, so a free key would fail every security on every
+  # sync and spend the daily allowance that prices need.
   def supplies_classification?
-    true
+    false
   end
 
+  # Free tier "compact" returns ~100 trading days (~140 calendar days).
+  # "full" requires a paid plan.
   def max_history_days
     140
   end
@@ -269,7 +271,7 @@ class Provider::AlphaVantage < Provider
     end
 
     def max_requests_per_day
-      ENV.fetch("ALPHA_VANTAGE_MAX_REQUESTS_PER_DAY", MAX_REQUESTS_PER_DAY).to_i
+      env_positive_integer("ALPHA_VANTAGE_MAX_REQUESTS_PER_DAY", MAX_REQUESTS_PER_DAY)
     end
 
     # Converts a symbol + MIC code to Alpha Vantage's ticker format

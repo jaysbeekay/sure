@@ -1,4 +1,4 @@
-# Monte Carlo for the full planner (#127, 8.3).
+# Monte Carlo for the year-by-year planner.
 #
 # Pure, like RetirementPlan::Simulation: every input is handed in, the seed
 # among them, and nothing here reads the clock, the database or the current
@@ -10,7 +10,10 @@
 #   1 + r_t = (1 + r) * exp(sigma * z_t),  z_t ~ N(0, 1)
 #
 # so with sigma = 0 every path is the deterministic projection, and a return
-# can never fall below -100%. A path whose withdrawal the portfolio cannot
+# can never fall below -100%. The first year is only the part of it left
+# from the reference date, as in the Simulation, so its draw covers that
+# fraction f of a year: (1 + r)^f * exp(sigma * sqrt(f) * z), the log-normal
+# over f years. A path whose withdrawal the portfolio cannot
 # meet has run out and counts as a failure.
 #
 # The year's contribution and withdrawal do not depend on returns, so they
@@ -67,7 +70,8 @@ class RetirementPlan::MonteCarlo
   def percentiles
     @percentiles ||= begin
       values = run(simulation, keep_values: true)[:values]
-      deflators = (1..year_count).map { |n| (1 + base_simulation.inflation_rate.to_f)**n }
+      fraction = base_simulation.first_year_fraction.to_f
+      deflators = (0...year_count).map { |t| (1 + base_simulation.inflation_rate.to_f)**(fraction + t) }
 
       PERCENTILES.to_h do |p|
         [ p, (0...year_count).map { |t| self.class.percentile(values.map { |path| path[t] }, p) / deflators[t] } ]
@@ -76,16 +80,29 @@ class RetirementPlan::MonteCarlo
   end
 
   # The same draws with each path's retirement-year returns reordered worst
-  # first: the same average return, the worst sequence.
+  # first: the same average return, the worst sequence. Worst first is not
+  # always worse when income tops spending in a retired year, so a path
+  # passes only if it lasts in its own order as well.
   def stress_success_rate
     run(simulation, worst_first: true)[:success_rate]
   end
 
   # The first year whose success rate reaches `target`, or nil if none does
-  # before the end age.
+  # by the last year with spending.
+  #
+  # Costly: a full run of every path for each candidate year, with no early
+  # exit, because lasting is not monotonic in the year (a later start
+  # can fail where an earlier one lasts). Keep it out of a page's own render,
+  # such as in a lazy frame, and cache the answer.
+  #
+  # No year after the last one with spending is tried: a retirement with
+  # nothing to fund would last on every path.
   def confident_year(target)
     target = target.to_f
-    (first_year..last_year).detect { |year| success_rate(retirement_year: year) >= target }
+    last_try = RetirementPlan::Simulation.last_spending_year(@inputs.fetch(:streams), last_year, first_year: first_year)
+    return nil if last_try.nil?
+
+    (first_year..last_try).detect { |year| success_rate(retirement_year: year) >= target }
   end
 
   # 5 x 5: rows step the expected return, columns the savings rate, both
@@ -140,32 +157,52 @@ class RetirementPlan::MonteCarlo
       base = [ 1 + sim.return_rate.to_f, 0.0 ].max
       # Retired before the reference year, every modelled year is retired.
       split = (sim.retirement_year - first_year).clamp(0, year_count)
+      fraction = sim.first_year_fraction.to_f
+      # A part-year first year draws a fraction of a year's shock, so the
+      # worst-first order starts at the first whole year: placed in the part
+      # year, the worst draw would barely move the path.
+      sorted_from = fraction < 1 ? [ split, 1 ].max.clamp(0, year_count) : split
       survived = 0
       values = [] if keep_values
 
       draws.each do |z|
-        growth = z.map { |zt| base * Math.exp(@sigma * zt) }
-        growth = growth[0...split] + growth[split..].sort if worst_first
-
-        value = sim.current_assets.to_f
-        lasted = true
-        path_values = [] if keep_values
-
-        flows.each_with_index do |(contribution, withdrawal), t|
-          if withdrawal > value
-            lasted = false
-            value = 0.0
-          else
-            value -= withdrawal
-          end
-          value = value * growth[t] + contribution
-          path_values << value if keep_values
-        end
+        lasted, path_values = replay(sim.current_assets.to_f, flows, growth_factors(z, base, fraction), keep_values:)
+        # Sorting the draws, not the factors, keeps the first year's factor
+        # a fraction of a year's.
+        lasted &&= replay(sim.current_assets.to_f, flows, growth_factors(z[0...sorted_from] + z[sorted_from..].sort, base, fraction)).first if worst_first
 
         survived += 1 if lasted
         values << path_values if keep_values
       end
 
       { success_rate: survived.fdiv(@paths), values: values }
+    end
+
+    def growth_factors(z, base, fraction)
+      z.each_with_index.map do |zt, t|
+        t.zero? ? base**fraction * Math.exp(@sigma * Math.sqrt(fraction) * zt) : base * Math.exp(@sigma * zt)
+      end
+    end
+
+    # Whether one path lasts, and, when kept, its value at the end of each
+    # year.
+    def replay(value, flows, growth, keep_values: false)
+      lasted = true
+      path_values = [] if keep_values
+
+      flows.each_with_index do |(contribution, withdrawal), t|
+        # Half a cent of slack for the Float replay: an exact-to-the-cent
+        # plan the Simulation meets must not fail here on rounding.
+        if withdrawal > value + 0.005
+          lasted = false
+          value = 0.0
+        else
+          value -= withdrawal
+        end
+        value = value * growth[t] + contribution
+        path_values << value if keep_values
+      end
+
+      [ lasted, path_values ]
     end
 end
