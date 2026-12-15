@@ -7,7 +7,13 @@
 %>
 
 <div id="portfolio-allocation" class="@container space-y-4">
-  <%= render DS::SegmentedControl.new(aria_label: t("portfolios.allocation.grouping_aria_label")) do |sc| %>
+  <%# The groupings are wider than a phone: the strip scrolls, not the page,
+      and brings the picked grouping into view when the frame re-renders. %>
+  <%= render DS::SegmentedControl.new(
+        aria_label: t("portfolios.allocation.grouping_aria_label"),
+        class: "max-w-full overflow-x-auto no-scrollbar",
+        data: { controller: "scroll-on-connect", scroll_on_connect_selector_value: "[aria-current='true']", scroll_on_connect_delay_value: 0 }
+      ) do |sc| %>
     <% InvestmentStatement::ALLOCATION_GROUPINGS.each do |grouping| %>
       <% sc.with_segment(
         t("portfolios.allocation.groupings.#{grouping}"),

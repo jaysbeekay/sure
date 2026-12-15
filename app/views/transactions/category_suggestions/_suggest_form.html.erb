@@ -1,0 +1,13 @@
+<%# locals: (estimated_cost:, selected_model:, text:, variant:) %>
+<p class="text-sm text-secondary privacy-sensitive">
+  <% if estimated_cost.nil? %>
+    <%= t("transactions.category_suggestions.index.cost_unavailable") %>
+  <% else %>
+    <%= t("transactions.category_suggestions.index.cost_with_estimate", cost: sprintf("%.4f", estimated_cost), model: selected_model) %>
+  <% end %>
+</p>
+
+<%# show renders this inside the request's own frame, which index lacks: the answer goes to the outer frame. %>
+<%= form_with url: transactions_category_suggestions_path, method: :post, data: { turbo_frame: "category_suggestions" } do %>
+  <%= render DS::Button.new(text: text, icon: "sparkles", variant: variant, type: "submit") %>
+<% end %>

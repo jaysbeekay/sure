@@ -7,6 +7,10 @@ class PortfoliosTest < ApplicationSystemTestCase
     sign_in @user
   end
 
+  teardown do
+    page.driver.browser.execute_cdp("Emulation.clearDeviceMetricsOverride") if cdp?
+  end
+
   # The collapse state is saved with the page's CSRF token and nothing is
   # saved without one, and the test environment renders none unless forgery
   # protection is on.
@@ -147,4 +151,92 @@ class PortfoliosTest < ApplicationSystemTestCase
 
     assert_selector "#portfolioIndexChart svg path[d]"
   end
+
+  # <main> scrolls on the y axis, which makes its overflow-x auto too, so one
+  # row wider than a phone pans the whole page sideways.
+  test "portfolio page does not scroll sideways on a phone" do
+    emulate_phone
+    visit portfolio_path
+    assert_equal 390, page.evaluate_script("window.innerWidth")
+    strip = find("#portfolio-allocation [role='group']")
+
+    assert_operator page.evaluate_script("document.getElementById('main').scrollWidth"), :<=,
+                    page.evaluate_script("document.getElementById('main').clientWidth")
+
+    kind = within(strip) { find("a", text: I18n.t("portfolios.allocation.groupings.kind")) }
+    swipe_to_end_of(kind)
+    rect = box(kind)
+
+    assert_operator rect["width"], :>, 0
+    assert_operator rect["left"], :>=, 0
+    assert_operator rect["right"], :<=, 390
+    assert_equal 0, page.evaluate_script("document.getElementById('main').scrollLeft"),
+                 "reaching the last grouping should scroll its strip, not the page"
+  end
+
+  # The strip sits in the portfolio_sections frame, so picking a grouping
+  # re-renders it scrolled back to the start.
+  test "a grouping picked on a phone is in view after the strip re-renders" do
+    emulate_phone
+    visit portfolio_path
+    kind = find("#portfolio-allocation [role='group'] a", text: I18n.t("portfolios.allocation.groupings.kind"))
+    swipe_to_end_of(kind)
+    kind.click
+
+    kind = find("#portfolio-allocation [role='group'] a[aria-current='true']", text: I18n.t("portfolios.allocation.groupings.kind"))
+    wait_until { box(kind)["right"] <= 390 && box(kind)["left"] >= 0 }
+    rect = box(kind)
+
+    assert_operator rect["width"], :>, 0
+    assert_operator rect["left"], :>=, 0
+    assert_operator rect["right"], :<=, 390
+  end
+
+  test "the allocation groupings stay on one row on a desktop" do
+    # With both sidebars open a 1280px window leaves the page about 420px,
+    # which is the phone case again.
+    @user.update_columns(show_sidebar: false, show_ai_sidebar: false)
+    page.current_window.resize_to(1280, 900)
+    visit portfolio_path
+    strip = find("#portfolio-allocation [role='group']")
+    segments = within(strip) { all("a", count: InvestmentStatement::ALLOCATION_GROUPINGS.size) }
+
+    rects = segments.map { |segment| box(segment) }
+    assert rects.all? { |rect| rect["width"] > 0 }
+    assert_equal 1, rects.map { |rect| rect["top"].round }.uniq.size
+    assert_operator page.evaluate_script("arguments[0].scrollWidth", strip), :<=,
+                    page.evaluate_script("arguments[0].clientWidth", strip)
+  end
+
+  private
+
+    def cdp?
+      page.driver.browser.respond_to?(:execute_cdp)
+    end
+
+    # Chrome will not size a window below 500px; emulate a phone's width.
+    def emulate_phone
+      skip "needs Chrome DevTools device emulation" unless cdp?
+      page.driver.browser.execute_cdp("Emulation.setDeviceMetricsOverride",
+                                      width: 390, height: 844, deviceScaleFactor: 1, mobile: true)
+    end
+
+    def box(element)
+      page.evaluate_script("arguments[0].getBoundingClientRect().toJSON()", element)
+    end
+
+    # Scrolls the box that clips the element to its far end, as a swipe
+    # would. A clipping box that cannot scroll leaves the element unreachable.
+    def swipe_to_end_of(element)
+      overflow = page.evaluate_script(<<~JS, element)
+        (() => {
+          let box = arguments[0].parentElement;
+          while (box && box.scrollWidth <= box.clientWidth) box = box.parentElement;
+          if (!box) return null;
+          box.scrollLeft = box.scrollWidth;
+          return getComputedStyle(box).overflowX;
+        })()
+      JS
+      assert_includes %w[auto scroll], overflow, "the strip should scroll so its last grouping can be reached"
+    end
 end
