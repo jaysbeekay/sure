@@ -1,8 +1,8 @@
-class AddMonteCarloSettingsToRetirementPlans < ActiveRecord::Migration[8.1]
+class AddMonteCarloToRetirementPlans < ActiveRecord::Migration[8.1]
   def change
     change_table :retirement_plans, bulk: true do |t|
-      # The standard deviation of the yearly log return (#127, 8.3): how far
-      # a year's return strays from the expected one.
+      # The standard deviation of the yearly log return: how far a year's
+      # return strays from the expected one.
       t.decimal :return_volatility, precision: 5, scale: 4, null: false, default: "0.12"
       # The share of simulated paths that must last to the end age for a year
       # to count as a confident retirement year.

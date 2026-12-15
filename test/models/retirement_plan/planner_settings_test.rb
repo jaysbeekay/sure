@@ -1,6 +1,6 @@
 require "test_helper"
 
-# The full planner's settings and records (#127, 8.2): the new columns on
+# The year-by-year planner's settings and records: the new columns on
 # retirement_plans, its spending and income streams, and its funding accounts.
 class RetirementPlan::PlannerSettingsTest < ActiveSupport::TestCase
   setup do
@@ -18,7 +18,7 @@ class RetirementPlan::PlannerSettingsTest < ActiveSupport::TestCase
                  [ plan.end_age, plan.inflation_rate, plan.mode, plan.birth_year ]
   end
 
-  test "a plan saved with only 8.1's fields still saves" do
+  test "a plan saved with only the simple settings still saves" do
     @plan.update!(safe_withdrawal_rate_percent: "3.5", expected_annual_return_percent: "6",
                   savings_rate_percent: "", retirement_date: Date.new(2045, 6, 30))
 
@@ -102,7 +102,7 @@ class RetirementPlan::PlannerSettingsTest < ActiveSupport::TestCase
     assert_not @plan.funding_links.new(account: account).valid?
   end
 
-  # --- Monte Carlo settings (8.3) -------------------------------------------
+  # --- Monte Carlo settings ------------------------------------------------
 
   test "an unsaved plan carries the Monte Carlo defaults: 12% volatility and a 90% target" do
     RetirementPlan.where(user: @user).delete_all

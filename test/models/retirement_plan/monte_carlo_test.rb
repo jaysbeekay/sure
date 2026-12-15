@@ -1,7 +1,9 @@
 require "test_helper"
 
 class RetirementPlan::MonteCarloTest < ActiveSupport::TestCase
-  AS_OF = Date.new(2026, 3, 15)
+  # 1 January, so the first year is whole; the tests on the first year's
+  # fraction set their own date.
+  AS_OF = Date.new(2026, 1, 1)
   Stream = RetirementPlan::Simulation::Stream
 
   # Born 1980, end age 70 (2050). 400,000 at 5%, 20,000 a year saved until
@@ -10,7 +12,7 @@ class RetirementPlan::MonteCarloTest < ActiveSupport::TestCase
     {
       as_of: AS_OF, current_assets: 400_000, annual_contribution: 20_000,
       expected_annual_return: BigDecimal("0.05"), inflation_rate: BigDecimal("0.02"),
-      streams: [ Stream.new(kind: "expense", annual_amount: 30_000) ],
+      streams: [ Stream.new(kind: "expense", annual_amount: 30_000, seeded: true) ],
       birth_year: 1980, end_age: 70
     }.merge(overrides)
   end
@@ -23,15 +25,58 @@ class RetirementPlan::MonteCarloTest < ActiveSupport::TestCase
     )
   end
 
-  test "with no volatility every path is the deterministic projection, to the cent" do
-    deterministic = RetirementPlan::Simulation.new(**inputs, retirement_year: 2036)
-    mc = monte_carlo(volatility: 0)
+  # 10,000.10 due this year and 20,000.20 next, at no return, retiring after
+  # the end age: the deterministic simulation and the Monte Carlo of one plan.
+  def one_offs_plan(current_assets:)
+    overrides = {
+      current_assets: current_assets, annual_contribution: 0, expected_annual_return: 0, inflation_rate: 0,
+      streams: [ Stream.new(kind: "one_off", annual_amount: BigDecimal("10000.10"), start_year: AS_OF.year),
+                 Stream.new(kind: "one_off", annual_amount: BigDecimal("20000.20"), start_year: AS_OF.year + 1) ]
+    }
 
-    expected = deterministic.rows.map { |row| row.end_value_real.round(2) }
-    RetirementPlan::MonteCarlo::PERCENTILES.each do |p|
-      assert_equal expected, mc.percentiles.fetch(p).map { |v| v.to_d.round(2) }, "p#{p}"
+    [ RetirementPlan::Simulation.new(**inputs(**overrides), retirement_year: 2100),
+      monte_carlo(volatility: 0, retirement_year: 2100, **overrides) ]
+  end
+
+  # From 2 July only part of 2026 is left, and the Simulation counts only
+  # that part; with no volatility every path must too.
+  test "with no volatility every path is the deterministic projection, to the cent" do
+    [ AS_OF, Date.new(2026, 7, 2) ].each do |as_of|
+      deterministic = RetirementPlan::Simulation.new(**inputs(as_of:), retirement_year: 2036)
+      mc = monte_carlo(volatility: 0, as_of:)
+
+      expected = deterministic.rows.map { |row| row.end_value_real.round(2) }
+      RetirementPlan::MonteCarlo::PERCENTILES.each do |p|
+        assert_equal expected, mc.percentiles.fetch(p).map { |v| v.to_d.round(2) }, "p#{p} from #{as_of}"
+      end
+      assert_equal (deterministic.survives? ? 1.0 : 0.0), mc.success_rate
     end
-    assert_equal (deterministic.survives? ? 1.0 : 0.0), mc.success_rate
+  end
+
+  # From 31 December one day of 2026 is left, so its returns spread by
+  # sigma x sqrt(1/365), about 0.6%, not a whole year's 12%.
+  test "the first year's returns vary over only the part of the year left" do
+    mc = monte_carlo(as_of: Date.new(2026, 12, 31), annual_contribution: 0)
+    first_year = mc.percentiles.values_at(10, 90).map(&:first)
+
+    assert_operator first_year.last / first_year.first, :<, 1.02
+  end
+
+  # Float replay of cent amounts: 30,000.30 less 10,000.10 is
+  # 20,000.199999999997, a hair short of the 20,000.20 due next year. The
+  # Simulation, in BigDecimal, meets both; so must every path.
+  test "with no volatility a plan funded to the cent lasts, as the simulation says" do
+    sim, mc = one_offs_plan(current_assets: BigDecimal("30000.30"))
+
+    assert sim.survives?
+    assert_equal 1.0, mc.success_rate
+  end
+
+  test "with no volatility a plan a cent short runs out on every path" do
+    sim, mc = one_offs_plan(current_assets: BigDecimal("30000.29"))
+
+    assert_not sim.survives?
+    assert_equal 0.0, mc.success_rate
   end
 
   test "the same seed gives the same result, and a different seed a different one" do
@@ -56,8 +101,8 @@ class RetirementPlan::MonteCarloTest < ActiveSupport::TestCase
   # meet (it lasts up to 61,473), so about half the paths fall short once
   # returns vary.
   test "the success rate is the share of paths that last, so a plan that only just lasts on expected returns is a coin flip" do
-    tight = monte_carlo(streams: [ Stream.new(kind: "expense", annual_amount: 61_000) ])
-    deterministic = RetirementPlan::Simulation.new(**inputs(streams: [ Stream.new(kind: "expense", annual_amount: 61_000) ]), retirement_year: 2036)
+    tight = monte_carlo(streams: [ Stream.new(kind: "expense", annual_amount: 61_000, seeded: true) ])
+    deterministic = RetirementPlan::Simulation.new(**inputs(streams: [ Stream.new(kind: "expense", annual_amount: 61_000, seeded: true) ]), retirement_year: 2036)
 
     assert deterministic.survives?, "the fixture must just last on expected returns"
     assert_operator tight.success_rate, :>, 0.3
@@ -95,7 +140,7 @@ class RetirementPlan::MonteCarloTest < ActiveSupport::TestCase
   end
 
   test "the worst-first ordering of the same returns never succeeds more often" do
-    mc = monte_carlo(streams: [ Stream.new(kind: "expense", annual_amount: 61_000) ])
+    mc = monte_carlo(streams: [ Stream.new(kind: "expense", annual_amount: 61_000, seeded: true) ])
 
     assert_operator mc.stress_success_rate, :<, mc.success_rate
   end
@@ -116,6 +161,15 @@ class RetirementPlan::MonteCarloTest < ActiveSupport::TestCase
     assert_equal year, mc.confident_year(mc.success_rate(retirement_year: year))
   end
 
+  # Spending of 1,000,000 a year until 2040 never reaches the target. A
+  # retirement from 2041 has nothing to fund and would last on every path, so
+  # the search stops at the last year with spending and finds no year.
+  test "the confident year is never one after the plan's spending stops" do
+    mc = monte_carlo(paths: 200, streams: [ Stream.new(kind: "expense", annual_amount: 1_000_000, end_year: 2040, seeded: true) ])
+
+    assert_nil mc.confident_year(BigDecimal("0.9"))
+  end
+
   test "a plan already at the target retires this year" do
     mc = monte_carlo(current_assets: 50_000_000)
 
@@ -123,7 +177,7 @@ class RetirementPlan::MonteCarloTest < ActiveSupport::TestCase
   end
 
   test "the heatmap never lowers success for a higher return or savings rate, and its centre is the plain success rate" do
-    mc = monte_carlo(streams: [ Stream.new(kind: "expense", annual_amount: 61_000) ])
+    mc = monte_carlo(streams: [ Stream.new(kind: "expense", annual_amount: 61_000, seeded: true) ])
     grid = mc.heatmap
 
     assert_equal 5, grid.size
@@ -132,6 +186,26 @@ class RetirementPlan::MonteCarloTest < ActiveSupport::TestCase
     grid.transpose.each { |column| column.each_cons(2) { |a, b| assert_operator a[:success_rate], :<=, b[:success_rate] } }
     assert_operator grid[2][0][:success_rate], :<, grid[2][4][:success_rate], "saving more must help this tight plan"
     assert_operator grid[0][2][:success_rate], :<, grid[4][2][:success_rate], "a higher return must help this tight plan"
+  end
+
+  # Income above spending adds to the portfolio in a retired year, so a low
+  # early return is not always the worst order. 800 comes in at the end of
+  # this year and 800 goes out in two years' time. In the drawn order the
+  # 800 falls to 700 next year and the withdrawal cannot be met; sorted, it
+  # grows to 900 and lasts. The stress test must not pass a path its own
+  # order fails.
+  test "a path that fails in its own order fails the stress test too" do
+    mc = monte_carlo(
+      volatility: 1, paths: 1, retirement_year: AS_OF.year,
+      current_assets: 0, annual_contribution: 0, expected_annual_return: 0, inflation_rate: 0,
+      birth_year: 1956, end_age: 72,
+      streams: [ Stream.new(kind: "income", annual_amount: 800, start_year: 2026, end_year: 2026, indexed: false),
+                 Stream.new(kind: "expense", annual_amount: 800, start_year: 2028, end_year: 2028, indexed: false) ]
+    )
+    mc.stubs(:draws).returns([ [ 1.25, 0.875, 1.125 ].map { |factor| Math.log(factor) } ])
+
+    assert_equal 0.0, mc.success_rate
+    assert_equal 0.0, mc.stress_success_rate
   end
 
   # Retired two years before the reference year: every modelled year is a
@@ -144,6 +218,24 @@ class RetirementPlan::MonteCarloTest < ActiveSupport::TestCase
     assert_operator mc.stress_success_rate, :<, 0.1
   end
 
+  # Retired, from 31 December: 2026 is one day long. In its own order the
+  # path grows 1,100 a little in 2026, holds in 2027 and meets 2028's 900.
+  # Sorted worst first, the -3 draw must land in 2027, a whole year, and
+  # leave far less than 900; spent on 2026's single day it would only take
+  # 1,100 to about 940, and the path would pass.
+  test "the stress run puts the worst draw in a whole year, not the part-year it starts in" do
+    mc = monte_carlo(
+      as_of: Date.new(2026, 12, 31), volatility: 1, paths: 1, retirement_year: 2026,
+      current_assets: 1_100, annual_contribution: 0, expected_annual_return: 0, inflation_rate: 0,
+      birth_year: 1956, end_age: 72,
+      streams: [ Stream.new(kind: "expense", annual_amount: 900, start_year: 2028, end_year: 2028, indexed: false) ]
+    )
+    mc.stubs(:draws).returns([ [ 1.0, 0.0, -3.0 ] ])
+
+    assert_equal 1.0, mc.success_rate
+    assert_equal 0.0, mc.stress_success_rate
+  end
+
   # Nothing ever comes out, so a path can only fail if its value goes below
   # zero. The heatmap's two lower return rows take -99.5% to -101.5% and
   # -100.5%: past -100% the portfolio is emptied, not turned negative.
@@ -153,9 +245,23 @@ class RetirementPlan::MonteCarloTest < ActiveSupport::TestCase
     assert_equal [ [ 1.0 ] * 5 ] * 2, mc.heatmap.first(2).map { |row| row.map { |cell| cell[:success_rate] } }
   end
 
-  test "nothing in the Monte Carlo engine reads the clock, the database or the current request" do
-    source = Rails.root.join("app/models/retirement_plan/monte_carlo.rb").read
+  # The seed and the reference date are arguments: two runs on different
+  # days, with no query and no request, must give the same answers.
+  test "the Monte Carlo run reads neither the clock, the database nor the current request" do
+    Current.expects(:user).never
+    Current.expects(:family).never
 
-    assert_no_match(/Date\.(current|today)|Time\.(current|now|zone)|Current\.|ActiveRecord|\.where\(|\.find/, source)
+    runs = [ Date.new(2026, 3, 1), Date.new(2031, 9, 30) ].map do |today|
+      travel_to(today) do
+        figures = nil
+        assert_queries_count(0) do
+          mc = monte_carlo(paths: 50)
+          figures = [ mc.success_rate, mc.percentiles, mc.stress_success_rate, mc.confident_year(BigDecimal("0.5")), mc.heatmap ]
+        end
+        figures
+      end
+    end
+
+    assert_equal runs.first, runs.last
   end
 end

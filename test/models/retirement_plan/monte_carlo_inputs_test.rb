@@ -1,8 +1,7 @@
 require "test_helper"
 
-# What the Monte Carlo run is built from, how it is cached, and the job that
-# runs it (#127, 8.3).
-class RetirementPlan::MonteCarloInputsTest < ActiveJob::TestCase
+# What the Monte Carlo run is built from.
+class RetirementPlan::MonteCarloInputsTest < ActiveSupport::TestCase
   include EntriesTestHelper
 
   AS_OF = Date.new(2026, 3, 15)
@@ -17,7 +16,7 @@ class RetirementPlan::MonteCarloInputsTest < ActiveJob::TestCase
     Balance.create!(account: account, date: AS_OF, balance: 400_000, currency: "USD")
     @plan = RetirementPlan.create!(user: @member, birth_year: 1980, end_age: 85, retirement_date: Date.new(2040, 1, 1),
                                    expected_annual_return: BigDecimal("0.05"))
-    @plan.streams.create!(kind: "expense", name: "Living costs", annual_amount: 30_000)
+    @plan.streams.create!(kind: "expense", name: "Living costs", annual_amount: 30_000, source: "seeded_living_costs")
   end
 
   test "the run uses the plan's own volatility, a seed fixed by the plan, and the plan's retirement year" do
@@ -70,67 +69,83 @@ class RetirementPlan::MonteCarloInputsTest < ActiveJob::TestCase
     assert_equal 2065, @plan.monte_carlo(as_of: AS_OF).retirement_year, "retiring in the end-age year"
   end
 
-  # The stress and heatmap arithmetic changed in engine 2, so a result cached
-  # by engine 1 for the same inputs must not be served.
-  test "the engine version is part of the cache key, and results from engine 1 are not served" do
-    current = @plan.monte_carlo_cache_key(as_of: AS_OF)
-    engine_one = with_engine_version(1) { @plan.monte_carlo_cache_key(as_of: AS_OF) }
+  # With no spending in retirement every path withdraws nothing, so every
+  # path would last and the run would report full success. On the same terms
+  # as #simulation, such a plan has no run until it has spending to fund.
+  test "a plan with no retirement spending has no run in either mode" do
+    %w[traditional fire].each do |mode|
+      @plan.update!(mode: mode)
+      @plan.streams.delete_all
+      plan = RetirementPlan.find(@plan.id)
+      assert_nil plan.monte_carlo(as_of: AS_OF), mode
+      assert_nil plan.monte_carlo_result(as_of: AS_OF), mode
 
-    assert_not_equal engine_one, current
-  end
-
-  test "the cache key is stable on a re-read and changes with every input" do
-    base = @plan.monte_carlo_cache_key(as_of: AS_OF)
-    assert_equal base, RetirementPlan.find(@plan.id).monte_carlo_cache_key(as_of: AS_OF)
-
-    changes = {
-      "a setting" => -> { @plan.update!(return_volatility: BigDecimal("0.2")) },
-      "the target" => -> { @plan.update!(success_target: BigDecimal("0.8")) },
-      "a stream" => -> { @plan.streams.first.update!(annual_amount: 31_000) },
-      "the reference date" => -> { :as_of }
-    }
-    changes.each do |label, change|
-      as_of = change.call == :as_of ? AS_OF + 1 : AS_OF
-      assert_not_equal base, RetirementPlan.find(@plan.id).monte_carlo_cache_key(as_of: as_of), label
-      base = RetirementPlan.find(@plan.id).monte_carlo_cache_key(as_of: AS_OF)
+      @plan.streams.create!(kind: "expense", name: "Living costs", annual_amount: 30_000)
+      assert_not_nil RetirementPlan.find(@plan.id).monte_carlo(as_of: AS_OF), "#{mode}, with spending"
     end
   end
 
-  test "the job writes the result under the key and broadcasts it to the plan's owner" do
-    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
-    key = @plan.monte_carlo_cache_key(as_of: AS_OF)
-    # Only the section showing these inputs is replaced (CodeRabbit on #252):
-    # an older run finishing late cannot overwrite a newer page's result.
-    own_section = "#retirement-plan-monte-carlo[data-monte-carlo-key='#{key.split("/").last}']"
-    Turbo::StreamsChannel.expects(:broadcast_replace_to).with([ @member, :retirement_plan ], has_entry(targets: own_section)).once
+  # Retiring in 2040 after the only spending stops in 2039 leaves every path
+  # nothing to withdraw, so there is no run, as there is no simulation. In
+  # FIRE mode a plan that never lasts is run retiring in the last year that
+  # still has spending, 2050 here, not in the end-age year 2065.
+  test "a run never retires after the plan's spending stops" do
+    @plan.streams.delete_all
+    @plan.streams.create!(kind: "expense", name: "Rent", annual_amount: 30_000, end_year: 2039)
+    assert_nil RetirementPlan.find(@plan.id).monte_carlo(as_of: AS_OF), "traditional, retiring in 2040"
 
-    RetirementPlan::MonteCarloJob.perform_now(@plan.id, AS_OF.iso8601)
-    result = Rails.cache.read(key)
+    @plan.streams.delete_all
+    @plan.streams.create!(kind: "expense", name: "Everything", annual_amount: 1_000_000, end_year: 2050)
+    @plan.update!(mode: "fire")
+    plan = RetirementPlan.find(@plan.id)
 
-    assert_equal @plan.monte_carlo(as_of: AS_OF).success_rate, result[:success_rate]
-    assert_equal RetirementPlan::MonteCarlo::PERCENTILES, result[:percentiles].keys
-    assert_equal 5, result[:heatmap].size
+    assert_nil plan.solve(as_of: AS_OF).retirement_year
+    assert_equal 2050, plan.monte_carlo(as_of: AS_OF).retirement_year
   end
 
-  test "a result already cached is not recomputed" do
-    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
-    Rails.cache.write(@plan.monte_carlo_cache_key(as_of: AS_OF), { success_rate: 0.5 })
-    RetirementPlan::MonteCarlo.any_instance.expects(:success_rate).never
-    Turbo::StreamsChannel.stubs(:broadcast_replace_to)
+  # A retirement date in 2020 is past on 15 March 2026, so the run retires in
+  # 2026, the year the simulation retires in, not in 2020. With the only
+  # spending ending in 2025 there is nothing left to fund, and no run.
+  test "a retirement date already past is run retiring in the reference year" do
+    @plan.update!(retirement_date: Date.new(2020, 1, 1))
+    plan = RetirementPlan.find(@plan.id)
 
-    RetirementPlan::MonteCarloJob.perform_now(@plan.id, AS_OF.iso8601)
+    assert_equal 2026, plan.simulation(as_of: AS_OF).retirement_year
+    assert_equal 2026, plan.monte_carlo(as_of: AS_OF).retirement_year
+
+    @plan.streams.update_all(end_year: 2025)
+    assert_nil RetirementPlan.find(@plan.id).monte_carlo(as_of: AS_OF)
   end
 
-  test "enqueueing twice for the same key runs one job" do
-    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
+  # Born 1980 with an end age of 85, the end-age year is 2065. 1,000,000 a
+  # year of spending against 400,000 and no income lasts from no year, so the
+  # solver finds none; the run still answers, retiring in the end-age year,
+  # rather than reading as "nothing to run".
+  test "in FIRE mode a plan that never lasts is run retiring in its end-age year" do
+    @plan.update!(mode: "fire")
+    @plan.streams.create!(kind: "expense", name: "Everything", annual_amount: 1_000_000)
 
-    assert_enqueued_jobs 1, only: RetirementPlan::MonteCarloJob do
-      2.times { @plan.enqueue_monte_carlo(as_of: AS_OF) }
-    end
+    assert_nil @plan.solve(as_of: AS_OF).retirement_year
+    mc = @plan.monte_carlo(as_of: AS_OF)
+    assert_not_nil mc, "a plan that never lasts still has a run"
+    assert_equal 2065, mc.retirement_year
+    assert_operator mc.success_rate, :<, @plan.success_target
   end
 
-  # CodeRabbit on #252: the confident year is a search over retirement years,
-  # each a full run of every path, and only FIRE mode shows it.
+  test "the result carries the run's figures as plain values" do
+    mc = @plan.monte_carlo(as_of: AS_OF)
+    result = @plan.monte_carlo_result(as_of: AS_OF)
+
+    assert_equal %i[as_of retirement_year success_rate stress_success_rate confident_year percentiles heatmap expected_annual_return savings_rate].sort,
+                 result.keys.sort
+    assert_equal [ AS_OF, 2040, nil ], result.values_at(:as_of, :retirement_year, :confident_year)
+    assert_equal [ mc.success_rate, mc.stress_success_rate, mc.percentiles, mc.heatmap ],
+                 result.values_at(:success_rate, :stress_success_rate, :percentiles, :heatmap)
+    assert_equal [ mc.expected_annual_return, mc.savings_rate ], result.values_at(:expected_annual_return, :savings_rate)
+  end
+
+  # The confident year is a search over retirement years, each a full run of
+  # every path, and only FIRE mode shows it.
   test "outside FIRE mode the result has no confident year and the search never runs" do
     RetirementPlan::MonteCarlo.any_instance.expects(:confident_year).never
 
@@ -143,108 +158,4 @@ class RetirementPlan::MonteCarloInputsTest < ActiveJob::TestCase
 
     assert_equal 2039, @plan.monte_carlo_result(as_of: AS_OF)[:confident_year]
   end
-
-  test "a finished run clears its pending marker" do
-    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
-    Turbo::StreamsChannel.stubs(:broadcast_replace_to)
-    marker = "#{@plan.monte_carlo_cache_key(as_of: AS_OF)}/pending"
-    @plan.enqueue_monte_carlo(as_of: AS_OF)
-    assert Rails.cache.exist?(marker)
-
-    RetirementPlan::MonteCarloJob.perform_now(@plan.id, AS_OF.iso8601)
-
-    assert_not Rails.cache.exist?(marker)
-  end
-
-  # Production Readiness Review and CodeRabbit on #252: a run that raises is
-  # recorded for support and dropped rather than retried, since the same
-  # inputs fail the same way, and its inputs are marked failed so the page
-  # stops asking for them.
-  test "a run that raises is recorded, discarded and marked failed" do
-    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
-    Turbo::StreamsChannel.expects(:broadcast_replace_to).never
-    RetirementPlan.any_instance.stubs(:monte_carlo_result).raises(ZeroDivisionError, "divided by 0")
-    key = @plan.monte_carlo_cache_key(as_of: AS_OF)
-    @plan.enqueue_monte_carlo(as_of: AS_OF)
-    assert_not Rails.cache.exist?("#{key}/failed")
-
-    assert_difference -> { DebugLogEntry.where(source: "RetirementPlan::MonteCarloJob", level: "error").count }, 1 do
-      assert_nothing_raised { RetirementPlan::MonteCarloJob.perform_now(@plan.id, AS_OF.iso8601) }
-    end
-
-    entry = DebugLogEntry.where(source: "RetirementPlan::MonteCarloJob").last
-    assert_equal @family, entry.family
-    assert_equal({ "retirement_plan_id" => @plan.id, "as_of" => AS_OF.iso8601, "error_class" => "ZeroDivisionError" }, entry.metadata)
-    assert Rails.cache.exist?("#{key}/failed")
-    assert_not Rails.cache.exist?("#{key}/pending")
-  end
-
-  # CodeRabbit on #252: a plan saved while its run is in flight has new inputs
-  # and a new key. The run's markers stay with the inputs it was started for.
-  test "a run marks the inputs it started with, even if the plan changes while it runs" do
-    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
-    Turbo::StreamsChannel.stubs(:broadcast_replace_to)
-    started = @plan.monte_carlo_cache_key(as_of: AS_OF)
-    @plan.enqueue_monte_carlo(as_of: AS_OF)
-    RetirementPlan.any_instance.stubs(:monte_carlo_result).with do
-      RetirementPlan.where(id: @plan.id).update_all(return_volatility: BigDecimal("0.3"))
-      true
-    end.raises(ZeroDivisionError, "divided by 0")
-
-    RetirementPlan::MonteCarloJob.perform_now(@plan.id, AS_OF.iso8601)
-    changed = RetirementPlan.find(@plan.id).monte_carlo_cache_key(as_of: AS_OF)
-
-    assert_not_equal started, changed, "precondition: the edit changed the key"
-    assert Rails.cache.exist?("#{started}/failed")
-    assert_not Rails.cache.exist?("#{started}/pending")
-    assert_not Rails.cache.exist?("#{changed}/failed")
-  end
-
-  test "a finished run clears the marker it started with, even if the plan changes while it runs" do
-    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
-    Turbo::StreamsChannel.stubs(:broadcast_replace_to)
-    started = @plan.monte_carlo_cache_key(as_of: AS_OF)
-    @plan.enqueue_monte_carlo(as_of: AS_OF)
-    RetirementPlan.any_instance.stubs(:monte_carlo_result).with do
-      RetirementPlan.where(id: @plan.id).update_all(return_volatility: BigDecimal("0.3"))
-      true
-    end.returns({ success_rate: 0.5 })
-
-    RetirementPlan::MonteCarloJob.perform_now(@plan.id, AS_OF.iso8601)
-
-    assert_not Rails.cache.exist?("#{started}/pending")
-    assert_equal({ success_rate: 0.5 }, Rails.cache.read(started))
-  end
-
-  # CodeRabbit on #252: a marker left behind by a job that never queued would
-  # hold the page on "calculating" with nothing running.
-  test "a run that fails to enqueue leaves no pending marker" do
-    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
-    marker = @plan.monte_carlo_pending_key(as_of: AS_OF)
-
-    RetirementPlan::MonteCarloJob.stubs(:perform_later).raises(RedisClient::CannotConnectError, "down")
-    assert_raises(RedisClient::CannotConnectError) { @plan.enqueue_monte_carlo(as_of: AS_OF) }
-    assert_not Rails.cache.exist?(marker)
-
-    RetirementPlan::MonteCarloJob.stubs(:perform_later).returns(RetirementPlan::MonteCarloJob.new.tap { |job| job.successfully_enqueued = false })
-    assert_equal false, @plan.enqueue_monte_carlo(as_of: AS_OF)
-    assert_not Rails.cache.exist?(marker)
-  end
-
-  # Production Readiness Review of #252: each run is thousands of simulated
-  # paths, so it yields to syncs and user-facing jobs.
-  test "the job runs on the low-priority queue" do
-    assert_equal "low_priority", RetirementPlan::MonteCarloJob.new.queue_name
-  end
-
-  private
-    def with_engine_version(version)
-      original = RetirementPlan::MONTE_CARLO_ENGINE_VERSION
-      RetirementPlan.send(:remove_const, :MONTE_CARLO_ENGINE_VERSION)
-      RetirementPlan.const_set(:MONTE_CARLO_ENGINE_VERSION, version)
-      yield
-    ensure
-      RetirementPlan.send(:remove_const, :MONTE_CARLO_ENGINE_VERSION)
-      RetirementPlan.const_set(:MONTE_CARLO_ENGINE_VERSION, original)
-    end
 end

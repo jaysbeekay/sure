@@ -1,24 +1,19 @@
 <div id="retirement-plan-summary" class="space-y-4">
   <% if fi_number? %>
-    <div>
-      <p class="text-xs text-secondary"><%= t("retirement_plans.summary.fi_number") %></p>
-      <p class="text-3xl font-medium text-primary tabular-nums privacy-sensitive" data-fi-number>
-        <%= fi_number_money.format(precision: 0) %>
-      </p>
-      <p class="text-xs text-subdued mt-1">
-        <%= t("retirement_plans.summary.fi_number_explainer",
-              expenses: Money.new(projection.annual_expenses, currency).format(precision: 0),
-              rate: helpers.number_to_percentage(projection.safe_withdrawal_rate * 100, precision: 2, strip_insignificant_zeros: true)) %>
-      </p>
-    </div>
+    <%= render DS::Stat.new(
+      label: t("retirement_plans.summary.fi_number"), value: money(projection.fi_number), size: :xl,
+      hint: t("retirement_plans.summary.fi_number_explainer", expenses: money(projection.annual_living_costs), rate: withdrawal_rate),
+      value_class: "privacy-sensitive", value_opts: { data: { fi_number: true } }, hint_class: "privacy-sensitive"
+    ) %>
 
     <div>
       <div class="flex items-baseline justify-between text-sm">
-        <span class="text-secondary privacy-sensitive"><%= t("retirement_plans.summary.assets", amount: current_assets_money.format(precision: 0)) %></span>
+        <span class="text-secondary privacy-sensitive"><%= t("retirement_plans.summary.assets", amount: money(projection.current_assets)) %></span>
         <span class="text-primary tabular-nums font-medium" data-fi-progress>
-          <%= projection.financially_independent? ? t("retirement_plans.summary.independent", percent: progress_percent) : t("retirement_plans.summary.progress", percent: progress_percent) %>
+          <%= t(projection.financially_independent? ? "retirement_plans.summary.independent" : "retirement_plans.summary.progress", percent: progress_percent) %>
         </span>
       </div>
+      <%# The same bar as the budget and goals cards beside it. %>
       <div class="h-1.5 bg-container-inset rounded-full overflow-hidden mt-2"
            role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="<%= bar_percent %>"
            aria-label="<%= t("retirement_plans.summary.progress_aria") %>">
@@ -26,37 +21,27 @@
              data-fi-bar style="inline-size: <%= bar_percent %>%"></div>
       </div>
     </div>
-
-    <dl class="grid grid-cols-2 gap-3 text-sm">
-      <div>
-        <dt class="text-xs text-secondary"><%= t("retirement_plans.summary.projected_total") %></dt>
-        <dd class="text-primary tabular-nums privacy-sensitive">
-          <% if projected_total_money %>
-            <%= projected_total_money.format(precision: 0) %>
-            <span class="text-xs text-subdued"><%= t("retirement_plans.summary.at_retirement", date: I18n.l(projection.retirement_date, format: :long)) %></span>
-          <% else %>
-            <span class="text-subdued"><%= t("retirement_plans.summary.no_retirement_date") %></span>
-          <% end %>
-        </dd>
-      </div>
-      <div>
-        <dt class="text-xs text-secondary"><%= t("retirement_plans.summary.savings_rate") %></dt>
-        <dd class="text-primary tabular-nums">
-          <%= helpers.number_to_percentage(savings_rate_percent, precision: 1, strip_insignificant_zeros: true) %>
-          <% if savings_rate_derived? %>
-            <span class="text-xs text-subdued"><%= t("retirement_plans.summary.derived") %></span>
-          <% end %>
-        </dd>
-      </div>
-    </dl>
-
-    <% if show_chart? %>
-      <div class="w-full h-52 privacy-sensitive"
-           data-controller="time-series-chart"
-           data-time-series-chart-series-value="<%= chart_series.to_json %>"></div>
-    <% end %>
   <% else %>
     <p class="text-sm text-secondary"><%= t("retirement_plans.summary.no_expenses") %></p>
+  <% end %>
+
+  <dl class="text-sm">
+    <div>
+      <dt class="text-xs text-secondary"><%= t("retirement_plans.summary.savings_rate") %></dt>
+      <dd class="text-primary tabular-nums">
+        <%= savings_rate %>
+        <span class="text-xs text-subdued privacy-sensitive" data-savings-income><%= t("retirement_plans.summary.of_income", income: money(projection.annual_income)) %></span>
+        <% if savings_rate_derived? %>
+          <span class="text-xs text-subdued"><%= t("retirement_plans.summary.derived") %></span>
+        <% end %>
+      </dd>
+    </div>
+  </dl>
+
+  <% if projection.no_tracked_income? %>
+    <%= render DS::Alert.new(variant: :warning, message: t("retirement_plans.summary.no_tracked_income")) %>
+  <% elsif projection.spending_uses_all_income? %>
+    <%= render DS::Alert.new(variant: :warning, message: t("retirement_plans.summary.savings_rate_zero")) %>
   <% end %>
 
   <% if unconverted_count.positive? %>

@@ -148,7 +148,14 @@ jobs:
 
     steps:
       - name: Install packages
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y curl libvips postgresql-client libpq-dev
+        timeout-minutes: 5
+        # The runner image's unused Microsoft source intermittently answers 403
+        # and fails the whole step; remove it before updating.
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install --no-install-recommends -y curl libvips postgresql-client libpq-dev
 
       - name: Checkout code
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -268,7 +275,14 @@ jobs:
 
     steps:
       - name: Install packages
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y curl libvips postgresql-client libpq-dev
+        timeout-minutes: 5
+        # The runner image's unused Microsoft source intermittently answers 403
+        # and fails the whole step; remove it before updating.
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install --no-install-recommends -y curl libvips postgresql-client libpq-dev
 
       - name: Checkout code
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -329,17 +343,19 @@ jobs:
 
     steps:
       - name: Install packages
-        # Do NOT install google-chrome-stable here: ubuntu-latest already ships
-        # Chrome and a matching chromedriver (e.g. 152.0.7977.82 for both).
-        # Installing the .deb upgrades the browser to whatever Google's repo
-        # serves (154 at the time of writing) while /usr/bin/chromedriver stays
-        # at the image's version; Selenium Manager finds that driver on PATH,
-        # uses it, and every system test dies with SessionNotCreatedError
-        # ("This version of ChromeDriver only supports Chrome version 152") —
-        # a version skew that drifts on its own with every Google release.
-        # The image's paired Chrome + driver is what the suite runs against.
-        # See issue #215.
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y curl libvips postgresql-client libpq-dev
+        timeout-minutes: 5
+        run: |
+          # The runner image's unused Microsoft source intermittently answers 403
+          # and fails the whole step; remove it before updating.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install --no-install-recommends -y \
+            google-chrome-stable curl libvips postgresql-client libpq-dev
+          # The runner image ships a chromedriver that lags google-chrome-stable.
+          # Drop it so Selenium Manager resolves a driver matching the Chrome we
+          # just installed, instead of the stale one in PATH.
+          sudo rm -f /usr/bin/chromedriver
 
       - name: Checkout code
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1

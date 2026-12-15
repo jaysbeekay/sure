@@ -7,7 +7,6 @@
   <%= render RetirementPlans::SummaryComponent.new(
     projection: retirement[:projection],
     currency: statement.family.currency,
-    unconverted_count: retirement[:unconverted_count],
-    show_chart: true
+    unconverted_count: retirement[:unconverted_count]
   ) %>
 </div>

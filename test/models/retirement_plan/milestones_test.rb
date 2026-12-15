@@ -1,11 +1,12 @@
 require "test_helper"
 
-# The milestones on the way to financial independence (#127, 8.4a).
+# The milestones on the way to financial independence.
 class RetirementPlan::MilestonesTest < ActiveSupport::TestCase
-  AS_OF = Date.new(2026, 3, 15)
+  # 1 January, so 2026 counts as a whole year in the figures below.
+  AS_OF = Date.new(2026, 1, 1)
 
   # FI number 300,000; 100,000 today; 10,000 a year saved at 5%; retiring in
-  # 2046. Every figure below is hand-computed in the 8.4 triage plan.
+  # 2046. Every figure below is hand-computed.
   # `path_retirement_year` retires the simulation's path in a different year
   # from the plan's, as a FIRE path drawn to its solved year does.
   def milestones(inflation_rate: 0, fi_number: 300_000, retirement_year: 2046, path_retirement_year: nil, **overrides)
@@ -20,7 +21,7 @@ class RetirementPlan::MilestonesTest < ActiveSupport::TestCase
       rows: simulation.rows, current_assets: inputs[:current_assets], fi_number: fi_number,
       expected_annual_return: inputs[:expected_annual_return], inflation_rate: inputs[:inflation_rate],
       retirement_year: retirement_year, path_retirement_year: simulation.retirement_year,
-      first_year: AS_OF.year, birth_year: inputs[:birth_year]
+      first_year: inputs[:as_of].year, first_year_fraction: simulation.first_year_fraction, birth_year: inputs[:birth_year]
     )
   end
 
@@ -65,6 +66,27 @@ class RetirementPlan::MilestonesTest < ActiveSupport::TestCase
     assert_equal 2038, find(list, "coast").year
   end
 
+  # From 31 December, today's 115,000 has one day of 2026 and 2027 to 2045
+  # to grow, about 19 years, not 20: 300,000 / 1.05^19.003 is 118,705, so
+  # it has not coasted yet. Counting 2026 as a whole year would set the bar
+  # at 300,000 / 1.05^20 = 113,067 and call it reached.
+  test "Coast FI already reached counts only the part of this year left" do
+    m = find(milestones(as_of: Date.new(2026, 12, 31), current_assets: 115_000).all, "coast")
+
+    assert_not m.reached_already
+  end
+
+  # From 1 January the whole of 2026 is left, so today's assets have 20
+  # years to grow: the bar is 300,000 / 1.05^20 = 113,066.84, not
+  # 300,000 / 1.05^19 = 118,720.19. 113,100 is above it and 113,000 below.
+  test "Coast FI already reached from 1 January counts the whole of this year" do
+    above = find(milestones(current_assets: 113_100).all, "coast")
+    below = find(milestones(current_assets: 113_000).all, "coast")
+
+    assert above.reached_already
+    assert_not below.reached_already
+  end
+
   test "Coast FI counts only the saving years, so a portfolio that only grows past the target after retiring never coasted" do
     # Retiring in 2030, the saving years end at 164,651.88 against a target of
     # 300,000 for 2029; the portfolio passes 300,000 only in the 2040s.
@@ -75,11 +97,11 @@ class RetirementPlan::MilestonesTest < ActiveSupport::TestCase
 
   # The path retires in 2027, the plan in 2046. 2026 is the only saving year
   # and ends at 115,000, short of 300,000 / 1.05^19 = 118,720.19. Retired, a
-  # 20,000 pension with no spending is reinvested, so 2027 ends at 140,750,
+  # 20,000 pension from 2027 with no spending is reinvested, so 2027 ends at 140,750,
   # past 300,000 / 1.05^18 = 124,656.20, but nobody coasts in a year they are
   # already retired in. The target still runs to the plan's 2046.
   test "Coast FI stops at the path's retirement when the path retires before the plan does" do
-    m = find(milestones(path_retirement_year: 2027, streams: [ RetirementPlan::Simulation::Stream.new(kind: "income", annual_amount: 20_000) ]).all, "coast")
+    m = find(milestones(path_retirement_year: 2027, streams: [ RetirementPlan::Simulation::Stream.new(kind: "income", annual_amount: 20_000, start_year: 2027) ]).all, "coast")
 
     assert_equal [ nil, false ], [ m.year, m.reached_already ]
   end
@@ -93,7 +115,7 @@ class RetirementPlan::MilestonesTest < ActiveSupport::TestCase
 
   # A traditional plan can keep a retirement date that has passed. There is no
   # saving year left to coast on, so there is no Coast FI to show, even with
-  # assets above the FI number (CodeRabbit on #255).
+  # assets above the FI number.
   test "a retirement year already past has no Coast FI" do
     list = milestones(retirement_year: 2025, current_assets: 400_000).all
 
@@ -101,8 +123,28 @@ class RetirementPlan::MilestonesTest < ActiveSupport::TestCase
     assert_equal %w[fi_25 fi_50 fi_75 fi_100], list.map(&:key)
   end
 
+  # Retiring this year, the target is the FI number itself (no years left to
+  # grow) and there are no saving years left: 400,000 against 300,000 is
+  # reached already; 100,000 is not, and has no year to reach it in. Nor is
+  # 290,000: it would pass with a year's growth to come (300,000 / 1.05 =
+  # 285,714), but retirement has already begun.
   test "a retirement year that is this year still has Coast FI" do
-    assert find(milestones(retirement_year: 2026, current_assets: 400_000).all, "coast")
+    reached = find(milestones(retirement_year: 2026, current_assets: 400_000).all, "coast")
+    short = find(milestones(retirement_year: 2026, current_assets: 100_000).all, "coast")
+    no_growth_left = find(milestones(retirement_year: 2026, current_assets: 290_000).all, "coast")
+
+    assert_equal [ true, nil ], [ reached&.reached_already, reached&.year ]
+    assert_equal [ false, nil ], [ short&.reached_already, short&.year ]
+    assert_not no_growth_left.reached_already
+  end
+
+  test "milestones need a birth year to give an age" do
+    assert_raises(ArgumentError) do
+      RetirementPlan::Milestones.new(
+        rows: [], current_assets: 100_000, fi_number: 300_000, expected_annual_return: BigDecimal("0.05"),
+        inflation_rate: 0, retirement_year: 2046, first_year: 2026, birth_year: nil
+      )
+    end
   end
 
   test "a portfolio that could already coast is reached, with no year" do
@@ -123,9 +165,23 @@ class RetirementPlan::MilestonesTest < ActiveSupport::TestCase
     assert_empty milestones(fi_number: nil).all
   end
 
-  test "nothing in the milestones engine reads the clock, the database or the current request" do
-    source = Rails.root.join("app/models/retirement_plan/milestones.rb").read
+  # The first year is an argument: two runs on different days, with no query
+  # and no request, must give the same milestones. The second day is after
+  # the 2046 retirement, where a clock read would drop Coast FI.
+  test "the milestones read neither the clock, the database nor the current request" do
+    Current.expects(:user).never
+    Current.expects(:family).never
 
-    assert_no_match(/Date\.(current|today)|Time\.(current|now|zone)|Current\.|ActiveRecord|\.where\(|\.find/, source)
+    runs = [ Date.new(2026, 3, 1), Date.new(2048, 9, 30) ].map do |today|
+      travel_to(today) do
+        figures = nil
+        assert_queries_count(0) do
+          figures = [ milestones.all, milestones(current_assets: 200_000).all, milestones(inflation_rate: BigDecimal("0.02")).all ]
+        end
+        figures
+      end
+    end
+
+    assert_equal runs.first, runs.last
   end
 end

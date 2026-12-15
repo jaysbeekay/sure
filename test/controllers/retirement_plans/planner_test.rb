@@ -1,26 +1,13 @@
 require "test_helper"
 
-# The full planner page and its streams (#127, 8.2).
+# The year-by-year planner and its milestones on the planner page.
 class RetirementPlans::PlannerTest < ActionDispatch::IntegrationTest
-  include EntriesTestHelper
-
   setup do
     @user = users(:family_admin)
-    @other = users(:family_member)
     @user.update!(preferences: (@user.preferences || {}).merge("preview_features_enabled" => true))
-    RetirementPlan.where(user: [ @user, @other ]).delete_all
+    RetirementPlan.where(user: @user).delete_all
     sign_in @user
     ensure_tailwind_build
-  end
-
-  test "a user without preview access is turned away from the planner and its streams" do
-    @user.update!(preferences: @user.preferences.merge("preview_features_enabled" => false))
-
-    get retirement_plan_url
-    assert_redirected_to root_path
-
-    post retirement_plan_streams_url, params: { retirement_plan_stream: { kind: "expense", name: "x", annual_amount: 1 } }
-    assert_redirected_to root_path
   end
 
   test "without a birth year the planner asks for one instead of showing a table" do
@@ -33,147 +20,195 @@ class RetirementPlans::PlannerTest < ActionDispatch::IntegrationTest
     assert_select "#retirement-planner-table", count: 0
   end
 
+  test "a traditional plan without a retirement date asks for one" do
+    RetirementPlan.create!(user: @user, birth_year: 1980)
+
+    get retirement_plan_url
+
+    assert_select "[data-planner-needs='retirement_date']"
+  end
+
+  test "a retirement after the end age leaves no years to plan, and the page says so" do
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 60, retirement_date: Date.new(2045, 1, 1))
+    plan.streams.create!(kind: "expense", name: "Living", annual_amount: 10_000, source: "manual")
+
+    get retirement_plan_url
+
+    assert_response :success
+    assert_select "[data-planner-needs='years']"
+    assert_select "#retirement-plan-monte-carlo-frame", count: 0
+  end
+
+  # With nothing to spend in retirement every year would last, so the page
+  # asks for spending, with the way to add it, rather than show an answer.
+  test "a plan with no retirement spending asks for it, with a link to add a stream" do
+    IncomeStatement.any_instance.stubs(:median_expense).returns(BigDecimal("0"))
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
+
+    %w[traditional fire].each do |mode|
+      plan.update!(mode: mode)
+      get retirement_plan_url
+
+      assert_select "[data-planner-needs='retirement_spending'] a[href='#{new_retirement_plan_stream_path}']", { count: 1 }, mode
+      assert_select "[data-planner-needs='retirement_spending'] a[href='#{edit_retirement_plan_path}']", { count: 0 }, mode
+      assert_select "[data-planner-outcome]", { count: 0 }, mode
+      assert_select "#retirement-planner-table", { count: 0 }, mode
+    end
+
+    plan.update!(mode: "traditional")
+    plan.streams.create!(kind: "expense", name: "Rent", annual_amount: 10_000, end_year: 2030, source: "manual")
+    get retirement_plan_url
+    assert_select "[data-planner-needs='retirement_spending']", { count: 1 }, "spending that stops before retiring in 2045"
+
+    plan.streams.create!(kind: "expense", name: "Living", annual_amount: 10_000, source: "manual")
+    get retirement_plan_url
+    assert_select "[data-planner-needs]", count: 0
+  end
+
+  # Settings that leave no years to plan are the first thing to fix, so they
+  # are what the page asks about, with or without spending.
+  test "a plan with no years to plan asks about the years before the spending" do
+    RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 60, retirement_date: Date.new(2045, 1, 1))
+
+    get retirement_plan_url
+
+    assert_select "[data-planner-needs='years']"
+    assert_select "[data-planner-needs='retirement_spending']", count: 0
+  end
+
+  # Spending left out for want of an exchange rate is there, just not yet
+  # counted: the page says it waits on the rate, beside the warning, rather
+  # than ask the user to add spending they already have.
+  test "spending with no exchange rate waits for the rate rather than asking for spending" do
+    ExchangeRate.stubs(:provider).returns(nil)
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
+    plan.streams.create!(kind: "expense", name: "Rent abroad", annual_amount: 10_000, currency: "EUR", source: "manual")
+
+    get retirement_plan_url
+
+    assert_select "[data-planner-needs='spending_unconverted']"
+    assert_select "[data-planner-needs='retirement_spending']", count: 0
+    assert_select "[data-unconverted='streams']"
+  end
+
+  # Only spending that would count from the retirement year on waits for a
+  # rate. Income, or an expense that stops before retirement, is not spending
+  # to fund, so the page still asks for some, beside the rate warning.
+  test "income or spending before retirement with no exchange rate still asks for retirement spending" do
+    ExchangeRate.stubs(:provider).returns(nil)
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
+    plan.streams.create!(kind: "income", name: "Pension abroad", annual_amount: 10_000, currency: "EUR", source: "manual")
+    plan.streams.create!(kind: "expense", name: "Rent abroad", annual_amount: 10_000, end_year: 2044, currency: "EUR", source: "manual")
+
+    get retirement_plan_url
+
+    assert_select "[data-planner-needs='retirement_spending']"
+    assert_select "[data-planner-needs='spending_unconverted']", count: 0
+    assert_select "[data-unconverted='streams']"
+  end
+
+  # A retirement date already past means retired now, as the plan runs from
+  # this year: spending that stopped before this year leaves nothing to fund.
+  test "a retirement date in the past asks for spending from this year on" do
+    plan = RetirementPlan.create!(user: @user, birth_year: 1960, end_age: 90, retirement_date: Date.new(2020, 1, 1))
+    plan.streams.create!(kind: "expense", name: "Rent", annual_amount: 10_000, end_year: Date.current.year - 1, source: "manual")
+
+    get retirement_plan_url
+
+    assert_select "[data-planner-needs='retirement_spending']"
+  end
+
   test "a traditional plan shows a row for every year to the end age, and whether the money lasts" do
-    RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
+    plan.streams.create!(kind: "expense", name: "Living", annual_amount: 10_000, source: "manual")
 
     get retirement_plan_url
 
     assert_select "#retirement-planner-table tbody tr", count: 2070 - Date.current.year + 1
+    assert_select "#retirement-planner-table tbody tr[data-year='2044']:not([data-retired])"
     assert_select "#retirement-planner-table tbody tr[data-year='2045'][data-retired]"
     assert_select "[data-planner-outcome]"
-    # The multi-line chart draws no tooltip, so the legend is what tells the
-    # nominal line from the one in today's money.
-    assert_select "[data-planner-chart-line]", count: 2
+    assert_select "[data-planner-chart][data-controller='time-series-chart']"
   end
 
+  test "the planner chart has an id, which the chart's tooltip selects it by" do
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
+    plan.streams.create!(kind: "expense", name: "Living", annual_amount: 10_000, source: "manual")
+
+    get retirement_plan_url
+
+    assert_select "[data-planner-chart]", count: 1
+    assert_select "#retirement-planner-chart[data-planner-chart]", count: 1
+  end
+
+  test "the year the money runs out is the row that is flagged" do
+    IncomeStatement.any_instance.stubs(:median_expense).returns(BigDecimal("0"))
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
+    plan.streams.create!(kind: "expense", name: "Living", annual_amount: 50_000, source: "manual")
+    depletion = plan.simulation(as_of: Date.current).depletion_year
+    assert depletion, "the fixture must run out of money"
+
+    get retirement_plan_url
+
+    assert_select "[data-planner-outcome='runs-out']"
+    assert_select "#retirement-planner-table tbody tr.bg-warning\\/10", count: 1
+    assert_select "#retirement-planner-table tbody tr.bg-warning\\/10[data-year='#{depletion}']"
+  end
+
+  # 1,000,000 covers 10,000 a year to the end age many times over, so the
+  # plan can retire this year.
   test "a FIRE plan shows the earliest year on expected returns" do
     IncomeStatement.any_instance.stubs(:median_expense).returns(BigDecimal("0"))
-    RetirementPlan.create!(user: @user, birth_year: 1980, mode: "fire")
+    RetirementPlan.any_instance.stubs(:funding_total).returns(BigDecimal("1000000"))
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, mode: "fire")
+    plan.streams.create!(kind: "expense", name: "Living", annual_amount: 10_000, source: "manual")
 
     get retirement_plan_url
 
     assert_select "[data-planner-outcome='fire'][data-retirement-year='#{Date.current.year}']"
   end
 
-  # With no years to plan there is nothing to project: no table, no outcome
-  # and no Monte Carlo run, rather than a negative retirement age or a plan
-  # that "lasts" without withdrawing anything.
-  test "a plan with no years to plan, or retiring after its end age, shows nothing to project" do
-    plan = RetirementPlan.create!(user: @user, birth_year: Date.current.year + 1, mode: "fire")
-    RetirementPlan.any_instance.expects(:enqueue_monte_carlo).never
+  test "a FIRE plan that never lasts says so, and shows no table" do
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, mode: "fire")
+    plan.streams.create!(kind: "expense", name: "Living", annual_amount: 10_000_000, source: "manual")
 
     get retirement_plan_url
-    assert_response :success
-    assert_select "[data-planner-needs='horizon']"
-    assert_select "[data-planner-outcome]", count: 0
-    assert_select "#retirement-planner-table", count: 0
 
-    plan.update!(mode: "traditional", birth_year: 1980, end_age: 85, retirement_date: Date.new(2066, 1, 1))
+    # The solver tries no year after the last one with spending, so that is
+    # the start the depletion age is measured from.
+    assert_select "[data-planner-outcome='fire-unreachable']", text: /in the last year with spending to fund/
+    assert_select "#retirement-planner-table", count: 0
+  end
+
+  test "amounts left out for want of an exchange rate are warned about, and only then" do
+    ExchangeRate.stubs(:provider).returns(nil)
+    plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2045, 1, 1))
 
     get retirement_plan_url
-    assert_response :success
-    assert_select "[data-planner-needs='horizon']"
-    assert_select "#retirement-planner-table", count: 0
+    assert_select "[data-unconverted]", count: 0
+
+    plan.streams.create!(kind: "expense", name: "Rent abroad", annual_amount: 1_000, currency: "EUR", source: "manual")
+    account = @user.family.accounts.create!(owner: @user, accountable: Depository.new, name: "Euro savings", currency: "EUR", balance: 5_000)
+    Balance.create!(account: account, date: Date.current, balance: 5_000, currency: "EUR")
+
+    get retirement_plan_url
+    assert_select "[data-unconverted='streams']", text: /#{Regexp.escape(I18n.t("retirement_plans.show.unconverted_streams", count: 1))}/
+    assert_select "[data-unconverted='accounts']", text: /#{Regexp.escape(I18n.t("retirement_plans.show.unconverted_accounts", count: 1))}/
   end
 
   test "opening the planner seeds nothing and writes nothing" do
     RetirementPlan.create!(user: @user, birth_year: 1980, retirement_date: Date.new(2045, 1, 1))
 
-    assert_no_difference [ "RetirementPlan::Stream.count" ] do
+    assert_no_difference [ "RetirementPlan.count", "RetirementPlan::Stream.count" ] do
       get retirement_plan_url
     end
     assert_nil RetirementPlan.find_by!(user: @user).streams_seeded_on
   end
 
-  test "saving the planner settings stores them in their units and seeds the streams once" do
-    account = @user.family.accounts.create!(owner: @user, accountable: Depository.new, name: "Seed checking", currency: "USD", balance: 1)
-    create_transaction(account: account, date: Date.current.beginning_of_month - 1.month, amount: 2_000)
-
-    patch retirement_plan_url, params: { retirement_plan: {
-      birth_year: "1980", end_age: "85", inflation_rate_percent: "2.5", mode: "fire"
-    } }
-    plan = RetirementPlan.find_by!(user: @user)
-
-    assert_equal [ 1980, 85, BigDecimal("0.025"), "fire" ], [ plan.birth_year, plan.end_age, plan.inflation_rate, plan.mode ]
-    assert plan.streams.exists?(source: "seeded_living_costs")
-    assert_no_difference "RetirementPlan::Stream.count" do
-      patch retirement_plan_url, params: { retirement_plan: { end_age: "86" } }
+  test "opening the planner without a saved plan creates none" do
+    assert_no_difference "RetirementPlan.count" do
+      get retirement_plan_url
     end
-  end
-
-  # The settings and the first seeding commit together (CodeRabbit on #251), so
-  # a failure part-way leaves no plan whose streams were never seeded.
-  test "a failure while seeding leaves the settings unsaved too" do
-    RetirementPlan.create!(user: @user, end_age: 90)
-    RetirementPlan.any_instance.stubs(:seed_living_costs).raises(RuntimeError, "seeding failed")
-
-    assert_raises(RuntimeError) do
-      patch retirement_plan_url, params: { retirement_plan: { birth_year: "1980", end_age: "85" } }
-    end
-
-    plan = RetirementPlan.find_by!(user: @user)
-    assert_equal [ nil, 90, nil ], [ plan.birth_year, plan.end_age, plan.streams_seeded_on ]
-  end
-
-  test "an end age outside 50 to 120 is refused" do
-    patch retirement_plan_url, params: { retirement_plan: { end_age: "30" } }
-
-    assert_response :unprocessable_entity
-  end
-
-  # A plan already seeded skips seeding, so only the rollback stands between an
-  # invalid change and a redirect.
-  test "an invalid change to a seeded plan is refused and not saved" do
-    RetirementPlan.create!(user: @user, end_age: 90, streams_seeded_on: Date.current)
-
-    patch retirement_plan_url, params: { retirement_plan: { end_age: "30", birth_year: "1980" } }
-
-    assert_response :unprocessable_entity
-    assert_equal [ 90, nil ], RetirementPlan.find_by!(user: @user).then { |p| [ p.end_age, p.birth_year ] }
-  end
-
-  test "a stream is added to the signed-in user's own plan" do
-    assert_difference "RetirementPlan::Stream.count", 1 do
-      post retirement_plan_streams_url, params: { retirement_plan_stream: {
-        kind: "income", name: "State pension", annual_amount: "11000", start_year: "2047", indexed: "1"
-      } }
-    end
-
-    stream = RetirementPlan.find_by!(user: @user).streams.sole
-    assert_equal [ "income", BigDecimal("11000"), 2047, "manual" ], [ stream.kind, stream.annual_amount, stream.start_year, stream.source ]
-  end
-
-  # A user with no saved plan yet: the plan the stream would belong to is not
-  # created either (CodeRabbit on #251).
-  test "an invalid stream is refused and nothing is written" do
-    assert_not RetirementPlan.exists?(user: @user), "the user must start without a plan"
-
-    assert_no_difference [ "RetirementPlan::Stream.count", "RetirementPlan.count" ] do
-      post retirement_plan_streams_url, params: { retirement_plan_stream: { kind: "expense", name: "", annual_amount: "0" } }
-    end
-
-    assert_response :unprocessable_entity
-  end
-
-  test "another user's stream cannot be changed or deleted" do
-    others = RetirementPlan.create!(user: @other).streams.create!(kind: "expense", name: "Theirs", annual_amount: 5)
-
-    patch retirement_plan_stream_url(others), params: { retirement_plan_stream: { annual_amount: "1" } }
-    assert_response :not_found
-    delete retirement_plan_stream_url(others)
-    assert_response :not_found
-
-    assert_equal BigDecimal("5"), others.reload.annual_amount
-  end
-
-  test "a user's own stream can be changed and deleted" do
-    stream = RetirementPlan.create!(user: @user).streams.create!(kind: "expense", name: "Mine", annual_amount: 5)
-
-    patch retirement_plan_stream_url(stream), params: { retirement_plan_stream: { annual_amount: "7" } }
-    assert_equal BigDecimal("7"), stream.reload.annual_amount
-
-    assert_difference "RetirementPlan::Stream.count", -1 do
-      delete retirement_plan_stream_url(stream)
-    end
+    assert_response :success
   end
 end

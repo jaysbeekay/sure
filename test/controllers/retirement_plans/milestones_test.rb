@@ -1,6 +1,6 @@
 require "test_helper"
 
-# The milestones on the planner page (#127, 8.4a).
+# The milestones on the planner page.
 class RetirementPlans::MilestonesTest < ActionDispatch::IntegrationTest
   setup do
     @user = users(:family_admin)
@@ -9,14 +9,14 @@ class RetirementPlans::MilestonesTest < ActionDispatch::IntegrationTest
     sign_in @user
     ensure_tailwind_build
     # 1,000 a month of spending (an FI number of 300,000 at 4%) and 5,000 of
-    # income, so the plan saves and passes its milestones inside the table.
+    # income, with 100,000 in the plan: 25% is already passed and the others
+    # lie ahead, so both states render.
     IncomeStatement.any_instance.stubs(:median_expense).returns(BigDecimal("1000"))
     IncomeStatement.any_instance.stubs(:median_income).returns(BigDecimal("5000"))
-    # 100,000 in the plan: 25% of 300,000 is already passed, and the others
-    # lie ahead, so both states render.
     RetirementPlan.any_instance.stubs(:funding_total).returns(BigDecimal("100000"))
     @plan = RetirementPlan.create!(user: @user, birth_year: 1980, end_age: 90, retirement_date: Date.new(2046, 1, 1),
                                    safe_withdrawal_rate: BigDecimal("0.04"), savings_rate: BigDecimal("0.5"))
+    @plan.streams.create!(kind: "expense", name: "Living", annual_amount: 12_000, start_year: 2046, source: "manual")
   end
 
   def expected
@@ -26,6 +26,9 @@ class RetirementPlans::MilestonesTest < ActionDispatch::IntegrationTest
   test "each milestone is listed with the year the plan reaches it, or as reached" do
     get retirement_plan_url
 
+    assert_equal %w[fi_25 fi_50 fi_75 fi_100 coast], expected.keys, "the fixture must produce all five"
+    assert expected.values.any?(&:reached_already), "the fixture must include a milestone already reached"
+    assert expected.values.any?(&:year), "the fixture must include a dated milestone"
     expected.each do |key, m|
       if m.reached_already
         assert_select "[data-milestone='#{key}'][data-milestone-reached]"
@@ -33,16 +36,13 @@ class RetirementPlans::MilestonesTest < ActionDispatch::IntegrationTest
         assert_select "[data-milestone='#{key}'][data-milestone-year='#{m.year}']"
       end
     end
-    assert_equal %w[fi_25 fi_50 fi_75 fi_100 coast], expected.keys, "the fixture must produce all five"
-    assert expected.values.any?(&:reached_already), "the fixture must include a milestone already reached"
-    assert expected.values.any?(&:year), "the fixture must include a dated milestone"
   end
 
   test "the table flags the row of each milestone reached within the plan" do
     get retirement_plan_url
 
     dated = expected.values.select(&:year)
-    assert_not_empty dated, "a plan with no dated milestone would make this vacuous"
+    assert_not_empty dated
     dated.each do |m|
       assert_select "#retirement-planner-table tr[data-year='#{m.year}'] [data-row-milestone='#{m.key}']"
     end

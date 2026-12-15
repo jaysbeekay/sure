@@ -1,7 +1,7 @@
-class AddFullPlannerToRetirementPlans < ActiveRecord::Migration[8.1]
+class AddPlannerToRetirementPlans < ActiveRecord::Migration[8.1]
   def change
-    # The full planner tier (#127, 8.2). Every new column has a default or
-    # allows null, so a plan saved by 8.1's form keeps saving.
+    # The year-by-year planner. Every new column has a default or allows null,
+    # so a plan saved with only the simple settings keeps saving.
     change_table :retirement_plans, bulk: true do |t|
       # A year, not a date of birth: the engine works in whole years, and a
       # year is all an age to plan to needs.
@@ -35,12 +35,19 @@ class AddFullPlannerToRetirementPlans < ActiveRecord::Migration[8.1]
       t.string :kind, null: false
       t.string :name, null: false
       t.decimal :annual_amount, precision: 19, scale: 4, null: false
+      # The currency the amount was entered in: the family's at the time.
+      t.string :currency, null: false
       # Calendar years, inclusive. A blank start runs from today; a blank end
       # runs to the plan's end age.
       t.integer :start_year
       t.integer :end_year
-      # Grows with the plan's inflation rate from today when true.
+      # Grows with the plan's inflation rate from valued_on when true.
       t.boolean :indexed, null: false, default: true
+      # The date whose money the amount is in: the day it was entered or
+      # last changed. Without it a plan reopened a year later would read last
+      # year's amount as this year's, a year of inflation lost; a year alone
+      # would gain a year's inflation between 31 December and 1 January.
+      t.date :valued_on, null: false
       t.string :source, null: false, default: "manual"
       # The loan a seeded repayment stream came from. Nullified, not
       # cascaded, when the account goes: the user may have edited the stream.
@@ -59,7 +66,8 @@ class AddFullPlannerToRetirementPlans < ActiveRecord::Migration[8.1]
       name: "chk_retirement_plan_streams_years"
 
     # The accounts that fund the plan, when the user picks them. None linked
-    # means 8.1's default scope.
+    # means the default set: the cash, investment and crypto accounts the
+    # user counts in their finances.
     create_table :retirement_plan_accounts, id: :uuid do |t|
       t.references :retirement_plan, null: false, type: :uuid, foreign_key: { on_delete: :cascade }
       t.references :account, null: false, type: :uuid, foreign_key: { on_delete: :cascade }

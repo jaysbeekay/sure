@@ -7,18 +7,17 @@ module ProviderTestHelper
     )
   end
 
-  # A provider mock that DECLARES it can answer for constituents and for
-  # classification.
+  # A provider mock that DECLARES it can answer for classification and for a
+  # fund's constituents.
   #
-  # Since #212 both fetches are gated on the provider's own declaration, so a
-  # bare `mock("provider")` is an INCAPABLE provider: it is never asked, and a
-  # test expecting a fetch fails. That is the right default -- nine of the ten
-  # real providers supply neither -- but it means a test that wants the fetch to
-  # happen has to say so, which is what this is for.
+  # Both gates call the provider's own declaration, and a bare
+  # `mock("provider")` has no stub for it, so a test that reaches a gate with
+  # one fails on an unexpected invocation. Most real providers answer false,
+  # so a test has to say which side it means, which is what this is for.
   #
-  # Pass `constituents:` or `classification:` false to build the incapable side
+  # Pass `classification:` or `constituents:` false to build the incapable side
   # of a boundary deliberately.
-  def capable_provider(name = "provider", constituents: true, classification: true)
+  def capable_provider(name = "provider", classification: true, constituents: true)
     provider = mock(name)
     provider.stubs(:supplies_constituents?).returns(constituents)
     provider.stubs(:supplies_classification?).returns(classification)

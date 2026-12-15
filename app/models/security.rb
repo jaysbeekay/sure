@@ -23,6 +23,30 @@ class Security < ApplicationRecord
 
   KINDS = %w[standard cash].freeze
 
+  # Known securities provider keys — derived from the registry so adding a new
+  # provider to Registry#available_providers automatically allows it here.
+  # Evaluated at runtime (not boot) so runtime-enabled providers are accepted.
+  def self.valid_price_providers
+    Provider::Registry.for_concept(:securities).provider_keys.map(&:to_s)
+  end
+
+  # Builds the Brandfetch crypto URL for a base asset (e.g. "BTC"). Returns
+  # nil when Brandfetch isn't configured.
+  # The symbol goes into a URL path segment, and it comes from provider data —
+  # an on-chain token can be called anything its deployer chose. A slash, a
+  # question mark or a hash would not merely break the link: they would point
+  # the path elsewhere on the CDN, or push the client id into a fragment where
+  # Brandfetch never sees it. Guarded here rather than at each call site, since
+  # six of them reach this method from four different providers.
+  SAFE_CRYPTO_SYMBOL = /\A[A-Za-z0-9][A-Za-z0-9.\-]{0,31}\z/
+
+  def self.brandfetch_crypto_url(base_asset)
+    return nil if base_asset.blank?
+    return nil unless base_asset.to_s.match?(SAFE_CRYPTO_SYMBOL)
+
+    Setting.brand_fetch_icon_url(base_asset, namespace: "crypto")
+  end
+
   # Classification taxonomy: the six-class / twelve-sub-class scheme other
   # portfolio trackers use, so an import maps onto it without a translation
   # table. The database enforces the same sets (chk_securities_asset_class,
@@ -30,8 +54,9 @@ class Security < ApplicationRecord
   # adding a value means changing both, deliberately.
   #
   # `apply_classification_defaults` fills the two kinds a provider cannot
-  # answer (cash, crypto) and the region; everything else stays unclassified
-  # (NULL) until a provider, the user or an approved proposal answers it.
+  # answer (cash, crypto) and `apply_default_region` fills the region;
+  # everything else stays unclassified (NULL) until a provider, the user or an
+  # approved proposal answers it.
   #
   # The migration repeats these lists rather than reading them from here, so
   # that it produces the same schema whenever it runs. Changing a list is
@@ -76,6 +101,9 @@ class Security < ApplicationRecord
   # than quietly creating a sixth region that an allocation chart would show
   # as its own slice.
   REGIONS = YAML.safe_load_file(Rails.root.join("config", "regions.yml")).freeze
+  # Where `country_code` came from. NULL is a country from a writer that does
+  # not say, trusted as the listing country.
+  COUNTRY_SOURCES = %w[user_hint provider].freeze
 
   # Snake_case keys, like ASSET_CLASSES and ASSET_SUB_CLASSES, so the label a
   # user sees is a translation rather than the stored value.
@@ -83,34 +111,14 @@ class Security < ApplicationRecord
     north_america europe asia_pacific latin_america middle_east_africa
   ].freeze
 
-  # Known securities provider keys — derived from the registry so adding a new
-  # provider to Registry#available_providers automatically allows it here.
-  # Evaluated at runtime (not boot) so runtime-enabled providers are accepted.
-  def self.valid_price_providers
-    Provider::Registry.for_concept(:securities).provider_keys.map(&:to_s)
-  end
-
-  # Builds the Brandfetch crypto URL for a base asset (e.g. "BTC"). Returns
-  # nil when Brandfetch isn't configured.
-  # The symbol goes into a URL path segment, and it comes from provider data —
-  # an on-chain token can be called anything its deployer chose. A slash, a
-  # question mark or a hash would not merely break the link: they would point
-  # the path elsewhere on the CDN, or push the client id into a fragment where
-  # Brandfetch never sees it. Guarded here rather than at each call site, since
-  # six of them reach this method from four different providers.
-  SAFE_CRYPTO_SYMBOL = /\A[A-Za-z0-9][A-Za-z0-9.\-]{0,31}\z/
-
-  def self.brandfetch_crypto_url(base_asset)
-    return nil if base_asset.blank?
-    return nil unless base_asset.to_s.match?(SAFE_CRYPTO_SYMBOL)
-
-    Setting.brand_fetch_icon_url(base_asset, namespace: "crypto")
-  end
-
   before_validation :upcase_symbols
   # Declared after :upcase_symbols deliberately -- `crypto?` compares against a
   # canonical MIC, and that callback is what canonicalises it.
   before_validation :apply_classification_defaults
+  # Before the region is derived: a country changed by a writer that named no
+  # source is no longer the hint the row recorded.
+  before_save :clear_unsourced_country_source, if: -> { country_code_changed? && !country_source_changed? }
+  before_save :apply_default_region, unless: :classification_locked?
   before_save :generate_logo_url_from_brandfetch, if: :should_generate_logo?
   before_save :reset_first_provider_price_on_if_provider_changed
 
@@ -125,8 +133,10 @@ class Security < ApplicationRecord
   # and would delete other families' taggings or attach a tag the family does
   # not own.
   has_many :taggings, as: :taggable, dependent: :destroy
-  has_many :constituents, class_name: "Security::Constituent", dependent: :destroy
-  has_many :classification_proposals, class_name: "Security::ClassificationProposal", dependent: :destroy
+  # One DELETE: a world fund lists thousands of rows, and Security::Constituent
+  # has no callbacks for a per-row destroy to run.
+  has_many :constituents, class_name: "Security::Constituent", dependent: :delete_all
+  has_many :classification_proposals, class_name: "Security::ClassificationProposal", dependent: :delete_all
 
   validates :ticker, presence: true
   validates :ticker, uniqueness: { scope: :exchange_operating_mic, case_sensitive: false }
@@ -137,7 +147,9 @@ class Security < ApplicationRecord
   validates :classification_source, inclusion: { in: CLASSIFICATION_SOURCES }, allow_nil: true
   # `region` has no check constraint, so this is the only thing keeping it a
   # vocabulary rather than free text. Nil is allowed: a country the config does
-  # not name leaves the region unanswered rather than guessed.
+  # not name leaves the region unanswered rather than guessed. A blank is no
+  # answer either, so it becomes nil before validation and the country fills it.
+  normalizes :region, with: ->(value) { value.presence }
   validates :region, inclusion: { in: REGION_KEYS }, allow_nil: true
 
   scope :online, -> { where(offline: false) }
@@ -168,6 +180,35 @@ class Security < ApplicationRecord
     kind == "cash"
   end
 
+  # The country may be only a family's search hint, not where the instrument
+  # is listed. A hint the exchange's own country confirms is the listing
+  # country either way, so it is not treated as one.
+  def country_hint?
+    country_source == "user_hint" && exchange_country != country_code.to_s.upcase
+  end
+
+  # Sets the country together with where it came from. A source unchanged
+  # beside a new country is marked as written, so
+  # `clear_unsourced_country_source` keeps it.
+  def assign_country(code, source:)
+    self.country_code = code
+    self.country_source = (source if code.present?)
+    country_source_will_change! if country_code_changed?
+  end
+
+  def exchange_country
+    EXCHANGES.dig(self.class.canonical_exchange_operating_mic(exchange_operating_mic), "country")
+  end
+
+  # Derived rather than stored: developed/emerging is a property of the country,
+  # so there is no column for it and nothing to keep in sync. Nil for a country
+  # the config does not name, and for one that is only a family's search hint.
+  def development_status
+    return nil if offline? || country_hint?
+
+    REGIONS.dig(country_code.to_s.upcase, "development")
+  end
+
   # `family`'s tags on this security, and no other family's.
   def tags_for(family)
     family.tags.where(id: taggings.select(:tag_id))
@@ -189,6 +230,14 @@ class Security < ApplicationRecord
   def set_tags_for(family, tag_ids)
     # `with_lock` reloads the row, which an unsaved security does not have.
     raise ArgumentError, "save the security before tagging it" unless persisted?
+    # An omitted selection leaves the tags alone; an empty list clears them.
+    return if tag_ids.nil?
+    # Tag ids are uuids: anything that does not cast to one would match no
+    # tag and clear the family's tags, as an empty list does.
+    id_type = Tag.type_for_attribute(:id)
+    unless tag_ids.is_a?(Array) && tag_ids.all? { |id| id.is_a?(String) && (id.blank? || id_type.cast(id)) }
+      raise ArgumentError, "tag_ids must be a list of tag ids"
+    end
 
     mine = family.tags.select(:id)
 
@@ -201,21 +250,16 @@ class Security < ApplicationRecord
       # cover the tags, so without it a tag deleted between this read and the
       # insert below would fail the insert. A concurrent delete of a wanted
       # tag now waits for this write to commit.
-      wanted = family.tags.where(id: Array(tag_ids).reject(&:blank?)).lock("FOR SHARE").pluck(:id)
+      wanted = family.tags.where(id: tag_ids.reject(&:blank?)).lock("FOR SHARE").pluck(:id)
 
       taggings.where(tag_id: mine).where.not(tag_id: wanted).destroy_all
-      already = taggings.where(tag_id: wanted).pluck(:tag_id)
-      (wanted - already).each { |id| taggings.create!(tag_id: id) }
+      missing = wanted - taggings.where(tag_id: wanted).pluck(:tag_id)
+      if missing.any?
+        # The tag ids came from family.tags above, so no per-row validation is needed.
+        Tagging.insert_all!(missing.map { |id| { tag_id: id, taggable_type: "Security", taggable_id: self.id } })
+      end
+      taggings.reset
     end
-  end
-
-  # Derived rather than stored: developed/emerging is a property of the country,
-  # so there is no column for it and nothing to keep in sync. Nil for a country
-  # the config does not name.
-  def development_status
-    return nil if offline?
-
-    REGIONS.dig(country_code.to_s.upcase, "development")
   end
 
   # True when this security represents a crypto asset. Today the only signal
@@ -380,6 +424,19 @@ class Security < ApplicationRecord
     splits.where(ex_date: (from + 1)..to).reduce(Rational(1)) { |factor, split| factor * split.ratio }
   end
 
+  # The fund expanded into what it actually holds, as fractions of the fund,
+  # keyed by [ticker, exchange].
+  #
+  # A whole-fund list (summing to 99 or more) is normalised against its actual
+  # sum, so rounding drift does not under-report every constituent. A partial
+  # list is divided by 100 and its fractions sum to less than 1: the rest of the
+  # fund is unlisted, not the listed names' to carry. The rule lives in
+  # `Security::Constituent.fund_shares`.
+  def look_through_weights
+    rows = constituents.pluck(:ticker, :exchange, :weight).map { |values| Security::Constituent::Row.new(*values) }
+    Security::Constituent.fund_shares(rows).listed
+  end
+
   def to_combobox_option
     ComboboxOption.new(
       symbol: ticker,
@@ -434,15 +491,14 @@ class Security < ApplicationRecord
     # safe on every save, which is also how an existing security picks these
     # up: as it is next written to, with no backfill job.
     #
-    # The order is a contract for the writers that follow, not something this
-    # code enforces: nothing yet reads `classification_source` to let a
-    # stronger writer replace a `default`. That arrives with provider
-    # classification ingestion; until then a stored default stays put.
+    # The stronger writers enforce the order, not this code: the provider
+    # writer, `Security::Provided#classification_attributes_from`, reads
+    # `classification_source` and replaces a `default`, but never `manual` or
+    # `ai`.
     def apply_classification_defaults
       return if classification_locked?
 
       apply_default_asset_class
-      apply_default_region
     end
 
     # Only the two kinds a provider cannot answer. An ordinary listed
@@ -478,7 +534,18 @@ class Security < ApplicationRecord
       self.classification_source ||= "default"
     end
 
+    # Runs once per save, against the values being written. Validation can run
+    # several times before a save, and a region derived on an earlier pass
+    # would still be pending when the country changed again, then read as the
+    # caller's own.
     def apply_default_region
+      # A fund's listing country says nothing about what it holds, so its
+      # region comes from the provider's breakdown of its holdings, or not at
+      # all. It does not follow a country correction either: a region that
+      # equals the old listing's may have come from the holdings, and nothing
+      # records which.
+      return if asset_sub_class.in?(%w[etf mutual_fund])
+
       # An offline security's `country_code` is not the instrument's listing
       # country. `Security::Resolver#offline_security` persists whatever the
       # caller passed, and the resolver's own ranking calls that value
@@ -487,7 +554,16 @@ class Security < ApplicationRecord
       # so deriving a region from it would publish one family's guess to
       # everyone holding that security. Provider-matched securities take
       # `match.country_code`, which is the listing country, and those do
-      # classify.
+      # classify. The hint stays on the row once it comes online (a health
+      # check or a remap prices it), so `country_source` marks it too. A hint
+      # its new exchange no longer confirms takes back the region it gave,
+      # unless the same save sets the region. A hint the old exchange did not
+      # confirm gave no region, so there is nothing to take back.
+      if country_hint?
+        confirmed_before = EXCHANGES.dig(self.class.canonical_exchange_operating_mic(exchange_operating_mic_was), "country") == country_code.to_s.upcase
+        self.region = nil if exchange_operating_mic_changed? && confirmed_before && !region_changed? && region == REGIONS.dig(country_code.to_s.upcase, "region")
+        return
+      end
       return if offline?
 
       derived = REGIONS.dig(country_code.to_s.upcase, "region")
@@ -515,6 +591,10 @@ class Security < ApplicationRecord
         # callback's, so `region_changed?` leaves it alone.
         self.region = derived
       end
+    end
+
+    def clear_unsourced_country_source
+      self.country_source = nil
     end
 
     def upcase_symbols

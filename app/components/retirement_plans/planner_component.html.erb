@@ -2,22 +2,27 @@
   <% if missing_input %>
     <div data-planner-needs="<%= missing_input %>">
       <p class="text-sm text-secondary"><%= t("retirement_plans.planner.needs.#{missing_input}") %></p>
-      <div class="mt-3">
-        <%= render DS::Link.new(text: t("retirement_plans.planner.settings"), variant: "secondary", size: "sm",
-                                icon: "settings-2", href: helpers.edit_retirement_plan_path, frame: :modal) %>
-      </div>
+      <% if missing_input == :retirement_spending %>
+        <div class="mt-3">
+          <%= render DS::Link.new(text: t("retirement_plans.planner.add_spending"), variant: "secondary", size: "sm",
+                                  icon: "plus", href: helpers.new_retirement_plan_stream_path, frame: :modal) %>
+        </div>
+      <% elsif missing_input != :spending_unconverted %>
+        <div class="mt-3">
+          <%= render DS::Link.new(text: t("retirement_plans.planner.settings"), variant: "secondary", size: "sm",
+                                  icon: "settings-2", href: helpers.edit_retirement_plan_path, frame: :modal) %>
+        </div>
+      <% end %>
     </div>
   <% else %>
-    <% if fire? %>
-      <% if solution.retirement_year %>
-        <p class="text-sm text-primary" data-planner-outcome="fire" data-retirement-year="<%= solution.retirement_year %>">
-          <%= t("retirement_plans.planner.outcome.fire", year: solution.retirement_year, age: solution.retirement_age) %>
-        </p>
-      <% else %>
-        <p class="text-sm text-warning" data-planner-outcome="fire-unreachable">
-          <%= t("retirement_plans.planner.outcome.fire_unreachable", end_age: plan.end_age, age: solution.depletion_age) %>
-        </p>
-      <% end %>
+    <% if fire? && solution.retirement_year %>
+      <p class="text-sm text-primary" data-planner-outcome="fire" data-retirement-year="<%= solution.retirement_year %>">
+        <%= t("retirement_plans.planner.outcome.fire", year: solution.retirement_year, age: solution.retirement_age) %>
+      </p>
+    <% elsif fire? %>
+      <p class="text-sm text-warning" data-planner-outcome="fire-unreachable">
+        <%= t("retirement_plans.planner.outcome.fire_unreachable", end_age: plan.end_age, age: solution.depletion_age) %>
+      </p>
     <% elsif simulation.survives? %>
       <p class="text-sm text-primary" data-planner-outcome="lasts">
         <%= t("retirement_plans.planner.outcome.lasts", end_age: plan.end_age) %>
@@ -34,71 +39,48 @@
         <p class="text-xs text-secondary mb-2"><%= t("retirement_plans.planner.milestones.title") %></p>
         <ul class="text-sm space-y-1">
           <% milestones.each do |milestone| %>
-            <li class="flex justify-between gap-4" data-milestone="<%= milestone.key %>"
-                <%= "data-milestone-reached" if milestone.reached_already %>
-                <%= "data-milestone-year=#{milestone.year}" if milestone.year %>>
+            <%= tag.li class: "flex justify-between gap-4",
+                       data: { milestone: milestone.key, milestone_reached: (true if milestone.reached_already), milestone_year: milestone.year }.compact do %>
               <span class="text-primary"><%= milestone_name(milestone) %></span>
               <span class="text-secondary tabular-nums"><%= milestone_when(milestone) %></span>
-            </li>
+            <% end %>
           <% end %>
         </ul>
-        <% if milestones.any? { |m| m.key == "coast" } %>
+        <% if coast? %>
           <p class="text-xs text-subdued mt-2"><%= t("retirement_plans.planner.milestones.coast_hint", year: plan.retirement_date.year) %></p>
+        <% end %>
+        <% if fi_before_fi_number? %>
+          <p class="text-xs text-subdued mt-2" data-fire-before-fi-number><%= fi_before_fi_number_note %></p>
         <% end %>
       </div>
     <% end %>
 
-    <% if rows.any? %>
-      <%# The multi-line chart has no tooltip, so the legend names the lines,
-          as on the portfolio comparison. The dot carries text-primary because
-          the first series is drawn in currentColor. %>
-      <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <% chart_series.each_with_index do |line, index| %>
-          <span class="flex items-center gap-1.5 text-xs text-secondary" data-planner-chart-line="<%= index %>">
-            <span class="w-2 h-2 rounded-full text-primary" style="background-color: <%= helpers.portfolio_comparison_color(index) %>"></span>
-            <%= line[:label] %>
-          </span>
-        <% end %>
+    <% if rows.size >= 2 %>
+      <div>
+        <p class="text-xs text-secondary mb-2"><%= t("retirement_plans.planner.chart") %></p>
+        <div id="retirement-planner-chart" class="w-full h-64 privacy-sensitive" data-planner-chart
+             data-controller="time-series-chart"
+             data-time-series-chart-data-value="<%= chart_series.to_json %>"></div>
       </div>
-      <div class="w-full h-64 privacy-sensitive text-primary"
-           data-controller="time-series-chart"
-           data-time-series-chart-use-tooltip-value="false"
-           data-time-series-chart-series-value="<%= chart_series.to_json %>"></div>
+    <% end %>
 
-      <div class="overflow-x-auto">
-        <table id="retirement-planner-table" class="w-full text-sm tabular-nums privacy-sensitive">
-          <thead>
-            <tr class="text-xs uppercase font-medium text-secondary border-b border-divider">
-              <th class="text-left py-2 px-2"><%= t("retirement_plans.planner.columns.year") %></th>
-              <th class="text-left py-2 px-2"><%= t("retirement_plans.planner.columns.age") %></th>
-              <th class="text-right py-2 px-2"><%= t("retirement_plans.planner.columns.contribution") %></th>
-              <th class="text-right py-2 px-2"><%= t("retirement_plans.planner.columns.withdrawal") %></th>
-              <th class="text-right py-2 px-2"><%= t("retirement_plans.planner.columns.growth") %></th>
-              <th class="text-right py-2 px-2"><%= t("retirement_plans.planner.columns.end_value") %></th>
-              <th class="text-right py-2 px-2"><%= t("retirement_plans.planner.columns.end_value_real") %></th>
-            </tr>
-          </thead>
-          <tbody>
-            <% rows.each do |row| %>
-              <tr class="border-b border-divider <%= "bg-surface-inset" if simulation.depletion_year == row.year %>"
-                  data-year="<%= row.year %>" <%= "data-retired" if retired?(row) %>>
-                <td class="py-1.5 px-2 text-primary">
-                  <%= row.year %>
-                  <% milestones_in(row.year).each do |milestone| %>
-                    <span class="text-xs text-secondary ml-1" data-row-milestone="<%= milestone.key %>"><%= milestone_name(milestone) %></span>
-                  <% end %>
-                </td>
-                <td class="py-1.5 px-2 text-secondary"><%= row.age %></td>
-                <td class="py-1.5 px-2 text-right text-secondary"><%= money(row.contribution) %></td>
-                <td class="py-1.5 px-2 text-right text-secondary"><%= money(row.withdrawal) %></td>
-                <td class="py-1.5 px-2 text-right text-secondary"><%= money(row.growth) %></td>
-                <td class="py-1.5 px-2 text-right text-primary"><%= money(row.end_value) %></td>
-                <td class="py-1.5 px-2 text-right text-secondary"><%= money(row.end_value_real) %></td>
-              </tr>
-            <% end %>
-          </tbody>
-        </table>
-      </div>
+    <% if rows.any? %>
+      <%= render DS::Table.new(rows: rows, id: "retirement-planner-table", sticky_header: true,
+                               label: t("retirement_plans.planner.table_label"),
+                               row_class: ->(row) { row_class(row) }, row_opts: ->(row) { row_attributes(row) }) do |table| %>
+        <% table.with_column(t("retirement_plans.planner.columns.year"), row_header: true) do |row| %>
+          <%= row.year %>
+          <% milestones_in(row.year).each do |milestone| %>
+            <span class="text-xs text-secondary ml-1" data-row-milestone="<%= milestone.key %>"><%= milestone_name(milestone) %></span>
+          <% end %>
+        <% end %>
+        <% table.with_column(t("retirement_plans.planner.columns.age")) { |row| row.age.to_s } %>
+        <% table.with_column(t("retirement_plans.planner.columns.contribution"), numeric: true, class: "privacy-sensitive text-secondary") { |row| money(row.contribution) } %>
+        <% table.with_column(t("retirement_plans.planner.columns.withdrawal"), numeric: true, class: "privacy-sensitive text-secondary") { |row| money(row.withdrawal) } %>
+        <% table.with_column(t("retirement_plans.planner.columns.growth"), numeric: true, class: "privacy-sensitive text-secondary") { |row| money(row.growth) } %>
+        <% table.with_column(t("retirement_plans.planner.columns.end_value"), numeric: true, class: "privacy-sensitive") { |row| money(row.end_value) } %>
+        <% table.with_column(t("retirement_plans.planner.columns.end_value_real"), numeric: true, class: "privacy-sensitive text-secondary") { |row| money(row.end_value_real) } %>
+      <% end %>
     <% end %>
   <% end %>
 </div>

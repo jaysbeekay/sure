@@ -1,4 +1,4 @@
-# A user's settings for the simple FIRE tier (#127, 8.1).
+# A user's retirement plan: the settings behind the FIRE figures.
 #
 # Per user, not per family: the figures a plan drives are built from the
 # accounts its user can see (see #projection), so a family-level plan would
@@ -18,7 +18,7 @@ class RetirementPlan < ApplicationRecord
                            allow_nil: true
   validate :percent_inputs_are_numbers
 
-  # The full planner tier (8.2). Mirrors the database checks.
+  # The year-by-year planner. Mirrors the database checks.
   MODES = %w[traditional fire].freeze
   validates :end_age, numericality: { only_integer: true, greater_than_or_equal_to: 50, less_than_or_equal_to: 120 }
   validates :birth_year, numericality: { only_integer: true, greater_than_or_equal_to: 1900, less_than_or_equal_to: 2100 },
@@ -26,7 +26,7 @@ class RetirementPlan < ApplicationRecord
   validates :inflation_rate, presence: true, numericality: { greater_than: -1, less_than_or_equal_to: 1 }
   validates :mode, inclusion: { in: MODES }
 
-  # Monte Carlo (8.3). Mirrors the database checks.
+  # Monte Carlo. Mirrors the database checks.
   validates :return_volatility, presence: true, numericality: { greater_than_or_equal_to: 0, less_than_or_equal_to: 1 }
   validates :success_target, presence: true, numericality: { greater_than: 0, less_than_or_equal_to: 1 }
 
@@ -67,74 +67,107 @@ class RetirementPlan < ApplicationRecord
   # portfolio a withdrawal rate can be applied to.
   LIQUID_AND_INVESTMENT_TYPES = %w[Depository Investment Crypto].freeze
 
-  # IncomeStatement counts money moved into an investment account as an
-  # expense, which is right for a budget. For a FIRE plan it is saving:
-  # counted as spending, it would raise the FI number and lower the derived
-  # savings rate at once. Loan payments stay in, because until a loan is paid
-  # off they are money the user has to find every month.
+  # Money moved into an investment account is spending in IncomeStatement
+  # while the family counts it so (investment_contributions_as_spending, on by
+  # default), which can be right for a budget. For a FIRE plan it is always
+  # saving: counted as spending, it would raise the FI number and lower the
+  # derived savings rate at once. So the plan leaves it out whatever the
+  # family's setting. Loan payments stay in the spending behind the savings
+  # rate, because until a loan is paid off they are money the user has to
+  # find every month.
   SAVING_KINDS = %w[investment_contribution].freeze
 
+  # Living costs, which the FI number is built from, leave out loan payments
+  # as well as contributions: a loan payment stops when the loan is paid off,
+  # so it is not spending a retired portfolio has to fund every year. The
+  # planner seeds its living-costs stream from the same figure, and each loan
+  # gets its own stream, so counting its payment here too would count it twice.
+  LIVING_COSTS_EXCLUDED_KINDS = %w[investment_contribution loan_payment].freeze
+
+  # `as_of` dates the balances and the 12 whole months that living costs, and
+  # the spending and income medians behind the savings rate, are read over.
+  #
+  # The assets come first: converting them can fetch and store a missing rate,
+  # and the medians read stored rates only. Every account is converted, linked
+  # or not, since the medians take in every account's spending.
   def projection(as_of:)
+    assets_as_of(as_of)
+    current_assets = funding_total(as_of)
+
     RetirementPlan::Projection.new(
-      as_of: as_of,
-      annual_expenses: income_statement.median_expense(interval: "month", excluding_kinds: SAVING_KINDS).to_d * 12,
-      annual_income: income_statement.median_income(interval: "month").to_d * 12,
-      current_assets: assets_as_of(as_of).total,
+      annual_living_costs: annual_living_costs(as_of),
+      annual_expenses: annual_expenses(as_of),
+      annual_income: annual_income(as_of),
+      current_assets: current_assets,
       safe_withdrawal_rate: safe_withdrawal_rate,
-      expected_annual_return: expected_annual_return,
-      savings_rate: savings_rate,
-      retirement_date: retirement_date
+      savings_rate: savings_rate
     )
   end
 
-  # --- The full planner (8.2) ----------------------------------------------
+  # Only the savings side of #projection: tracked income, spending and the
+  # saved rate, without the balances and living costs #projection converts
+  # and queries. Its FI number and progress are left empty.
+  def savings_projection(as_of:)
+    RetirementPlan::Projection.new(annual_living_costs: 0, annual_expenses: annual_expenses(as_of), annual_income: annual_income(as_of),
+                                   current_assets: 0, safe_withdrawal_rate: safe_withdrawal_rate, savings_rate: savings_rate)
+  end
 
-  # Spending a FIRE plan draws down once retired leaves out loan payments as
-  # well as contributions: each loan gets its own stream that stops when the
-  # loan is paid off, so counting its payment here too would count it twice.
-  LIVING_COSTS_EXCLUDED_KINDS = %w[investment_contribution loan_payment].freeze
+  def annual_income(as_of)
+    income_statement.median_income(interval: "month", period: living_costs_period(as_of)).to_d * 12
+  end
 
-  # The year-by-year projection for a traditional plan, retiring in the year of
-  # the plan's date (or `retirement_year`, when given). Nil until the plan has
+  def annual_expenses(as_of)
+    income_statement.median_expense(interval: "month", excluding_kinds: SAVING_KINDS, period: living_costs_period(as_of)).to_d * 12
+  end
+
+  # --- The year-by-year planner ---------------------------------------------
+
+  # The year-by-year projection for a traditional plan, retiring in the
+  # #planned_retirement_year (or `retirement_year`, when given). Nil until the plan has
   # a birth year and a retirement date: without them there is no end age and
   # no retirement to plan to. Nil too when retirement falls after the end age,
-  # since there is then no retirement inside the plan to fund.
-  def simulation(as_of:, retirement_year: retirement_date&.year)
+  # since there is then no retirement inside the plan to fund, and while the
+  # plan has no spending from that year on (see #retirement_spending?).
+  def simulation(as_of:, retirement_year: planned_retirement_year(as_of: as_of))
     return nil if retirement_year.nil? || !plannable?(as_of)
     return nil if retirement_year > birth_year + end_age
+    return nil unless retirement_spending?(as_of: as_of, retirement_year: retirement_year)
 
     RetirementPlan::Simulation.new(**simulation_inputs(as_of:), retirement_year: retirement_year)
   end
 
-  # FIRE mode: the earliest year the money lasts to the end age.
-  # The milestones on the path the planner draws (8.4a): a quarter, a half,
-  # three quarters and all of 8.1's FI number, and Coast FI measured to the
+  # The milestones on the path the planner draws: a quarter, a half, three
+  # quarters and all of #projection's FI number, and Coast FI measured to the
   # plan's retirement date. The page hands in the simulation it draws, so in
   # FIRE mode they follow the path to the solved retirement year.
+  #
+  # Coast FI needs the plan's saved retirement date. A FIRE plan that leaves
+  # the date blank and relies on the solver gets the four FI milestones and
+  # no Coast FI; the page should say why rather than show nothing.
   def milestones(as_of:, simulation: self.simulation(as_of: as_of))
-    return [] if simulation.nil?
+    return [] if simulation.nil? || !plannable?(as_of)
 
     RetirementPlan::Milestones.new(
-      rows: simulation.rows, current_assets: funding_total(as_of),
+      rows: simulation.rows, current_assets: simulation.current_assets,
       fi_number: projection(as_of: as_of).fi_number,
       expected_annual_return: expected_annual_return, inflation_rate: inflation_rate,
       retirement_year: retirement_date&.year, path_retirement_year: simulation.retirement_year,
-      first_year: as_of.year, birth_year: birth_year
+      first_year: as_of.year, first_year_fraction: simulation.first_year_fraction, birth_year: birth_year
     ).all
   end
 
+  # FIRE mode: the earliest year the money lasts to the end age, among the
+  # years that still have spending to fund. Nil while there are no years to
+  # plan or no spending in any of them.
   def solve(as_of:)
     return nil unless plannable?(as_of)
 
     RetirementPlan::Solver.new(**simulation_inputs(as_of:)).call
   end
 
-  # --- Monte Carlo (8.3) -----------------------------------------------------
+  # --- Monte Carlo -----------------------------------------------------------
 
   MONTE_CARLO_PATHS = 5_000
-  # Bumped whenever the engine's arithmetic changes, so cached results from
-  # the old engine are never shown.
-  MONTE_CARLO_ENGINE_VERSION = 2
 
   # Fixed by the plan, so a plan always draws the same paths: the same inputs
   # give the same answer on every visit.
@@ -142,15 +175,17 @@ class RetirementPlan < ApplicationRecord
     Zlib.crc32(id.to_s)
   end
 
-  # The run for this plan: retiring on its date, or in FIRE mode in the
-  # expected-returns year. Nil while the plan cannot be simulated, on the
+  # The run for this plan: retiring in its #planned_retirement_year, or in
+  # FIRE mode in the expected-returns year. Nil while the plan cannot be simulated, on the
   # same terms as #simulation: unsaved (the seed is the plan's id), no years
-  # to plan, no retirement date, or retirement after the end age.
+  # to plan, no retirement date, retirement after the end age, or no
+  # spending from the retirement year on.
   def monte_carlo(as_of:)
     return nil if new_record? || !plannable?(as_of)
 
     year = monte_carlo_retirement_year(as_of)
     return nil if year.nil? || year > birth_year + end_age
+    return nil unless retirement_spending?(as_of: as_of, retirement_year: year)
 
     projection = projection(as_of: as_of)
     RetirementPlan::MonteCarlo.new(
@@ -160,25 +195,9 @@ class RetirementPlan < ApplicationRecord
     )
   end
 
-  # Everything a result depends on, digested. No version column: any change
-  # to an input changes the key, and so does a change to the engine.
-  def monte_carlo_cache_key(as_of:)
-    inputs = simulation_inputs(as_of:)
-    projection = projection(as_of: as_of)
-    fingerprint = {
-      engine: MONTE_CARLO_ENGINE_VERSION, paths: MONTE_CARLO_PATHS, seed: monte_carlo_seed,
-      as_of: as_of.iso8601, mode: mode, retirement_date: retirement_date&.iso8601,
-      volatility: return_volatility.to_s, target: success_target.to_s,
-      income: projection.annual_income.to_s, savings_rate: projection.effective_savings_rate.to_d.to_s,
-      inputs: inputs.except(:as_of, :streams).transform_values(&:to_s),
-      streams: inputs[:streams].map { |stream| stream.to_h.transform_values(&:to_s) }
-    }
-    "retirement_plan/monte_carlo/#{Digest::SHA256.hexdigest(fingerprint.to_json)}"
-  end
-
-  # Computes the result for the page and the cache: plain values only. The
+  # The run's answers as plain values, so a caller can cache them. The
   # confident year is a full run for each candidate year and only FIRE mode
-  # shows it, so it is searched for only there; the mode is in the cache key.
+  # shows it, so it is searched for only there.
   def monte_carlo_result(as_of:)
     mc = monte_carlo(as_of: as_of)
     return nil if mc.nil?
@@ -192,54 +211,37 @@ class RetirementPlan < ApplicationRecord
     }
   end
 
-  # Enqueues the run unless one for the same inputs is already queued. A run
-  # that did not queue takes its marker back, so the page is not left saying
-  # "calculating" with nothing running.
-  def enqueue_monte_carlo(as_of:, key: monte_carlo_cache_key(as_of: as_of))
-    pending = self.class.monte_carlo_marker(key, :pending)
-    return false unless Rails.cache.write(pending, true, unless_exist: true, expires_in: 10.minutes)
-
-    begin
-      queued = RetirementPlan::MonteCarloJob.perform_later(id, as_of.iso8601)
-    rescue StandardError
-      Rails.cache.delete(pending)
-      raise
-    end
-    return true if queued&.successfully_enqueued?
-
-    Rails.cache.delete(pending)
-    false
-  end
-
-  # Set while a run for these inputs is queued or running.
-  def monte_carlo_pending_key(as_of:)
-    self.class.monte_carlo_marker(monte_carlo_cache_key(as_of: as_of), :pending)
-  end
-
-  # Beside a result's key: `pending` while its run is queued or running,
-  # `failed` once the run has raised.
-  def self.monte_carlo_marker(key, name)
-    "#{key}/#{name}"
-  end
-
-  # The digest part of a result's key, which names the page section showing
-  # those inputs.
-  def self.monte_carlo_digest(key)
-    key.delete_prefix("retirement_plan/monte_carlo/")
-  end
-
-  # The accounts a user may fund the plan from: the ones 8.1's default draws
-  # on. Anything else, a property say, has no balance the funding total
-  # counts, so linking it would leave the plan with nothing.
+  # The accounts a user may fund the plan from: the ones the default funding
+  # set draws on. Anything else, a property say, has no balance the funding
+  # total counts, so linking it would leave the plan with nothing.
   def eligible_funding_accounts
     finance_accounts.where(accountable_type: LIQUID_AND_INVESTMENT_TYPES)
+  end
+
+  # Converts the asset balances into the family's currency, which can fetch
+  # and store a missing exchange rate from the provider. A caller about to
+  # lock the plan's row calls this first, so that call is not made under the
+  # lock; #seed_streams! and #projection reuse the result.
+  def convert_assets(as_of:)
+    assets_as_of(as_of)
   end
 
   # Seeds the plan's streams from the user's spending and loans, once. Called
   # by the controller after a save, never on a page view, with the page's
   # reference date. The row lock reloads the plan, so two saves that race
-  # here seed once between them.
+  # here seed once between them. The plan is marked seeded every time, so a
+  # seeded stream the user deletes does not come back.
   def seed_streams!(as_of:)
+    # with_lock reloads the row; a new record has none, and would either fail
+    # on streams.create! or be saved here as a side effect.
+    raise ArgumentError, "seed_streams! needs a saved plan" if new_record?
+
+    # As in #projection, converting the assets first can fetch and store a
+    # missing rate the living-costs median then reads. Done before with_lock
+    # rather than inside it, so the provider call does not run under that lock.
+    # A caller that takes the lock earlier calls #convert_assets first.
+    assets_as_of(as_of)
+
     with_lock do
       next if streams_seeded_on.present?
 
@@ -252,7 +254,55 @@ class RetirementPlan < ApplicationRecord
   # Accounts left out of the asset total for want of an exchange rate on the
   # reference date. The card says so rather than showing a quietly low figure.
   def unconverted_account_count(as_of:)
-    assets_as_of(as_of).unconverted_count
+    funding_assets(as_of).unconverted_count
+  end
+
+  # Whether a retirement in `retirement_year` has spending to fund: an
+  # expense the simulation counts, or a one-off it pays, in a year from then
+  # to the end-age year.
+  # Without one every withdrawal is zero, so the retirement would last on no
+  # money at all, and the page should ask for spending instead.
+  def retirement_spending?(as_of:, retirement_year: as_of.year)
+    return false if birth_year.nil?
+
+    last = RetirementPlan::Simulation.last_spending_year(streams_as_of(as_of).streams, birth_year + end_age, first_year: as_of.year)
+    last.present? && last >= retirement_year
+  end
+
+  # The year a traditional plan retires in: the year of its retirement date,
+  # or the reference year when that date is already past, since the plan
+  # runs from the reference year. Nil without a retirement date.
+  def planned_retirement_year(as_of:)
+    [ retirement_date.year, as_of.year ].max if retirement_date
+  end
+
+  # Whether the plan has years to plan: its owner born by the reference year
+  # and the end age not yet past.
+  def years_to_plan?(as_of:)
+    birth_year.present? && birth_year <= as_of.year && birth_year + end_age >= as_of.year
+  end
+
+  # Streams left out of the simulation for want of an exchange rate into the
+  # family's currency. An expense left out makes the plan look better than it
+  # is, so the page should warn when this is above zero.
+  def unconverted_stream_count(as_of:)
+    streams_as_of(as_of).left_out.size
+  end
+
+  # Whether spending left out for want of a rate would count from
+  # `retirement_year` on, once its rate arrives: what the plan waits on
+  # rather than has none of.
+  def unconverted_retirement_spending?(as_of:, retirement_year:)
+    return false if birth_year.nil?
+
+    last = RetirementPlan::Simulation.last_spending_year(streams_as_of(as_of).left_out, birth_year + end_age, first_year: as_of.year)
+    last.present? && last >= retirement_year
+  end
+
+  # The streams the simulation reads: each converted into the family's
+  # currency at `as_of`'s rate, those with no rate left out.
+  def converted_streams(as_of:)
+    streams_as_of(as_of).streams
   end
 
   private
@@ -265,21 +315,33 @@ class RetirementPlan < ApplicationRecord
     end
 
     AssetTotal = Data.define(:total, :unconverted_count)
+    # `left_out`: the streams with no rate, by kind and years only.
+    SimulationStreams = Data.define(:streams, :left_out)
 
-    # A plan runs from the reference year to the end-age year. With the owner
-    # born after the reference year, or the end age already past, there are
-    # no years to plan: an empty table would read as a plan that lasts.
+    # A plan runs from the reference year to the end-age year. With no years
+    # to plan an empty table would read as a plan that lasts, and so would a
+    # plan with no spending in any of them, which withdraws nothing.
     def plannable?(as_of)
-      birth_year.present? && birth_year <= as_of.year && birth_year + end_age >= as_of.year
+      years_to_plan?(as_of: as_of) && retirement_spending?(as_of: as_of)
     end
 
-    # Called only for a plannable plan, so `solve` always answers.
+    # Called only for a plannable plan, so `solve` always answers. A FIRE
+    # plan that never lasts is run retiring in the last year the solver
+    # tried, the last with spending to fund.
     def monte_carlo_retirement_year(as_of)
-      return retirement_date&.year unless mode == "fire"
+      return planned_retirement_year(as_of: as_of) unless mode == "fire"
 
-      solve(as_of: as_of).retirement_year || (birth_year + end_age)
+      solve(as_of: as_of).retirement_year ||
+        RetirementPlan::Simulation.last_spending_year(streams_as_of(as_of).streams, birth_year + end_age, first_year: as_of.year)
     end
 
+    # Two spending figures, on purpose. The contribution before retirement is
+    # #projection's: income less the median month over the last 12 whole
+    # months, without contributions, loan payments in. Spending after it is
+    # the streams. The living-costs stream is seeded once from
+    # #annual_living_costs, the figure the FI number is built from, but the
+    # user can change or delete it and the FI number keeps following the last
+    # 12 months' spending. The planner says so beside the streams.
     def simulation_inputs(as_of:)
       {
         as_of: as_of,
@@ -287,61 +349,98 @@ class RetirementPlan < ApplicationRecord
         annual_contribution: projection(as_of: as_of).annual_contribution,
         expected_annual_return: expected_annual_return,
         inflation_rate: inflation_rate,
-        streams: streams.map(&:to_simulation_stream),
+        streams: RetirementPlan::Simulation.value_streams_on(streams_as_of(as_of).streams, as_of: as_of, inflation_rate: inflation_rate),
         birth_year: birth_year,
         end_age: end_age
       }
     end
 
+    # Each stream in the family's currency. A stream with no rate into it is
+    # left out and counted (see #unconverted_stream_count), as an account with
+    # none is left out of the asset total.
+    def streams_as_of(as_of)
+      @streams_as_of ||= {}
+      @streams_as_of[as_of] ||= begin
+        left_out = []
+        converted = streams.filter_map do |stream|
+          stream.to_simulation_stream(currency: user.family.currency, date: as_of)
+        rescue Money::ConversionError
+          left_out << RetirementPlan::Simulation::Stream.new(kind: stream.kind, annual_amount: stream.annual_amount,
+                                                             start_year: stream.start_year, end_year: stream.end_year)
+          nil
+        end
+        SimulationStreams.new(streams: converted, left_out: left_out)
+      end
+    end
+
     # Linked accounts when any the user picked can still fund the plan,
-    # otherwise 8.1's default. A deleted account takes its link with it; one
+    # otherwise the default set. A deleted account takes its link with it; one
     # hidden, excluded from reports or no longer shared keeps its link but
     # leaves the eligible set, and falls back the same way rather than
     # funding the plan with nothing.
+    #
+    # Progress, the simulation and the milestones all measure this one total.
     def funding_total(as_of)
-      linked = eligible_funding_accounts.where(id: funding_links.select(:account_id))
-      return assets_as_of(as_of).total unless linked.exists?
-
-      asset_total(as_of, linked).total
+      funding_assets(as_of).total
     end
 
-    # The 12 whole months before the reference date's month.
+    def funding_assets(as_of)
+      @funding_assets ||= {}
+      @funding_assets[as_of] ||= begin
+        linked = eligible_funding_accounts.where(id: funding_links.select(:account_id))
+        linked.exists? ? asset_total(as_of, linked) : assets_as_of(as_of)
+      end
+    end
+
+    def seed_living_costs(as_of)
+      annual = annual_living_costs(as_of)
+      return unless annual.positive?
+
+      streams.create!(kind: "expense", source: "seeded_living_costs", indexed: true, valued_on: as_of,
+                      name: I18n.t("retirement_plans.streams.seeded.living_costs"), annual_amount: annual)
+    end
+
+    # Each loan's repayment, at the payment in force on the reference date,
+    # until the year its projection pays it off. A loan its repayment no
+    # longer clears has no payoff date, but the contract still asks for that
+    # repayment until maturity, so its stream ends there. A loan whose
+    # projection does not apply (nothing left to pay, or no payments left)
+    # seeds nothing rather than an invented figure. The repayment is kept in
+    # the loan's own currency and converted when the plan is simulated, as
+    # any stream is, so a loan with no rate yet is seeded all the same and
+    # counted by #unconverted_stream_count until the rate arrives.
+    def seed_loans(as_of)
+      finance_accounts.where(accountable_type: "Loan").includes(:accountable).find_each do |account|
+        projection = Loan::PayoffProjection.new(account.accountable, as_of: as_of)
+        next unless projection.applicable?
+
+        schedule = account.accountable.amortization_schedule
+        payment = schedule&.payment_in_force(as_of)
+        next if payment.nil?
+
+        end_date = projection.payoff_date || schedule.payoff_date
+        # Twelve: AmortizationSchedule#payment_schedule is monthly.
+        streams.create!(kind: "expense", source: "seeded_loan", indexed: false, valued_on: as_of, account: account, name: account.name,
+                        annual_amount: payment.amount * 12, currency: payment.currency.iso_code, end_year: end_date.year)
+      end
+    end
+
+    # The 12 whole months before the reference date's month, for living costs
+    # and the savings rate alike. The median is taken over the months in it
+    # with spending (or income): a month with none is left out, not counted
+    # as zero.
     def living_costs_period(as_of)
       month_start = as_of.beginning_of_month
       Period.custom(start_date: month_start - 12.months, end_date: month_start - 1.day)
     end
 
-    def seed_living_costs(as_of)
-      monthly = income_statement.median_expense(
+    def annual_living_costs(as_of)
+      income_statement.median_expense(
         interval: "month", excluding_kinds: LIVING_COSTS_EXCLUDED_KINDS, period: living_costs_period(as_of)
-      ).to_d
-      return unless monthly.positive?
-
-      streams.create!(kind: "expense", source: "seeded_living_costs", indexed: true,
-                      name: I18n.t("retirement_plans.streams.seeded.living_costs"), annual_amount: monthly * 12)
+      ).to_d * 12
     end
 
-    # Each loan's repayment, at the payment its projection models, until the
-    # year it is paid off. A loan whose projection does not apply (nothing
-    # left to pay, or a payment that never clears it) seeds nothing rather
-    # than an invented figure.
-    def seed_loans(as_of)
-      finance_accounts.where(accountable_type: "Loan").includes(:accountable).find_each do |account|
-        projection = Loan::PayoffProjection.new(account.accountable, as_of: as_of)
-        next unless projection.applicable? && projection.payoff_date
-
-        # The projection's first period pays the repayment in force: for a
-        # variable loan, the one its current rate produced.
-        payment = Money.new(projection.payments.first[:payment_amount], projection.currency)
-        annual = payment.exchange_to(user.family.currency, date: as_of).amount * 12
-        streams.create!(kind: "expense", source: "seeded_loan", indexed: false, account: account,
-                        name: account.name, annual_amount: annual, end_year: projection.payoff_date.year)
-      rescue Money::ConversionError
-        next
-      end
-    end
-
-    # The same scope /portfolio uses (InvestmentStatement#investment_accounts):
+    # The same scope InvestmentStatement#investment_accounts uses:
     # what this user counts in their own finances. Family-wide would show a
     # member the combined balance of accounts never shared with them.
     def finance_accounts
@@ -359,6 +458,11 @@ class RetirementPlan < ApplicationRecord
       @assets_as_of[as_of] ||= asset_total(as_of, finance_accounts)
     end
 
+    # `exchange_to` goes through ExchangeRate.find_or_fetch_rate, the repo-wide
+    # path: with no rate stored within five days of the date it asks the
+    # provider and stores the answer, so a page view can make one call and one
+    # write per foreign-currency account. ConversionError is rescued only after
+    # that.
     def asset_total(as_of, accounts)
       currency = user.family.currency
       total = BigDecimal("0")

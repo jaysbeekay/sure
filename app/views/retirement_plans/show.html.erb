@@ -11,22 +11,24 @@
                             icon: "settings-2", href: edit_retirement_plan_path, frame: :modal) %>
   </header>
 
+  <% @unconverted.each do |kind, count| %>
+    <%= tag.div data: { unconverted: kind } do %>
+      <%= render DS::Alert.new(variant: :warning, message: t(".unconverted_#{kind}", count: count)) %>
+    <% end %>
+  <% end %>
+
   <%= render DS::Card.new do %>
     <%= render RetirementPlans::PlannerComponent.new(
       plan: @retirement_plan, simulation: @simulation, solution: @solution,
-      currency: Current.user.family.currency, milestones: @milestones
+      currency: Current.user.family.currency, as_of: @as_of, spending: @spending, milestones: @milestones
     ) %>
   <% end %>
 
   <% if @monte_carlo_available %>
-    <%= turbo_stream_from Current.user, :retirement_plan %>
     <%= render DS::Card.new do %>
       <h2 class="text-sm font-medium text-primary mb-3"><%= t(".monte_carlo") %></h2>
-      <%# The run can finish before the stream above subscribes, and a missed
-          broadcast is not replayed, so while pending the section also polls. %>
-      <%= turbo_frame_tag "retirement-plan-monte-carlo-frame",
-            data: @monte_carlo.nil? && !@monte_carlo_failed ? { controller: "polling", polling_url_value: retirement_plan_path, polling_interval_value: 5000 } : {} do %>
-        <%= render "retirement_plans/monte_carlo", plan: @retirement_plan, result: @monte_carlo, key: @monte_carlo_key, failed: @monte_carlo_failed %>
+      <%= turbo_frame_tag "retirement-plan-monte-carlo-frame", src: monte_carlo_retirement_plan_path(as_of: @as_of.iso8601), loading: :lazy do %>
+        <p class="text-sm text-secondary"><%= t(".monte_carlo_loading", paths: number_with_delimiter(RetirementPlan::MONTE_CARLO_PATHS)) %></p>
       <% end %>
     <% end %>
   <% end %>
@@ -39,32 +41,30 @@
     </div>
 
     <% if @streams.any? %>
-      <ul class="divide-y divide-divider" id="retirement-plan-streams">
-        <% @streams.each do |stream| %>
-          <li class="flex items-center justify-between gap-3 py-2" data-stream-id="<%= stream.id %>">
-            <div>
-              <p class="text-sm text-primary"><%= stream.name %></p>
-              <p class="text-xs text-secondary">
-                <%= t(".stream_kinds.#{stream.kind}") %> ·
-                <%= t(".stream_years", from: stream.start_year || t(".now"), to: stream.end_year || t(".end_age")) %>
-                <% unless stream.indexed %> · <%= t(".fixed") %><% end %>
-              </p>
-            </div>
-            <div class="flex items-center gap-2">
-              <span class="text-sm text-primary tabular-nums privacy-sensitive">
-                <%= Money.new(stream.annual_amount, Current.user.family.currency).format(precision: 0) %>
-              </span>
-              <%= render DS::Menu.new do |menu| %>
-                <% menu.with_item(variant: "link", text: t(".edit"), icon: "pencil-line",
-                                  href: edit_retirement_plan_stream_path(stream), data: { turbo_frame: :modal }) %>
-                <% menu.with_item(variant: "button", text: t(".delete"), icon: "trash-2",
-                                  href: retirement_plan_stream_path(stream), method: :delete, destructive: true,
-                                  confirm: t(".confirm_delete", name: stream.name)) %>
-              <% end %>
-            </div>
-          </li>
+      <p class="text-sm text-secondary mb-3"><%= t(".streams_explainer") %></p>
+      <%= render DS::Table.new(rows: @streams, id: "retirement-plan-streams", inset: true, label: t(".streams"),
+                               row_opts: ->(stream) { { data: { stream_id: stream.id } } }) do |table| %>
+        <% table.with_column(t(".columns.name"), row_header: true) { |stream| stream.name } %>
+        <% table.with_column(t(".columns.kind")) { |stream| t(".stream_kinds.#{stream.kind}") } %>
+        <% table.with_column(t(".columns.years")) do |stream| %>
+          <% if stream.kind == "one_off" %>
+            <%= t(".stream_once", year: stream.start_year || t(".now")) %>
+          <% else %>
+            <%= t(".stream_years", from: stream.start_year || t(".now"), to: stream.end_year || t(".end_age")) %>
+          <% end %>
+          <% unless stream.indexed %><span class="text-xs text-subdued"><%= t(".fixed") %></span><% end %>
         <% end %>
-      </ul>
+        <% table.with_column(t(".columns.amount"), numeric: true, class: "privacy-sensitive") { |stream| Money.new(stream.annual_amount, stream.currency).format(precision: 0) } %>
+        <% table.with_column("", align: :right) do |stream| %>
+          <%= render DS::Menu.new do |menu| %>
+            <% menu.with_item(variant: "link", text: t(".edit"), icon: "pencil-line",
+                              href: edit_retirement_plan_stream_path(stream), data: { turbo_frame: :modal }) %>
+            <% menu.with_item(variant: "button", text: t(".delete"), icon: "trash-2",
+                              href: retirement_plan_stream_path(stream), method: :delete, destructive: true,
+                              confirm: t(".confirm_delete", name: stream.name)) %>
+          <% end %>
+        <% end %>
+      <% end %>
     <% else %>
       <p class="text-sm text-secondary"><%= t(".no_streams") %></p>
     <% end %>

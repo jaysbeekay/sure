@@ -170,7 +170,7 @@ P27:
   - file: test/models/investment_statement_test.rb
     class: InvestmentStatementTest
     tests:
-      - a security whose holdings carry no value is omitted from top_holdings and allocation
+      - a security whose holdings carry no value is listed last at zero weight
       - a holding with a negative value cannot push another security's weight over 100
       - a negative row does not net against the same security held in another account
 P28:
@@ -250,7 +250,7 @@ P38:
     class: PortfoliosControllerTest
     tests:
       - holdings table renders one row per security with its per-account positions
-      - holdings table sorts through whitelisted links that keep the period and grouping
+      - holdings table sorts through links that keep the grouping
       - the page's query count is bounded and does not grow with holdings
 P39:
   - file: test/controllers/portfolios_controller_test.rb
