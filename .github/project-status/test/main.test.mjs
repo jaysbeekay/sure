@@ -20,10 +20,13 @@ let github;
 // The board's item listing serves this repository's cards, then `foreign`
 // cards from other repositories and one draft issue, `pageSize` at a time.
 // `afterBoardRead` runs once the last page has been served. `boardFailsAt`
-// is a page number that answers 502; `unreadable` cards are served as GitHub
+// is a page number that answers 502 (or, with `boardFailure: "network"`,
+// never answers); `unreadable` cards are served as GitHub
 // serves content the token cannot read: null content and an error at its path.
-// `boardError` is an extra error served with every board page's data.
-function fakeGitHub({ items, status = {}, options = OPTIONS, link = null, pulls = [], foreign = [], unreadable = [], pageSize = 2, afterBoardRead = () => {}, boardFailsAt = null, boardError = null }) {
+// Each `unreadable` entry may set the error's `type` (FORBIDDEN by default).
+// `boardError` is an extra error served with every board page's data;
+// `boardNull` serves a null project node with no error.
+function fakeGitHub({ items, status = {}, options = OPTIONS, link = null, pulls = [], foreign = [], unreadable = [], pageSize = 2, afterBoardRead = () => {}, boardFailsAt = null, boardError = null, boardNull = false, boardFailure = "502" }) {
   const calls = [];
   const added = new Set();
   const ok = (data, headers = {}) => ({ ok: true, status: 200, json: async () => data, text: async () => JSON.stringify(data), headers: { get: (h) => headers[h] ?? null } });
@@ -43,21 +46,22 @@ function fakeGitHub({ items, status = {}, options = OPTIONS, link = null, pulls 
         const cards = [
           ...[...new Set([...Object.keys(status), ...added])].map((n) => card("jaysbeekay/sure", n, status[n])),
           ...foreign.map((f) => card(f.repo, f.number, f.status)),
-          ...unreadable.map((u) => (u.wholeNode ? { unreadable: true, wholeNode: true } : { content: null, fieldValueByName: u.status ? { name: u.status } : null, unreadable: true })),
+          ...unreadable.map((u) => (u.wholeNode ? { unreadable: u.type ?? "FORBIDDEN", wholeNode: true } : { content: null, fieldValueByName: u.status ? { name: u.status } : null, unreadable: u.type ?? "FORBIDDEN" })),
           { content: {}, fieldValueByName: null },
         ];
         const start = Number(variables.cursor ?? 0);
         const end = start + pageSize;
         if (boardFailsAt && start / pageSize + 1 === boardFailsAt) {
+          if (boardFailure === "network") throw new TypeError("fetch failed");
           return { ok: false, status: 502, json: async () => ({}), text: async () => "Bad Gateway", headers: { get: () => null } };
         }
         if (end >= cards.length) afterBoardRead(status);
         const nodes = cards.slice(start, end);
-        const errors = (boardError ? [boardError] : []).concat(nodes.flatMap((n, i) => (n.unreadable ? [{ type: "FORBIDDEN", message: "Resource not accessible by personal access token", path: ["node", "items", "nodes", i, "content"] }] : [])));
+        const errors = (boardError ? [boardError] : []).concat(nodes.flatMap((n, i) => (n.unreadable ? [{ type: n.unreadable, message: n.unreadable === "NOT_FOUND" ? "Could not resolve to a node" : "Resource not accessible by personal access token", path: ["node", "items", "nodes", i, "content"] }] : [])));
         return ok({
           data: {
             rateLimit: { cost: 1, remaining: 4999 },
-            node: { items: { pageInfo: { hasNextPage: end < cards.length, endCursor: String(end) }, nodes: nodes.map(({ unreadable: _, wholeNode, ...n }) => (wholeNode ? null : n)) } },
+            node: boardNull ? null : { items: { pageInfo: { hasNextPage: end < cards.length, endCursor: String(end) }, nodes: nodes.map(({ unreadable: _, wholeNode, ...n }) => (wholeNode ? null : n)) } },
           },
           ...(errors.length ? { errors } : {}),
         });
@@ -397,10 +401,19 @@ describe("main.mjs --sweep reads the board once", () => {
     });
     const { lines, exitCode } = await sweep();
 
-    assert.equal(exitCode, 0);
+    assert.equal(exitCode, 1, "the moves are made, but the run shows red");
     assert.deepEqual(github.status, { 661: "In progress", 761: "In review", 762: "In progress" });
     assert.deepEqual(issueReads().sort(), [661, 761, 762]);
     assert.match(lines.join("\n"), /Board read failed, reading each card instead: .*502/);
+  });
+
+  test("a board page that never answers also falls back", async () => {
+    github = fakeGitHub({ pulls: [pull(763, { draft: true })], items: { 763: { node_id: "N_763" } }, status: { 763: "Triage" }, boardFailsAt: 1, boardFailure: "network" });
+    const { lines, exitCode } = await sweep();
+
+    assert.equal(exitCode, 1);
+    assert.deepEqual(github.status, { 763: "In progress" });
+    assert.match(lines.join("\n"), /Board read failed, reading each card instead: POST \/graphql: fetch failed/);
   });
 
   test("a card the token cannot read does not stop the board read", async () => {
@@ -409,14 +422,14 @@ describe("main.mjs --sweep reads the board once", () => {
       items: Object.fromEntries([671, 771].map((n) => [n, { node_id: `N_${n}` }])),
       status: { 771: "In review", 671: "Ready to build" },
       // One served with null content, one as a null item, in pages of two.
-      unreadable: [{ status: "Done" }, { wholeNode: true }],
+      unreadable: [{ status: "Done" }, { wholeNode: true }, { type: "NOT_FOUND" }],
     });
     const { lines, exitCode } = await sweep();
 
     assert.equal(exitCode, 0);
     assert.deepEqual(issueReads(), [671]);
     assert.deepEqual(github.status, { 771: "In review", 671: "In progress" });
-    assert.match(lines.join("\n"), /Board read: 2 cards from this repository/);
+    assert.match(lines.join("\n"), /Board read: 2 cards from this repository in 3 page\(s\), 3 point\(s\); skipped 3 unreadable item\(s\): Resource not accessible by personal access token; Could not resolve to a node\./);
   });
 
   test("an error outside the item list fails the board read, even with data", async () => {
@@ -426,10 +439,32 @@ describe("main.mjs --sweep reads the board once", () => {
       status: { 781: "In progress" },
       boardError: { type: "MAX_NODE_LIMIT_EXCEEDED", message: "Query too large", path: ["node"] },
     });
-    const { lines } = await sweep();
+    const { lines, exitCode } = await sweep();
 
+    assert.equal(exitCode, 1);
     assert.deepEqual(issueReads(), [781]);
     assert.match(lines.join("\n"), /Board read failed, reading each card instead: GraphQL: Query too large/);
+  });
+
+  test("only a FORBIDDEN or NOT_FOUND error on an item's content is skipped", async () => {
+    for (const boardError of [
+      { type: "INTERNAL", message: "Something went wrong", path: ["node", "items", "nodes", 0, "fieldValueByName"] },
+      { type: "FORBIDDEN", message: "No access to the field", path: ["node", "items", "nodes", 0, "fieldValueByName"] },
+      { type: "INTERNAL", message: "Content failed to load", path: ["node", "items", "nodes", 0, "content"] },
+    ]) {
+      github = fakeGitHub({ pulls: [pull(791, { draft: true })], items: { 791: { node_id: "N_791" } }, status: { 791: "In progress" }, boardError });
+      const { lines, exitCode } = await sweep();
+
+      assert.equal(exitCode, 1, boardError.type);
+      assert.deepEqual(issueReads(), [791], boardError.type);
+      assert.match(lines.join("\n"), new RegExp(`Board read failed, reading each card instead: GraphQL: ${boardError.message}`));
+    }
+  });
+
+  test("a programming error in the board read is not taken for a failed read", async () => {
+    github = fakeGitHub({ pulls: [pull(792, { draft: true })], items: { 792: { node_id: "N_792" } }, status: { 792: "Triage" }, boardNull: true });
+    await assert.rejects(sweep(), TypeError);
+    assert.equal(writes(), 0);
   });
 
   test("a card from another repository with the same number does not count", async () => {

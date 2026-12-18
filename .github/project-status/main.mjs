@@ -24,6 +24,10 @@ function log(line) {
   summary.push(line);
 }
 
+// A failed request, or GitHub answering with an error: what the sweep's board
+// read may fall back from. Anything else is a fault in this script.
+class GitHubError extends Error {}
+
 // Only ever api.github.com: the tokens must not go anywhere else, whatever
 // URL a paging header or a future caller supplies.
 async function call(token, method, path, body) {
@@ -38,8 +42,10 @@ async function call(token, method, path, body) {
       ...(body ? { "content-type": "application/json" } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
+  }).catch((error) => {
+    throw new GitHubError(`${method} ${path}: ${error.message}`);
   });
-  if (!res.ok) throw new Error(`${method} ${path} -> ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  if (!res.ok) throw new GitHubError(`${method} ${path} -> ${res.status}: ${(await res.text()).slice(0, 300)}`);
   return { data: await res.json(), link: res.headers.get("link") };
 }
 
@@ -58,7 +64,7 @@ async function readAll(path) {
 
 async function gql(query, variables) {
   const { data } = await call(env.PROJECT_TOKEN, "POST", "/graphql", { query, variables });
-  if (data.errors?.length) throw new Error(`GraphQL: ${data.errors.map((e) => e.message).join("; ")}`);
+  if (data.errors?.length) throw new GitHubError(`GraphQL: ${data.errors.map((e) => e.message).join("; ")}`);
   return data.data;
 }
 
@@ -118,13 +124,15 @@ async function setStatus(board, itemId, optionId) {
 // The board's Status for each of this repository's issues and PRs on it, by
 // number (null for a card with no status). The board can hold other
 // repositories' items, whose numbers mean something else here, and items the
-// token cannot read: GitHub returns those with null content and an error at
-// their path, which is skipped rather than failing the read.
+// token cannot read: GitHub returns those with null content and a FORBIDDEN or
+// NOT_FOUND error at that content's path, and they are skipped. Any other
+// error fails the read.
 async function boardStatuses(board) {
   const statuses = new Map();
   let cursor = null;
   let pages = 0;
   let cost = 0;
+  const skipped = [];
   do {
     const { data: res } = await call(env.PROJECT_TOKEN, "POST", "/graphql", {
       query: `query($project: ID!, $cursor: String) {
@@ -146,8 +154,11 @@ async function boardStatuses(board) {
       }`,
       variables: { project: board.id, cursor },
     });
-    const fatal = (res.errors ?? []).filter((e) => !(e.path?.[0] === "node" && e.path[1] === "items" && e.path[2] === "nodes"));
-    if (fatal.length) throw new Error(`GraphQL: ${fatal.map((e) => e.message).join("; ")}`);
+    const unreadable = (e) => ["FORBIDDEN", "NOT_FOUND"].includes(e.type) && e.path?.[0] === "node" && e.path[1] === "items" && e.path[2] === "nodes" && e.path[4] === "content";
+    const errors = res.errors ?? [];
+    const fatal = errors.filter((e) => !unreadable(e));
+    if (fatal.length) throw new GitHubError(`GraphQL: ${fatal.map((e) => e.message).join("; ")}`);
+    skipped.push(...errors.map((e) => e.message));
     const data = res.data;
     const { pageInfo, nodes } = data.node.items;
     for (const node of nodes) {
@@ -158,7 +169,8 @@ async function boardStatuses(board) {
     cost += data.rateLimit?.cost ?? 0;
     cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
   } while (cursor);
-  log(`Board read: ${statuses.size} cards from this repository in ${pages} page(s), ${cost} point(s).`);
+  const unread = skipped.length ? `; skipped ${skipped.length} unreadable item(s): ${[...new Set(skipped)].join("; ")}` : "";
+  log(`Board read: ${statuses.size} cards from this repository in ${pages} page(s), ${cost} point(s)${unread}.`);
   return statuses;
 }
 
@@ -212,17 +224,20 @@ async function main() {
   // The sweep skips a card the board read shows needs no move. It never
   // writes from this snapshot: a card it shows out of place, or not on the
   // board, gets the same checks and fresh status read as an event's move.
-  // If the board read fails, every move takes that per-card path instead.
+  // If GitHub fails the board read, every move takes that per-card path
+  // instead, and the run still fails so the broken read shows.
   let snapshot = new Map();
+  let failed = false;
   if (sweep) {
     try {
       snapshot = await boardStatuses(board);
     } catch (error) {
+      if (!(error instanceof GitHubError)) throw error;
+      failed = true;
       log(`Board read failed, reading each card instead: ${error.message}`);
     }
   }
   let inPlace = 0;
-  let failed = false;
   for (const { number, status, force = false } of moves) {
     try {
       const option = board.field.options.find((o) => o.name.toLowerCase() === status.toLowerCase());
