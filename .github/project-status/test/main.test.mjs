@@ -13,24 +13,49 @@ const REVIEW = { id: 6167015210, node_id: "IC_review", body: "## 🔎 QA Review\
 let github;
 
 // One fake repository and board per test. `items` is the repository's
-// issues and PRs; `status` is each one's card on the board.
+// issues and PRs; `status` is each one's card on the board (a key set to null
+// is a card with no status).
 // `pulls` is what the open-PR listing serves, filtered by its state parameter
 // as GitHub does (no parameter means open).
-function fakeGitHub({ items, status = {}, options = OPTIONS, link = null, pulls = [] }) {
+// The board's item listing serves this repository's cards, then `foreign`
+// cards from other repositories and one draft issue, `pageSize` at a time.
+// `afterBoardRead` runs once the last page has been served.
+function fakeGitHub({ items, status = {}, options = OPTIONS, link = null, pulls = [], foreign = [], pageSize = 2, afterBoardRead = () => {} }) {
   const calls = [];
+  const added = new Set();
   const ok = (data, headers = {}) => ({ ok: true, status: 200, json: async () => data, text: async () => JSON.stringify(data), headers: { get: (h) => headers[h] ?? null } });
   const numberOf = (itemId) => Object.keys(items).find((n) => `ITEM_${items[n].node_id}` === itemId);
+  const card = (repo, number, name) => ({ content: { number: Number(number), repository: { nameWithOwner: repo } }, fieldValueByName: name ? { name } : null });
 
   globalThis.fetch = async (url, init) => {
     const body = init.body ? JSON.parse(init.body) : null;
     const token = init.headers.authorization.replace("Bearer ", "");
-    calls.push({ method: init.method, url, token, query: body?.query });
+    calls.push({ method: init.method, url, token, query: body?.query, variables: body?.variables });
     if (!url.startsWith("https://api.github.com/")) throw new Error(`fake GitHub reached ${url}`);
 
     if (url.endsWith("/graphql")) {
       const { query, variables } = body;
       if (query.includes("projectV2(number")) return ok({ data: { repositoryOwner: { projectV2: { id: "P1", title: "Sure delivery", field: { id: "F1", options } } } } });
-      if (query.includes("addProjectV2ItemById")) return ok({ data: { addProjectV2ItemById: { item: { id: `ITEM_${variables.content}` } } } });
+      if (query.includes("items(first")) {
+        const cards = [
+          ...[...new Set([...Object.keys(status), ...added])].map((n) => card("jaysbeekay/sure", n, status[n])),
+          ...foreign.map((f) => card(f.repo, f.number, f.status)),
+          { content: {}, fieldValueByName: null },
+        ];
+        const start = Number(variables.cursor ?? 0);
+        const end = start + pageSize;
+        if (end >= cards.length) afterBoardRead(status);
+        return ok({
+          data: {
+            rateLimit: { cost: 1, remaining: 4999 },
+            node: { items: { pageInfo: { hasNextPage: end < cards.length, endCursor: String(end) }, nodes: cards.slice(start, end) } },
+          },
+        });
+      }
+      if (query.includes("addProjectV2ItemById")) {
+        added.add(numberOf(`ITEM_${variables.content}`));
+        return ok({ data: { addProjectV2ItemById: { item: { id: `ITEM_${variables.content}` } } } });
+      }
       if (query.includes("fieldValueByName")) {
         const name = status[numberOf(variables.id)];
         return ok({ data: { node: { fieldValueByName: name ? { name } : null } } });
@@ -90,6 +115,9 @@ async function runMain(eventName, event, env = {}, args = []) {
 
 const sweep = () => runMain("schedule", { schedule: "0 * * * *" }, {}, ["--sweep"]);
 const writes = () => github.calls.filter((c) => c.query?.includes("updateProjectV2ItemFieldValue")).length;
+const adds = (content) => github.calls.filter((c) => c.query?.includes("addProjectV2ItemById") && (!content || c.variables.content === content)).length;
+const boardPages = () => github.calls.filter((c) => c.query?.includes("items(first")).length;
+const issueReads = () => github.calls.filter((c) => /\/issues\/\d+$/.test(c.url)).map((c) => Number(c.url.split("/").pop()));
 const pull = (number, { draft = false, state = "open", base = "main", body = "", association = "OWNER" } = {}) => ({ number, draft, state, body, base: { ref: base }, author_association: association });
 
 const draftPr = (body) => ({ action: "opened", pull_request: { number: 432, draft: true, state: "open", body, base: { ref: "main" }, author_association: "OWNER" } });
@@ -265,5 +293,98 @@ describe("main.mjs --sweep", () => {
     await sweep();
     assert.equal(github.status[607], "In review");
     assert.equal(github.calls.filter((c) => c.url.endsWith("/issues/607")).length, 1);
+  });
+});
+
+// The sweep reads the board once and makes no per-item call for a card the
+// board already shows at or past its target. Anything else takes the event
+// path's checks, including the fresh status read before a write.
+describe("main.mjs --sweep reads the board once", () => {
+  test("every card already in place: only the PR listing and the board pages", async () => {
+    github = fakeGitHub({
+      pulls: [pull(702, { body: "Closes #602" }), pull(703, { base: "mirror/upstream-main", body: "Closes #603\nUpstream PR: we-promise/sure#5196" })],
+      items: Object.fromEntries([602, 603, 702, 703].map((n) => [n, { node_id: `N_${n}` }])),
+      status: { 702: "In review", 602: "Done", 703: "Upstream", 603: "Upstream" },
+      foreign: [{ repo: "we-promise/sure", number: 5196, status: "In review" }],
+    });
+    const { lines, exitCode } = await sweep();
+
+    assert.equal(exitCode, 0);
+    assert.deepEqual(issueReads(), []);
+    assert.equal(adds(), 0);
+    assert.equal(writes(), 0);
+    assert.equal(boardPages(), 3, "six board items in pages of two");
+    assert.equal(github.calls.length, 5, "the PR listing, the board's fields and three board pages");
+    assert.match(lines.join("\n"), /Board read: 4 cards from this repository in 3 page\(s\), 3 point\(s\)\./);
+    assert.match(lines.join("\n"), /4 already at or past their status/);
+  });
+
+  test("skips cards ahead of, at or held from their target, and moves the rest", async () => {
+    github = fakeGitHub({
+      pulls: [
+        pull(701, { draft: true, body: "Closes #601" }),
+        pull(711, { draft: true, body: "Closes #611" }),
+        pull(721, { draft: true, body: "Closes #621" }),
+      ],
+      items: Object.fromEntries([601, 611, 621, 701, 711, 721].map((n) => [n, { node_id: `N_${n}` }])),
+      // 701 one step ahead, 601 behind, 711 on the board with no status,
+      // 611 Blocked, 621 at its target, 721 not on the board.
+      status: { 701: "In review", 601: "Ready to build", 711: null, 611: "Blocked", 621: "In progress" },
+    });
+    await sweep();
+
+    assert.deepEqual(issueReads().sort(), [601, 711, 721]);
+    assert.equal(adds(), 3);
+    assert.equal(writes(), 3);
+    assert.deepEqual(github.status, { 701: "In review", 601: "In progress", 711: "In progress", 611: "Blocked", 621: "In progress", 721: "In progress" });
+  });
+
+  test("a closed issue named by an open PR and not on the board is not added", async () => {
+    github = fakeGitHub({
+      pulls: [pull(731, { body: "Closes #631" })],
+      items: { 631: { node_id: "N_631", state: "closed" }, 731: { node_id: "N_731" } },
+      status: { 731: "In review" },
+    });
+    const { lines } = await sweep();
+
+    assert.equal(adds("N_631"), 0);
+    assert.deepEqual(github.status, { 731: "In review" });
+    assert.match(lines.join("\n"), /#631: closed, left as it is/);
+  });
+
+  test("a card that moves on after the board read is not moved back", async () => {
+    github = fakeGitHub({
+      pulls: [pull(741, { draft: true })],
+      items: { 741: { node_id: "N_741" } },
+      status: { 741: "Triage" },
+      afterBoardRead: (status) => {
+        status[741] = "In review";
+      },
+    });
+    await sweep();
+
+    assert.equal(writes(), 0);
+    assert.deepEqual(github.status, { 741: "In review" });
+  });
+
+  test("a PR event or a manual run never reads the board", async () => {
+    github = fakeGitHub({ items: { 432: { node_id: "PR_432" }, 424: { node_id: "I_424" } }, status: { 432: "Triage", 424: "In review" } });
+    await runMain("pull_request", draftPr(""));
+    await runMain("workflow_dispatch", {}, { INPUT_NUMBER: "424", INPUT_STATUS: "Triage" });
+
+    assert.equal(boardPages(), 0);
+    assert.deepEqual(github.status, { 432: "In progress", 424: "Triage" });
+  });
+
+  test("a card from another repository with the same number does not count", async () => {
+    github = fakeGitHub({
+      pulls: [pull(751, { draft: true })],
+      items: { 751: { node_id: "N_751" } },
+      foreign: [{ repo: "we-promise/sure", number: 751, status: "Done" }],
+    });
+    await sweep();
+
+    assert.equal(writes(), 1);
+    assert.deepEqual(github.status, { 751: "In progress" });
   });
 });

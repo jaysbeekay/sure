@@ -115,6 +115,48 @@ async function setStatus(board, itemId, optionId) {
   );
 }
 
+// The board's Status for each of this repository's issues and PRs on it, by
+// number (null for a card with no status). The board can hold other
+// repositories' items, whose numbers mean something else here.
+async function boardStatuses(board) {
+  const statuses = new Map();
+  let cursor = null;
+  let pages = 0;
+  let cost = 0;
+  do {
+    const data = await gql(
+      `query($project: ID!, $cursor: String) {
+        rateLimit { cost }
+        node(id: $project) {
+          ... on ProjectV2 {
+            items(first: 100, after: $cursor) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                content {
+                  ... on Issue { number repository { nameWithOwner } }
+                  ... on PullRequest { number repository { nameWithOwner } }
+                }
+                fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+              }
+            }
+          }
+        }
+      }`,
+      { project: board.id, cursor },
+    );
+    const { pageInfo, nodes } = data.node.items;
+    for (const node of nodes) {
+      if (node.content?.repository?.nameWithOwner?.toLowerCase() !== repo.toLowerCase()) continue;
+      statuses.set(node.content.number, node.fieldValueByName?.name ?? null);
+    }
+    pages += 1;
+    cost += data.rateLimit?.cost ?? 0;
+    cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+  } while (cursor);
+  log(`Board read: ${statuses.size} cards from this repository in ${pages} page(s), ${cost} point(s).`);
+  return statuses;
+}
+
 // Every open PR, read as if it had just been edited. It reaches the PRs no
 // pull_request run moves: pre-flights (their up/* heads lack this workflow),
 // PRs with a merge conflict (GitHub runs no pull_request workflow for them)
@@ -154,19 +196,30 @@ async function main() {
     ctx.comments = await readAll(`/repos/${repo}/issues/${event.issue.number}/comments`);
   }
 
-  const moves = process.argv.includes("--sweep") ? await sweepMoves(ctx) : decide(eventName, event, ctx);
+  const sweep = process.argv.includes("--sweep");
+  const moves = sweep ? await sweepMoves(ctx) : decide(eventName, event, ctx);
   if (!moves.length) {
     log("Nothing to move for this event.");
     return;
   }
 
   const board = await loadBoard();
+  // The sweep skips a card the board read shows needs no move. It never
+  // writes from this snapshot: a card it shows out of place, or not on the
+  // board, gets the same checks and fresh status read as an event's move.
+  const snapshot = sweep ? await boardStatuses(board) : new Map();
+  let inPlace = 0;
   let failed = false;
   for (const { number, status, force = false } of moves) {
     try {
       const option = board.field.options.find((o) => o.name.toLowerCase() === status.toLowerCase());
       if (!option) {
         throw new Error(`"${board.title}" has no Status option "${status}". Its options: ${board.field.options.map((o) => o.name).join(", ")}. Expected: ${STATUSES.join(", ")}.`);
+      }
+
+      if (snapshot.has(number) && !shouldMove(snapshot.get(number), option.name, { force })) {
+        inPlace += 1;
+        continue;
       }
 
       const item = await read(`/repos/${repo}/issues/${number}`);
@@ -193,6 +246,7 @@ async function main() {
       log(`#${number}: failed, ${error.message}`);
     }
   }
+  if (inPlace) log(`${inPlace} already at or past their status, or held, on the board read; not read again.`);
   if (failed) process.exitCode = 1;
 }
 

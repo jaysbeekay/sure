@@ -57,7 +57,8 @@ jobs:
        (github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.pull_request.user.login != 'dependabot[bot]'))
     runs-on: ubuntu-latest
-    # The sweep makes about three calls per open PR and issue it names.
+    # The sweep reads the board in pages of 100, then makes about three calls
+    # per card it moves.
     timeout-minutes: 15
     steps:
       - name: Check out the script from the default branch
