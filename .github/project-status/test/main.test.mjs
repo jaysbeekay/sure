@@ -19,8 +19,11 @@ let github;
 // as GitHub does (no parameter means open).
 // The board's item listing serves this repository's cards, then `foreign`
 // cards from other repositories and one draft issue, `pageSize` at a time.
-// `afterBoardRead` runs once the last page has been served.
-function fakeGitHub({ items, status = {}, options = OPTIONS, link = null, pulls = [], foreign = [], pageSize = 2, afterBoardRead = () => {} }) {
+// `afterBoardRead` runs once the last page has been served. `boardFailsAt`
+// is a page number that answers 502; `unreadable` cards are served as GitHub
+// serves content the token cannot read: null content and an error at its path.
+// `boardError` is an extra error served with every board page's data.
+function fakeGitHub({ items, status = {}, options = OPTIONS, link = null, pulls = [], foreign = [], unreadable = [], pageSize = 2, afterBoardRead = () => {}, boardFailsAt = null, boardError = null }) {
   const calls = [];
   const added = new Set();
   const ok = (data, headers = {}) => ({ ok: true, status: 200, json: async () => data, text: async () => JSON.stringify(data), headers: { get: (h) => headers[h] ?? null } });
@@ -40,16 +43,23 @@ function fakeGitHub({ items, status = {}, options = OPTIONS, link = null, pulls 
         const cards = [
           ...[...new Set([...Object.keys(status), ...added])].map((n) => card("jaysbeekay/sure", n, status[n])),
           ...foreign.map((f) => card(f.repo, f.number, f.status)),
+          ...unreadable.map((u) => (u.wholeNode ? { unreadable: true, wholeNode: true } : { content: null, fieldValueByName: u.status ? { name: u.status } : null, unreadable: true })),
           { content: {}, fieldValueByName: null },
         ];
         const start = Number(variables.cursor ?? 0);
         const end = start + pageSize;
+        if (boardFailsAt && start / pageSize + 1 === boardFailsAt) {
+          return { ok: false, status: 502, json: async () => ({}), text: async () => "Bad Gateway", headers: { get: () => null } };
+        }
         if (end >= cards.length) afterBoardRead(status);
+        const nodes = cards.slice(start, end);
+        const errors = (boardError ? [boardError] : []).concat(nodes.flatMap((n, i) => (n.unreadable ? [{ type: "FORBIDDEN", message: "Resource not accessible by personal access token", path: ["node", "items", "nodes", i, "content"] }] : [])));
         return ok({
           data: {
             rateLimit: { cost: 1, remaining: 4999 },
-            node: { items: { pageInfo: { hasNextPage: end < cards.length, endCursor: String(end) }, nodes: cards.slice(start, end) } },
+            node: { items: { pageInfo: { hasNextPage: end < cards.length, endCursor: String(end) }, nodes: nodes.map(({ unreadable: _, wholeNode, ...n }) => (wholeNode ? null : n)) } },
           },
+          ...(errors.length ? { errors } : {}),
         });
       }
       if (query.includes("addProjectV2ItemById")) {
@@ -374,6 +384,52 @@ describe("main.mjs --sweep reads the board once", () => {
 
     assert.equal(boardPages(), 0);
     assert.deepEqual(github.status, { 432: "In progress", 424: "Triage" });
+  });
+
+  test("a failed board read falls back to reading each card", async () => {
+    github = fakeGitHub({
+      pulls: [pull(761, { draft: true, body: "Closes #661" }), pull(762, { draft: true })],
+      items: Object.fromEntries([661, 761, 762].map((n) => [n, { node_id: `N_${n}` }])),
+      // Seven board items in pages of two: page 3 fails.
+      status: { 661: "Ready to build", 761: "In review", 762: "Triage" },
+      foreign: [1, 2, 3].map((number) => ({ repo: "we-promise/sure", number, status: "Done" })),
+      boardFailsAt: 3,
+    });
+    const { lines, exitCode } = await sweep();
+
+    assert.equal(exitCode, 0);
+    assert.deepEqual(github.status, { 661: "In progress", 761: "In review", 762: "In progress" });
+    assert.deepEqual(issueReads().sort(), [661, 761, 762]);
+    assert.match(lines.join("\n"), /Board read failed, reading each card instead: .*502/);
+  });
+
+  test("a card the token cannot read does not stop the board read", async () => {
+    github = fakeGitHub({
+      pulls: [pull(771, { draft: true, body: "Closes #671" })],
+      items: Object.fromEntries([671, 771].map((n) => [n, { node_id: `N_${n}` }])),
+      status: { 771: "In review", 671: "Ready to build" },
+      // One served with null content, one as a null item, in pages of two.
+      unreadable: [{ status: "Done" }, { wholeNode: true }],
+    });
+    const { lines, exitCode } = await sweep();
+
+    assert.equal(exitCode, 0);
+    assert.deepEqual(issueReads(), [671]);
+    assert.deepEqual(github.status, { 771: "In review", 671: "In progress" });
+    assert.match(lines.join("\n"), /Board read: 2 cards from this repository/);
+  });
+
+  test("an error outside the item list fails the board read, even with data", async () => {
+    github = fakeGitHub({
+      pulls: [pull(781, { draft: true })],
+      items: { 781: { node_id: "N_781" } },
+      status: { 781: "In progress" },
+      boardError: { type: "MAX_NODE_LIMIT_EXCEEDED", message: "Query too large", path: ["node"] },
+    });
+    const { lines } = await sweep();
+
+    assert.deepEqual(issueReads(), [781]);
+    assert.match(lines.join("\n"), /Board read failed, reading each card instead: GraphQL: Query too large/);
   });
 
   test("a card from another repository with the same number does not count", async () => {

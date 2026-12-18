@@ -117,15 +117,17 @@ async function setStatus(board, itemId, optionId) {
 
 // The board's Status for each of this repository's issues and PRs on it, by
 // number (null for a card with no status). The board can hold other
-// repositories' items, whose numbers mean something else here.
+// repositories' items, whose numbers mean something else here, and items the
+// token cannot read: GitHub returns those with null content and an error at
+// their path, which is skipped rather than failing the read.
 async function boardStatuses(board) {
   const statuses = new Map();
   let cursor = null;
   let pages = 0;
   let cost = 0;
   do {
-    const data = await gql(
-      `query($project: ID!, $cursor: String) {
+    const { data: res } = await call(env.PROJECT_TOKEN, "POST", "/graphql", {
+      query: `query($project: ID!, $cursor: String) {
         rateLimit { cost }
         node(id: $project) {
           ... on ProjectV2 {
@@ -142,11 +144,14 @@ async function boardStatuses(board) {
           }
         }
       }`,
-      { project: board.id, cursor },
-    );
+      variables: { project: board.id, cursor },
+    });
+    const fatal = (res.errors ?? []).filter((e) => !(e.path?.[0] === "node" && e.path[1] === "items" && e.path[2] === "nodes"));
+    if (fatal.length) throw new Error(`GraphQL: ${fatal.map((e) => e.message).join("; ")}`);
+    const data = res.data;
     const { pageInfo, nodes } = data.node.items;
     for (const node of nodes) {
-      if (node.content?.repository?.nameWithOwner?.toLowerCase() !== repo.toLowerCase()) continue;
+      if (node?.content?.repository?.nameWithOwner?.toLowerCase() !== repo.toLowerCase()) continue;
       statuses.set(node.content.number, node.fieldValueByName?.name ?? null);
     }
     pages += 1;
@@ -207,7 +212,15 @@ async function main() {
   // The sweep skips a card the board read shows needs no move. It never
   // writes from this snapshot: a card it shows out of place, or not on the
   // board, gets the same checks and fresh status read as an event's move.
-  const snapshot = sweep ? await boardStatuses(board) : new Map();
+  // If the board read fails, every move takes that per-card path instead.
+  let snapshot = new Map();
+  if (sweep) {
+    try {
+      snapshot = await boardStatuses(board);
+    } catch (error) {
+      log(`Board read failed, reading each card instead: ${error.message}`);
+    }
+  }
   let inPlace = 0;
   let failed = false;
   for (const { number, status, force = false } of moves) {
