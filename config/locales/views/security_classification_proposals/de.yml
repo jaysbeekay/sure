@@ -22,6 +22,10 @@ de:
         verändert. Im Positions-Drawer entsperren, um diesen Vorschlag zu übernehmen."
       superseded: "%{ticker} wurde seit dem Vorschlag von Hand klassifiziert und
         daher nicht verändert."
+      changed: "Der Vorschlag für %{ticker} hat sich geändert, seit du ihn geöffnet
+        hast, und wurde daher nicht angewendet. Prüfe die neue Antwort unten."
     reject:
+      changed: "Der Vorschlag für %{ticker} hat sich geändert, seit du ihn geöffnet
+        hast, und wurde daher nicht verworfen. Prüfe die neue Antwort unten."
       superseded: "%{ticker} wurde bereits bestätigt und daher nicht verändert."
       success: "Vorschlag für %{ticker} verworfen."
