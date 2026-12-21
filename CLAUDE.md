@@ -88,9 +88,9 @@ from this fork.
 
    *One issue per change, not two* (owner, 2026-12-01). A change bound upstream is
    tracked by its upstream issue alone: the fork pre-flight PR names that issue
-   (`Part of we-promise/sure#N`) and no fork twin issue is raised. Post a bare
-   `@codebot` on the pre-flight's first draft so the Gatekeeper still reviews the
-   plan. Fork-only work keeps its fork issue.
+   (`Part of we-promise/sure#N`) and no fork twin issue is raised. Opening the
+   pre-flight draft triggers the Gatekeeper review on its own; do not post
+   `@codebot` on it (owner, 2026-12-21). Fork-only work keeps its fork issue.
 9. **A feedback check includes every poster** *(both repos)*. When asked to
    check for feedback since a given time, include every issue comment, review
    and inline thread posted in that window, whatever account posted it. The
