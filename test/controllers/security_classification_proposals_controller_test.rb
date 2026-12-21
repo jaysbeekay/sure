@@ -315,20 +315,25 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
     assert_nil flash[:notice]
   end
 
-  test "approving without a revision is refused and says it changed" do
-    post approve_security_classification_proposal_path(@proposal)
+  # A form from before revisions were posted, or a hand-made request, carries
+  # none. Nothing changed on the row, so "changed since you opened it" would be
+  # wrong; the page is what was out of date.
+  [ nil, "" ].each do |revision|
+    test "approving with #{revision.inspect} for a revision is refused and says the page was out of date" do
+      post approve_security_classification_proposal_path(@proposal), params: { revision: revision }.compact
 
-    assert_nil @security.reload.asset_class
-    assert @proposal.reload.pending?
-    assert_equal I18n.t("security_classification_proposals.approve.changed", ticker: @security.ticker),
-                 flash[:alert]
-  end
+      assert_nil @security.reload.asset_class
+      assert @proposal.reload.pending?
+      assert_equal I18n.t("security_classification_proposals.approve.out_of_date", ticker: @security.ticker),
+                   flash[:alert]
+    end
 
-  test "rejecting without a revision is refused and says it changed" do
-    post reject_security_classification_proposal_path(@proposal)
+    test "rejecting with #{revision.inspect} for a revision is refused and says the page was out of date" do
+      post reject_security_classification_proposal_path(@proposal), params: { revision: revision }.compact
 
-    assert @proposal.reload.pending?
-    assert_equal I18n.t("security_classification_proposals.reject.changed", ticker: @security.ticker),
-                 flash[:alert]
+      assert @proposal.reload.pending?
+      assert_equal I18n.t("security_classification_proposals.reject.out_of_date", ticker: @security.ticker),
+                   flash[:alert]
+    end
   end
 end

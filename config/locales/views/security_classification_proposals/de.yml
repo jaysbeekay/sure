@@ -24,8 +24,12 @@ de:
         daher nicht verändert."
       changed: "Der Vorschlag für %{ticker} hat sich geändert, seit du ihn geöffnet
         hast, und wurde daher nicht angewendet. Prüfe die neue Antwort unten."
+      out_of_date: "Diese Seite war veraltet, daher wurde der Vorschlag für %{ticker}
+        nicht angewendet. Prüfe die Antwort unten und entscheide erneut."
     reject:
       changed: "Der Vorschlag für %{ticker} hat sich geändert, seit du ihn geöffnet
         hast, und wurde daher nicht verworfen. Prüfe die neue Antwort unten."
+      out_of_date: "Diese Seite war veraltet, daher wurde der Vorschlag für %{ticker}
+        nicht verworfen. Prüfe die Antwort unten und entscheide erneut."
       superseded: "%{ticker} wurde bereits bestätigt und daher nicht verändert."
       success: "Vorschlag für %{ticker} verworfen."
