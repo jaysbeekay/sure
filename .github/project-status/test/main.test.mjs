@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { beforeEach, describe, test } from "node:test";
+import { beforeEach, describe, mock, test } from "node:test";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "project-status-"));
 const OPTIONS = ["Triage", "Issue review", "Ready to build", "In progress", "In review", "Upstream", "Done"].map((name, i) => ({ id: `OPT${i}`, name }));
@@ -21,7 +21,9 @@ let github;
 // cards from other repositories and one draft issue, `pageSize` at a time.
 // `afterBoardRead` runs once the last page has been served. `boardFailsAt`
 // is a page number that answers 502 (or, with `boardFailure: "network"`,
-// never answers); `unreadable` cards are served as GitHub
+// never answers; `"reset"`, a 200 whose body breaks mid-read; `"html"`, a 200
+// whose body is not JSON; `"hang"`, no answer until the request is aborted);
+// `unreadable` cards are served as GitHub
 // serves content the token cannot read: null content and an error at its path.
 // Each `unreadable` entry may set the error's `type` (FORBIDDEN by default).
 // `boardError` is an extra error served with every board page's data;
@@ -53,6 +55,9 @@ function fakeGitHub({ items, status = {}, options = OPTIONS, link = null, pulls 
         const end = start + pageSize;
         if (boardFailsAt && start / pageSize + 1 === boardFailsAt) {
           if (boardFailure === "network") throw new TypeError("fetch failed");
+          if (boardFailure === "reset") return { ...ok({}), json: async () => { throw new TypeError("terminated"); } };
+          if (boardFailure === "html") return { ...ok({}), json: async () => JSON.parse("<html>") };
+          if (boardFailure === "hang") return new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal.reason)));
           return { ok: false, status: 502, json: async () => ({}), text: async () => "Bad Gateway", headers: { get: () => null } };
         }
         if (end >= cards.length) afterBoardRead(status);
@@ -404,7 +409,7 @@ describe("main.mjs --sweep reads the board once", () => {
     assert.equal(exitCode, 1, "the moves are made, but the run shows red");
     assert.deepEqual(github.status, { 661: "In progress", 761: "In review", 762: "In progress" });
     assert.deepEqual(issueReads().sort(), [661, 761, 762]);
-    assert.match(lines.join("\n"), /Board read failed, reading each card instead: .*502/);
+    assert.match(lines.join("\n"), /Board read failed, reading each card instead: POST \/graphql -> 502: Bad Gateway$/m);
   });
 
   test("a board page that never answers also falls back", async () => {
@@ -414,6 +419,43 @@ describe("main.mjs --sweep reads the board once", () => {
     assert.equal(exitCode, 1);
     assert.deepEqual(github.status, { 763: "In progress" });
     assert.match(lines.join("\n"), /Board read failed, reading each card instead: POST \/graphql: fetch failed/);
+  });
+
+  for (const [failure, reason] of [["reset", /terminated/], ["html", /JSON/]]) {
+    test(`a board page whose body cannot be read (${failure}) also falls back`, async () => {
+      github = fakeGitHub({ pulls: [pull(764, { draft: true })], items: { 764: { node_id: "N_764" } }, status: { 764: "Triage" }, boardFailsAt: 1, boardFailure: failure });
+      const { lines, exitCode } = await sweep();
+
+      assert.equal(exitCode, 1);
+      assert.deepEqual(github.status, { 764: "In progress" });
+      assert.match(lines.join("\n"), new RegExp(`Board read failed, reading each card instead: POST /graphql: .*${reason.source}`));
+    });
+  }
+
+  test("a board page that hangs is given up after 30 seconds and falls back", async () => {
+    github = fakeGitHub({ pulls: [pull(765, { draft: true })], items: { 765: { node_id: "N_765" } }, status: { 765: "Triage" }, boardFailsAt: 1, boardFailure: "hang" });
+    mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const running = sweep();
+      let done = false;
+      running.finally(() => { done = true; });
+      // Let the requests before the board read answer, then pass 29.9 seconds:
+      // the board page is still waiting. One more tenth gives it up.
+      while (boardPages() === 0) await new Promise((r) => setImmediate(r));
+      mock.timers.tick(29_900);
+      await new Promise((r) => setImmediate(r));
+      assert.equal(done, false, "still waiting before 30 seconds");
+      mock.timers.tick(100);
+      for (let i = 0; i < 20 && !done; i++) await new Promise((r) => setImmediate(r));
+      assert.equal(done, true, "given up at 30 seconds");
+      const { lines, exitCode } = await running;
+
+      assert.equal(exitCode, 1);
+      assert.deepEqual(github.status, { 765: "In progress" });
+      assert.match(lines.join("\n"), /Board read failed, reading each card instead: POST \/graphql: .*(timed out|aborted)/i);
+    } finally {
+      mock.timers.reset();
+    }
   });
 
   test("a card the token cannot read does not stop the board read", async () => {

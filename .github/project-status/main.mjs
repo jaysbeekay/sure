@@ -30,23 +30,37 @@ class GitHubError extends Error {}
 
 // Only ever api.github.com: the tokens must not go anywhere else, whatever
 // URL a paging header or a future caller supplies.
+// A request, its body included, is given up after REQUEST_TIMEOUT_MS, so a
+// hung connection fails like any other instead of holding the job.
+const REQUEST_TIMEOUT_MS = 30_000;
+
 async function call(token, method, path, body) {
   const url = path.startsWith("http") ? path : `${API}${path}`;
   if (!url.startsWith(`${API}/`)) throw new Error(`Refusing to send a token to ${url}`);
-  const res = await fetch(url, {
-    method,
-    headers: {
-      authorization: `Bearer ${token}`,
-      accept: "application/vnd.github+json",
-      "x-github-api-version": "2022-11-28",
-      ...(body ? { "content-type": "application/json" } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  }).catch((error) => {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(new Error(`timed out after ${REQUEST_TIMEOUT_MS / 1000}s`)), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28",
+        ...(body ? { "content-type": "application/json" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: abort.signal,
+    });
+    if (!res.ok) throw new GitHubError(`${method} ${path} -> ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    return { data: await res.json(), link: res.headers.get("link") };
+  } catch (error) {
+    // The connection failing, the body breaking off or not being JSON, or the
+    // timeout: all GitHub's side, so the board read can fall back from them.
+    if (error instanceof GitHubError) throw error;
     throw new GitHubError(`${method} ${path}: ${error.message}`);
-  });
-  if (!res.ok) throw new GitHubError(`${method} ${path} -> ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  return { data: await res.json(), link: res.headers.get("link") };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const read = async (path) => (await call(env.GITHUB_TOKEN, "GET", path)).data;
