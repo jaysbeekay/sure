@@ -47,6 +47,7 @@ id:
       budget_on_track: Anggaran
       maintained_goal_depleted: Dana cadangan
       spending_pace: "Laju pengeluaran"
+      top_movers: "Perubahan terbesar"
       bill_not_covered: "Tagihan"
       loan_payment_change: "Pembayaran pinjaman"
       bank_fees: "Biaya"
@@ -72,6 +73,7 @@ id:
         one: menganggur %{count} hari
         other: menganggur %{count} hari
       over_budget: "melebihi anggaran"
+      vs_prior_period: "vs periode sebelumnya"
       of_income: "dari pendapatan"
       short_on: "kurang pada %{date}"
       fee_charges:
@@ -111,6 +113,9 @@ id:
       spending_pace:
         approaching: "Pengeluaran Anda melaju lebih cepat dari anggaran"
         over: "Anda melebihi anggaran bulan ini"
+      top_movers:
+        up: "%{category} paling banyak naik dalam pengeluaran Anda"
+        down: "%{category} paling banyak turun dalam pengeluaran Anda"
       bill_not_covered: "%{account} mungkin tidak mencukupi untuk %{name}"
       loan_payment_change:
         up: "Pembayaran %{account} akan naik"
@@ -141,6 +146,9 @@ id:
       spending_pace:
         approaching: "Anda telah membelanjakan %{spent_pct}% dari anggaran %{budgeted} saat %{elapsed_pct}% bulan ini telah berlalu. Dengan laju ini, Anda akan membelanjakan sekitar %{projected_spend}."
         over: "Anda telah membelanjakan %{spent} dari anggaran %{budgeted}, atau %{over_by} di atasnya."
+      top_movers:
+        up: "Dibandingkan %{days} hari sebelumnya, pengeluaran paling banyak naik pada %{categories}, dengan kenaikan terbesar %{top_change}."
+        down: "Dibandingkan %{days} hari sebelumnya, pengeluaran paling banyak turun pada %{categories}, dengan penurunan terbesar %{top_change}."
       bill_not_covered: "%{name} sebesar %{amount} jatuh tempo pada %{due_on} dari %{account}. Dengan memperhitungkan tagihan dan pendapatan lain yang terjadwal di rekening tersebut hingga saat itu, saldonya akan kurang sekitar %{shortfall}."
       loan_payment_change:
         up: "Pembayaran %{account} Anda berubah dari %{previous_payment} menjadi %{new_payment} pada %{effective_on}, lebih tinggi %{change_pct}%, sesuai jadwal pinjaman dan suku bunga yang tercatat."

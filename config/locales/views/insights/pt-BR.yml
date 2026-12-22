@@ -41,6 +41,7 @@ pt-BR:
       loan_payment_change: Parcela do empréstimo
       bank_fees: Tarifas
       spending_pace: Ritmo de gastos
+      top_movers: Maiores variações
       fixed_commitments_ratio: Compromissos fixos
     meta:
       next_n_days:
@@ -58,6 +59,7 @@ pt-BR:
       need_attention: precisam de atenção
       of_income: da renda
       over_budget: acima do orçamento
+      vs_prior_period: vs. período anterior
       days_overdue:
         one: "%{count} dia em atraso"
         other: "%{count} dias em atraso"
@@ -107,6 +109,9 @@ pt-BR:
       spending_pace:
         approaching: Seus gastos estão acima do ritmo do orçamento
         over: Você ultrapassou o orçamento este mês
+      top_movers:
+        up: "%{category} foi a que mais subiu nos seus gastos"
+        down: "%{category} foi a que mais caiu nos seus gastos"
       fixed_commitments_ratio:
         up: Os compromissos fixos estão consumindo mais da sua renda
         over_half: Os compromissos fixos já consomem metade da sua renda ou mais
@@ -136,6 +141,9 @@ pt-BR:
       spending_pace:
         approaching: "Você gastou %{spent_pct}% do seu orçamento de %{budgeted} com %{elapsed_pct}% do mês já passado. Nesse ritmo, você gastaria cerca de %{projected_spend}."
         over: "Você gastou %{spent} para um orçamento de %{budgeted}, ou seja, %{over_by} acima."
+      top_movers:
+        up: "Os gastos subiram mais em %{categories} em comparação com os %{days} dias anteriores, com o maior aumento em %{top_change}."
+        down: "Os gastos caíram mais em %{categories} em comparação com os %{days} dias anteriores, com a maior queda em %{top_change}."
       bank_fees:
         recurring: "%{account} teve %{amount} em tarifas nos últimos %{days} dias."
         new: "%{account} teve %{amount} em tarifas nos últimos %{days} dias, sem nenhuma nos %{days} dias anteriores."
