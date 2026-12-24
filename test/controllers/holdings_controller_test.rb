@@ -572,7 +572,75 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
     assert_equal 10_000 - 2 * 200, account.cash_balance
   end
 
+
+  # A partial list: 50 of 80 points is half the fund, and the 20 left over is
+  # shown as the fund's own unlisted row rather than spread over the names.
+  test "a fund's drawer lists its stored holdings with the unlisted remainder" do
+    holding = hold_fund_with_constituents([ [ "HALF", "Half Co", 50 ], [ "THIRTY", "Thirty Co", 30 ] ])
+    holding.security.update_columns(constituents_fetched_at: Time.zone.parse("2026-11-03 10:00"), constituents_fetched_from: "eodhd")
+
+    get holding_url(holding)
+
+    assert_select "#holding-fund-constituents" do
+      assert_select "[data-constituent=HALF]", text: /Half Co.*50\.00%.*\$500\.00/m
+      assert_select "[data-constituent=THIRTY]", text: /30\.00%/
+      assert_select "[data-constituent=HALF].px-3 p.text-primary", text: "Half Co"
+      assert_select "[data-constituent=HALF] p.text-secondary", text: "HALF"
+      assert_select "[data-constituent=unlisted].px-3 div:first-child p.text-secondary", count: 1
+      assert_select "[data-constituent=unlisted]", text: /20\.00%.*\$200\.00/m
+      assert_select "p", text: /#{Regexp.escape(I18n.l(Date.new(2026, 11, 3), format: :long))}/
+    end
+  end
+
+  # The value is the user's; the percentage is the fund's published weight.
+  test "privacy mode blurs what a fund's holdings are worth but not their share of the fund" do
+    holding = hold_fund_with_constituents([ [ "HALF", "Half Co", 50 ] ] + Array.new(26) { |i| [ "T#{i}", "Tiny #{i}", 1 ] })
+
+    get holding_url(holding)
+
+    { "HALF" => [ "50.00%", "$500.00" ], "more" => [ "2.00%", "$20.00" ], "unlisted" => [ "24.00%", "$240.00" ] }.each do |key, (share, value)|
+      assert_select "[data-constituent=#{key}] p.privacy-sensitive", text: value, count: 1
+      assert_select "[data-constituent=#{key}] p:not(.privacy-sensitive)", text: share, count: 1
+    end
+
+    section = css_select("#holding-fund-constituents").first
+    section.css(".privacy-sensitive").each(&:remove)
+    assert_no_match(/\$/, section.to_html)
+  end
+
+  test "a whole-fund list shows no unlisted row" do
+    holding = hold_fund_with_constituents([ [ "W1", "W One", BigDecimal("59.7") ], [ "W2", "W Two", BigDecimal("39.8") ] ])
+
+    get holding_url(holding)
+
+    assert_select "#holding-fund-constituents [data-constituent=W1]", text: /60\.00%/
+    assert_select "#holding-fund-constituents [data-constituent=unlisted]", count: 0
+  end
+
+  test "a fund fetched with no stored holdings shows no breakdown" do
+    holding = hold_fund_with_constituents([])
+    holding.security.update_columns(constituents_fetched_at: Time.current, constituents_fetched_from: "eodhd")
+
+    get holding_url(holding)
+
+    assert_response :success
+    assert_select "#holding-fund-constituents", count: 0
+  end
+
+  test "a holding that is not a fund shows no breakdown" do
+    get holding_url(@holding)
+
+    assert_response :success
+    assert_select "#holding-fund-constituents", count: 0
+  end
+
   private
+    def hold_fund_with_constituents(list)
+      fund = Security.create!(ticker: "FNDX", name: "Fund X", exchange_operating_mic: "XNAS", asset_sub_class: "etf")
+      list.each { |ticker, name, weight| fund.constituents.create!(ticker: ticker, name: name, weight: weight) }
+      @account.holdings.create!(security: fund, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+    end
+
     def assert_turbo_stream_redirect_to(url)
       assert_response :success
       assert_equal "text/vnd.turbo-stream.html", response.media_type

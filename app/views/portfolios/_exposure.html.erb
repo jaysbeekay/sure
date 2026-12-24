@@ -1,0 +1,45 @@
+<%# locals: (statement:, period:, as_of:, exposure:) %>
+
+<%# The holdings with every fund expanded one level by its stored weights. A
+    partial list's remainder and a fund with nothing stored stay rows of their
+    own, so the rows add up to the holdings. %>
+<div id="portfolio-exposure" class="space-y-3">
+  <p class="text-xs text-secondary">
+    <%= t(".description") %>
+    <% if exposure.read_at %>
+      <%= t(".read_on", date: l(exposure.read_at.to_date, format: :long)) %>
+    <% end %>
+  </p>
+  <ul class="bg-container-inset rounded-lg text-sm">
+    <% exposure.rows.each do |row| %>
+      <% held = if row.held_directly && row.through_funds
+                  t(".held.direct_funds")
+                elsif row.held_directly
+                  t(".held.direct")
+                else
+                  t(".held.funds")
+                end %>
+      <%= render DS::FigureRow.new(
+            label: row.name,
+            hint: (held unless row.unlisted),
+            value: format_money(row.amount),
+            value_hint: number_to_percentage(row.weight, precision: 2),
+            muted: row.unlisted,
+            class: "px-4",
+            data: { exposure_row: row.id }
+          ) %>
+    <% end %>
+    <% if exposure.other_count.positive? %>
+      <%= render DS::FigureRow.new(
+            label: t(".other", count: exposure.other_count),
+            value: format_money(exposure.other_amount),
+            muted: true,
+            class: "px-4",
+            data: { exposure_row: "other" }
+          ) %>
+    <% end %>
+  </ul>
+  <% if exposure.opaque_funds.positive? %>
+    <p class="text-xs text-secondary"><%= t(".opaque_funds", count: exposure.opaque_funds) %></p>
+  <% end %>
+</div>

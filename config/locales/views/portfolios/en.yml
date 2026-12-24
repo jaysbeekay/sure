@@ -106,6 +106,22 @@ en:
       add_account: Add an investment account
       description: Connect or add a brokerage, retirement or crypto account and this page will show its value, returns and holdings.
       title: No investment accounts to show
+    exposure:
+      description: What your holdings add up to with each fund opened one level
+        by its reported weights, so a company held directly and through funds is
+        one line. Shares are of the holdings, without cash. A fund inside a fund
+        is not opened further.
+      held:
+        direct: Held directly
+        direct_funds: Held directly and through funds
+        funds: Through funds
+      opaque_funds:
+        one: "Funds without stored holdings: 1. It is shown as one line."
+        other: "Funds without stored holdings: %{count}. Each is shown as one line."
+      other:
+        one: 1 more position
+        other: "%{count} more positions"
+      read_on: The oldest fund holdings were reported on %{date}.
     holdings:
       columns:
         account: Account
@@ -224,6 +240,7 @@ en:
       comparison: Account comparison
       data_quality: Data quality
       drivers: What moved the value
+      exposure: Actual exposure
       holdings: Holdings
       income: Income
       index_chart: Return index
