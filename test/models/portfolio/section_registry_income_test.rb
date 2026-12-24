@@ -345,31 +345,56 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
     calendar = income_locals[:calendar]
 
     assert_equal [ [ aapl, Date.new(2027, 3, 18), :annual ] ], calendar[:upcoming].map { |entry| [ entry.security, entry.date, entry.cadence ] }
-    assert_equal false, calendar[:rate_missing]
+    assert_empty calendar[:withheld]
+  end
+
+  # Due on 25 August, three weeks late, and each payment three weeks early on
+  # the year before: exactly three years back leaves two of the three.
+  test "the calendar still lists a yearly payer whose payment is overdue" do
+    aapl = securities(:aapl)
+    [ Date.new(2023, 7, 14), Date.new(2024, 8, 4), Date.new(2025, 8, 25) ].each do |date|
+      income_trade account: @account, date: date, amount: 50, security: aapl
+    end
+    lay_history
+    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
+
+    assert_equal [ Date.new(2026, 8, 25) ], income_locals[:calendar][:upcoming].map(&:date)
   end
 
   # The payment that dropped out could be the one that breaks the cadence, or
-  # the latest one.
-  test "the calendar is withheld when a payment in its history has no exchange rate" do
-    aapl = securities(:aapl)
-    3.times { |years| income_trade account: @account, date: Date.new(2026, 3, 18).prev_year(years), amount: 50, security: aapl }
+  # the latest one. It says nothing about any other security.
+  test "the calendar withholds a security with an unconvertible payment, and no other" do
+    aapl, msft = securities(:aapl), securities(:msft)
+    [ aapl, msft ].each do |security|
+      3.times { |years| income_trade account: @account, date: Date.new(2026, 3, 18).prev_year(years), amount: 50, security: security }
+      holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: security
+    end
     lay_history
-    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
-    assert_equal 1, income_locals[:calendar][:upcoming].size, "the control: every rate is present"
+    assert_equal 2, income_locals[:calendar][:upcoming].size, "the control: every rate is present"
 
     eur = create_portfolio_account(family: @family, currency: "EUR")
-    income_trade account: eur, date: @as_of.prev_year(3) + 1, amount: 3, security: aapl
+    income_trade account: eur, date: Portfolio::IncomeCalendar.history_start(@as_of), amount: 3, security: aapl
 
     calendar = income_locals[:calendar]
-    assert_empty calendar[:upcoming]
-    assert_equal true, calendar[:rate_missing]
+    assert_equal [ msft ], calendar[:upcoming].map(&:security)
+    assert_equal [ aapl ], calendar[:withheld]
   end
 
-  test "a missing rate with no payment on record leaves nothing to withhold" do
+  # None of these is a payment left out of a held security's history.
+  test "a missing rate for anything but a held security's payment withholds nothing" do
+    aapl, msft = securities(:aapl), securities(:msft)
+    3.times { |years| income_trade account: @account, date: Date.new(2026, 3, 18).prev_year(years), amount: 50, security: aapl }
+    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
     lay_history
-    fee_entry account: create_portfolio_account(family: @family, currency: "EUR"), date: @as_of - 5, amount: 2
+    eur = create_portfolio_account(family: @family, currency: "EUR")
+    fee_entry account: eur, date: @as_of - 5, amount: 2
+    income_transaction account: eur, date: @as_of - 5, amount: 2
+    income_trade account: eur, date: @as_of - 5, amount: 2, security: msft
+    income_trade account: eur, date: @as_of - 5, amount: 0, security: aapl
 
-    assert_equal({ upcoming: [], rate_missing: false }, income_locals[:calendar])
+    calendar = income_locals[:calendar]
+    assert_equal [ aapl ], calendar[:upcoming].map(&:security)
+    assert_empty calendar[:withheld]
   end
 
   private

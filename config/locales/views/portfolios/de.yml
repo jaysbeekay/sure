@@ -121,6 +121,7 @@ de:
         around: Um den %{date}
         basis:
           annual: Aus %{payments} jährlichen Zahlungen
+          half_yearly: Aus %{payments} halbjährlichen Zahlungen
           monthly: Aus %{payments} monatlichen Zahlungen
           quarterly: Aus %{payments} vierteljährlichen Zahlungen
         columns:
@@ -129,8 +130,8 @@ de:
         description: Aus den bisherigen Zahlungsterminen deiner Positionen abgeleitet. Kein Unternehmen oder Anbieter hat diese Zahlungen angekündigt.
         inferred: Abgeleitet
         not_recorded: Noch nicht erfasst
-        rate_missing: "Nicht angezeigt: Für eine frühere Zahlung fehlt der Wechselkurs, daher lassen sich die Termine nicht ableiten."
         title: Erwartete Zahlungen
+        withheld: "Nicht angezeigt für %{securities}: Für eine frühere Zahlung fehlt der Wechselkurs, daher lassen sich die Termine nicht ableiten."
       cash_received: Bar erhalten
       chart_label: Dividenden und Zinsen
       fee_ratio: "%{ratio} des durchschnittlichen Werts"

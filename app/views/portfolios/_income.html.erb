@@ -175,7 +175,7 @@
     </div>
   <% end %>
 
-  <% if calendar[:upcoming].any? || calendar[:rate_missing] %>
+  <% if calendar[:upcoming].any? || calendar[:withheld].any? %>
     <%= render "portfolios/income_calendar", calendar: calendar, as_of: as_of, per_share: per_share, currency: currency %>
   <% end %>
 </div>

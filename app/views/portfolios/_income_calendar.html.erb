@@ -9,7 +9,12 @@
       <h3 class="text-sm font-medium text-primary"><%= t("portfolios.income.calendar.title") %></h3>
       <%= render DS::Pill.new(label: t("portfolios.income.calendar.inferred"), tone: :neutral, marker: false) %>
     </div>
-    <p class="text-xs text-secondary"><%= t("portfolios.income.calendar.#{calendar[:rate_missing] ? "rate_missing" : "description"}") %></p>
+    <% if calendar[:upcoming].any? %>
+      <p class="text-xs text-secondary"><%= t("portfolios.income.calendar.description") %></p>
+    <% end %>
+    <% if calendar[:withheld].any? %>
+      <p class="text-xs text-secondary"><%= t("portfolios.income.calendar.withheld", securities: calendar[:withheld].map(&:ticker).sort.to_sentence) %></p>
+    <% end %>
   </div>
 
   <% if calendar[:upcoming].any? %>

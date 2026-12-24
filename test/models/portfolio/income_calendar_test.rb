@@ -39,14 +39,11 @@ class Portfolio::IncomeCalendarTest < ActiveSupport::TestCase
     assert_empty upcoming(paid(*dates))
   end
 
-  # Two of every three months, and twice a year: neither is a cadence this
-  # knows, and each contains one that it does.
+  # Half of these payments fall on a monthly run.
   test "payments between the steps of a cadence are not that cadence" do
     twice_a_month = (0..11).flat_map { |i| [ Date.new(2026, 9, 3) << i, Date.new(2026, 8, 18) << i ] }
-    twice_a_year = (0..5).map { |i| Date.new(2026, 7, 1) << (6 * i) }
 
     assert_empty upcoming(paid(*twice_a_month))
-    assert_empty upcoming(paid(*twice_a_year))
   end
 
   test "one payment short of the minimum is not a cadence" do
@@ -90,16 +87,88 @@ class Portfolio::IncomeCalendarTest < ActiveSupport::TestCase
     assert_empty upcoming(payments, as_of: due + 15), "it has stopped paying"
   end
 
-  test "two accounts paid a few days apart are one payment of both amounts" do
+  test "a half-yearly payer is inferred on its own step, from four payments" do
+    dates = [ Date.new(2024, 9, 20), Date.new(2025, 3, 14), Date.new(2025, 9, 26), Date.new(2026, 3, 18) ]
+
+    entry = upcoming(paid(*dates)).sole
+
+    assert_equal [ :half_yearly, Date.new(2026, 9, 18), 4 ], [ entry.cadence, entry.date, entry.payments ]
+    assert_empty upcoming(paid(*dates.last(3)))
+  end
+
+  # The half-year step also lands on a yearly payer's midsummer special and on
+  # every other quarter, so each has to be told from a half-yearly payer.
+  test "a half-yearly run does not take in a yearly payer's special or a quarterly payer's gap" do
+    yearly = [ 0, 1, 2, 3 ].map { |years| Date.new(2026, 3, 18).prev_year(years) }
+    with_special = paid(*yearly, Date.new(2025, 9, 18))
+    assert_equal [ :annual, Date.new(2027, 3, 18) ], upcoming(with_special).map { |entry| [ entry.cadence, entry.date ] }.sole
+
+    quarters = (0..11).map { |i| Date.new(2026, 7, 15) << (3 * i) }
+    assert_empty upcoming(paid(*(quarters - [ quarters[1] ]))), "the latest gap leaves no run of four quarters"
+    assert_equal [ :quarterly ], upcoming(paid(*(quarters - [ quarters[5] ]))).map(&:cadence), "an older gap ends the run"
+  end
+
+  # Eleven quarters against a monthly run of four: the longer run is the past.
+  test "a quarterly payer that turned monthly is read by its latest payments" do
+    quarters = (0..10).map { |i| Date.new(2026, 4, 15) << (3 * i) }
+    may, june, july = Date.new(2026, 5, 15), Date.new(2026, 6, 15), Date.new(2026, 7, 15)
+
+    turned = upcoming(paid(*quarters, may, june, july), as_of: july + 5).sole
+    assert_equal [ :monthly, Date.new(2026, 8, 15), 4 ], [ turned.cadence, turned.date, turned.payments ]
+
+    assert_empty upcoming(paid(*quarters, may, june), as_of: june + 5), "neither cadence yet"
+  end
+
+  # Two brokers credit one dividend ten days apart. Read together, every
+  # quarter has a payment off the run.
+  test "accounts credited more than five days apart make one entry of both amounts" do
     first = quarterly(4, last: Date.new(2026, 7, 15))
-    second = first.map { |payment| event(payment.date + 5, 10) }
+    second = first.map { |payment| event(payment.date + 10, 10, account: "second") }
 
     entry = upcoming(first + second).sole
 
-    assert_equal 4, entry.payments
+    assert_equal [ Date.new(2026, 10, 15), 4 ], [ entry.date, entry.payments ]
     assert_equal BigDecimal(14), entry.amount
-    assert_nil entry.entry_id, "two entries, so neither one's per-share figure is the payment's"
-    assert_equal first.last.entry_id, upcoming(first).sole.entry_id
+    assert_equal first.last.entry_id, entry.entry_id
+  end
+
+  # The first account is already paid for this quarter, so what is still to
+  # come is the second's alone.
+  test "an account whose next payment is a step later is not in the amount" do
+    first = quarterly(5, last: Date.new(2026, 9, 10))
+    second = quarterly(4, last: Date.new(2026, 6, 20), account: "second")
+
+    entry = upcoming(first + second).sole
+
+    assert_equal [ Date.new(2026, 9, 20), BigDecimal(4) ], [ entry.date, entry.amount ]
+  end
+
+  test "an account that no longer holds the security is not read" do
+    first = quarterly(4, last: Date.new(2026, 7, 15))
+    second = first.map { |payment| event(payment.date - 3, 10, account: "second") }
+
+    entry = upcoming(first + second, positions: [ [ "first", @aapl.id ] ]).sole
+
+    assert_equal [ Date.new(2026, 10, 15), BigDecimal(4) ], [ entry.date, entry.amount ]
+  end
+
+  test "a payment in parts names its entry only when all of it came on one day untaxed" do
+    regular = quarterly(4, last: Date.new(2026, 7, 15))
+
+    assert_equal regular.last.entry_id, upcoming(regular + [ event(Date.new(2026, 7, 15), 2) ]).sole.entry_id
+    assert_nil upcoming(regular + [ event(Date.new(2026, 7, 16), 2) ]).sole.entry_id
+    assert_nil upcoming(regular + [ event(Date.new(2026, 7, 15), -1) ]).sole.entry_id
+  end
+
+  # The oldest payment a yearly run can need, on the last day the payer is
+  # still waited for.
+  test "the history reaches an overdue yearly run whose every step came early" do
+    oldest = Portfolio::IncomeCalendar.history_start(@as_of)
+    dates = [ oldest, Date.new(2024, 8, 4), Date.new(2025, 8, 25) ]
+    assert_equal Date.new(2023, 7, 14), oldest
+
+    assert_equal [ Date.new(2026, 8, 25) ], upcoming(paid(*dates)).map(&:date)
+    assert_empty upcoming(paid(oldest - 1, *dates.last(2)))
   end
 
   test "tax withheld nets off its payment, and a reversed payment does not count" do
@@ -111,35 +180,35 @@ class Portfolio::IncomeCalendarTest < ActiveSupport::TestCase
   end
 
   test "a security no longer held has no entry" do
-    assert_empty upcoming(quarterly(12, last: Date.new(2026, 7, 15)), held: [ @msft.id ])
+    assert_empty upcoming(quarterly(12, last: Date.new(2026, 7, 15)), positions: [ [ "first", @msft.id ] ])
   end
 
   test "entries are sorted by date" do
     rows = [ row(@aapl, quarterly(4, last: Date.new(2026, 8, 20))), row(@msft, quarterly(4, last: Date.new(2026, 7, 15))) ]
-    calendar = Portfolio::IncomeCalendar.new(rows: rows, held_security_ids: [ @aapl.id, @msft.id ], as_of: @as_of)
+    calendar = Portfolio::IncomeCalendar.new(rows: rows, positions: [ [ "first", @aapl.id ], [ "first", @msft.id ] ], as_of: @as_of)
 
     assert_equal [ @msft, @aapl ], calendar.upcoming.map(&:security)
   end
 
   private
     # `count` payments a quarter apart, oldest first, of 1, 2, 3 ... each.
-    def quarterly(count, last:)
-      count.times.map { |i| event(last << (3 * (count - 1 - i)), i + 1) }
+    def quarterly(count, last:, account: "first")
+      count.times.map { |i| event(last << (3 * (count - 1 - i)), i + 1, account: account) }
     end
 
     def paid(*dates)
       dates.map { |date| event(date, 10) }
     end
 
-    def event(date, amount)
-      Portfolio::IncomeBySecurity::Event.new(entry_id: SecureRandom.uuid, account_id: "account", date: date, amount: BigDecimal(amount))
+    def event(date, amount, account: "first")
+      Portfolio::IncomeBySecurity::Event.new(entry_id: SecureRandom.uuid, account_id: account, date: date, amount: BigDecimal(amount))
     end
 
     def row(security, events)
       Portfolio::IncomeBySecurity::Row.new(kind: :security, security: security, amount: events.sum(&:amount), events: events, reinvested: BigDecimal(0))
     end
 
-    def upcoming(events, held: [ @aapl.id ], as_of: @as_of)
-      Portfolio::IncomeCalendar.new(rows: [ row(@aapl, events) ], held_security_ids: held, as_of: as_of).upcoming
+    def upcoming(events, positions: [ [ "first", @aapl.id ], [ "second", @aapl.id ] ], as_of: @as_of)
+      Portfolio::IncomeCalendar.new(rows: [ row(@aapl, events) ], positions: positions, as_of: as_of).upcoming
     end
 end

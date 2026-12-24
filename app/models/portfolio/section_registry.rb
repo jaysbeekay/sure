@@ -660,7 +660,7 @@ class Portfolio::SectionRegistry
     # needs more history than the period or the comparison years hold.
     def income_history
       @income_history ||= statement.performance(
-        period: Period.custom(start_date: as_of.prev_year(Portfolio::IncomeCalendar::HISTORY_YEARS) + 1.day, end_date: as_of)
+        period: Period.custom(start_date: Portfolio::IncomeCalendar.history_start(as_of), end_date: as_of)
       )
     end
 
@@ -699,17 +699,20 @@ class Portfolio::SectionRegistry
       @income_per_share ||= Portfolio::IncomePerShare.new(income_by_security.rows + income_history_rows).to_h
     end
 
-    # The next expected payment of each security held now. Withheld when a rate
-    # is missing from the history (R13): the payment that dropped out could be
-    # the latest one, or the one that breaks the cadence.
+    # The next expected payment of each security held now, and the held
+    # securities withheld because a payment in their history has no exchange
+    # rate: it could be the latest one, or the one that breaks the cadence.
     def income_calendar
       @income_calendar ||= begin
-        rate_missing = income_history_rows.any? && income_history.rate_missing?
+        unconverted = Array(income_history.income[:unconverted_security_ids]).map { |id| Portfolio::IncomeBySecurity.canonical_id(id) }
+        withheld, listed = holdings_rows.partition { |row| unconverted.include?(row.security.id.to_s) }
         calendar = Portfolio::IncomeCalendar.new(
-          rows: income_history_rows, held_security_ids: holdings_rows.map { |row| row.security.id }, as_of: as_of
+          rows: income_history_rows,
+          positions: listed.flat_map { |row| row.positions.map { |holding| [ holding.account_id, row.security.id ] } },
+          as_of: as_of
         )
 
-        { upcoming: rate_missing ? [] : calendar.upcoming, rate_missing: rate_missing }
+        { upcoming: calendar.upcoming, withheld: withheld.map(&:security) }
       end
     end
 

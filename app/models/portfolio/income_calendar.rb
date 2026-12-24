@@ -2,61 +2,85 @@
 # has paid on. Nothing here is announced by a company or a provider: a security
 # whose payments follow no cadence has no entry.
 #
-# A cadence is a run of payments, each one step (a month, a quarter or a year)
-# after the last, give or take its tolerance. A payment off the run is a
-# special: allowed once for every SPECIALS_PER payments on it, since a payer
-# with more than that is on no cadence, or on another one.
+# Each account is read on its own, since two brokers can credit one dividend
+# more than a week apart. A cadence is a run of payments into it, each one step
+# (a month, a quarter, half a year or a year) after the last, give or take its
+# tolerance. A payment off the run is a special. A run may have one for every
+# SPECIALS_PER payments on it, and no more than one among the latest
+# SPECIALS_PER payments, so a payer that changed its cadence is not read by the
+# old one.
+#
+# A security then has one entry: the soonest date any account expects, and the
+# last payments of the accounts that expect one within the tolerance of it.
 class Portfolio::IncomeCalendar
+  # Yearly and half-yearly dates follow the results announcement, which moves
+  # by weeks. A yearly run needs three payments and not four because the fourth
+  # would take more than three years to appear.
   Cadence = Data.define(:key, :months, :tolerance_days, :min_payments)
   CADENCES = [
     Cadence.new(key: :monthly, months: 1, tolerance_days: 7, min_payments: 4),
     Cadence.new(key: :quarterly, months: 3, tolerance_days: 14, min_payments: 4),
+    Cadence.new(key: :half_yearly, months: 6, tolerance_days: 21, min_payments: 4),
     Cadence.new(key: :annual, months: 12, tolerance_days: 21, min_payments: 3)
   ].freeze
 
   SPECIALS_PER = 4
 
-  # The history an annual run of three needs.
-  HISTORY_YEARS = 3
-
-  # One dividend reaches two accounts a few days apart, and tax withheld from
-  # it is an entry of its own. Entries this close are one payment.
+  # Tax withheld from a dividend is an entry of its own and can post a few days
+  # after it. Entries this close are one payment.
   SAME_PAYMENT_DAYS = 5
 
-  Payment = Data.define(:date, :amount, :events)
-  Run = Data.define(:cadence, :payments, :drift)
+  Payment = Data.define(:date, :amount, :events) do
+    # Its entry, when that names the payment's per-share figure
+    # (Portfolio::IncomePerShare): all of it paid on one day, no tax taken off.
+    def entry_id
+      events.first.entry_id if events.all? { |event| event.amount.positive? && event.date == date }
+    end
+  end
+
+  Run = Data.define(:cadence, :payments, :drift) do
+    def last = payments.first
+    def next_date = last.date >> cadence.months
+    def latest_date = next_date + cadence.tolerance_days
+  end
+
   # `date` can be up to the cadence's tolerance before `as_of`: expected by
-  # now and not on record yet. `amount` is the last payment's, not a forecast,
-  # and `entry_id` its entry, nil when it was made of several.
+  # now and not on record yet. `amount` is what was last paid, not a forecast.
   Upcoming = Data.define(:security, :date, :amount, :entry_id, :cadence, :payments)
 
-  # `rows` are Portfolio::IncomeBySecurity rows over the history.
-  def initialize(rows:, held_security_ids:, as_of:)
+  # The first day of the history a yearly run needs: its payments, with the
+  # last overdue by the whole tolerance and every step early by as much.
+  def self.history_start(as_of)
+    yearly = CADENCES.max_by(&:months)
+    (as_of << yearly.months * yearly.min_payments) - yearly.tolerance_days * yearly.min_payments
+  end
+
+  # `rows` are Portfolio::IncomeBySecurity rows over the history, and
+  # `positions` the [account id, security id] pairs held at `as_of`.
+  def initialize(rows:, positions:, as_of:)
     @rows = rows
-    @held_security_ids = held_security_ids.map(&:to_s).to_set
+    @positions = positions.map { |pair| pair.map(&:to_s) }.to_set
     @as_of = as_of
   end
 
   # Soonest first, one entry a security.
   def upcoming
-    @upcoming ||= @rows
-      .select { |row| @held_security_ids.include?(row.security.id.to_s) }
-      .filter_map { |row| upcoming_for(row) }
+    @upcoming ||= @rows.filter_map { |row| upcoming_for(row) }
       .sort_by { |entry| [ entry.date, entry.security.ticker.to_s ] }
   end
 
   private
     def upcoming_for(row)
-      payments = payments_from(row.events)
-      runs = CADENCES.flat_map { |cadence| payments.filter_map { |last| run_ending(last, cadence, payments) } }
-      # Drift settles a special paid within tolerance of the real payment.
-      run = runs.min_by { |candidate| [ -candidate.payments.size, candidate.drift ] }
-      return nil if run.nil?
+      runs = row.events.group_by(&:account_id).filter_map do |account_id, events|
+        run_of(payments_from(events)) if @positions.include?([ account_id.to_s, row.security.id.to_s ])
+      end
+      soonest = runs.min_by { |run| [ run.next_date, -run.payments.size ] }
+      return nil if soonest.nil?
 
-      last = run.payments.first
       Upcoming.new(
-        security: row.security, date: last.date >> run.cadence.months, amount: last.amount,
-        entry_id: (last.events.first.entry_id if last.events.one?), cadence: run.cadence.key, payments: run.payments.size
+        security: row.security, date: soonest.next_date,
+        amount: runs.select { |run| run.next_date <= soonest.latest_date }.sum(BigDecimal(0)) { |run| run.last.amount },
+        entry_id: soonest.last.entry_id, cadence: soonest.cadence.key, payments: soonest.payments.size
       )
     end
 
@@ -69,21 +93,29 @@ class Portfolio::IncomeCalendar
         .select { |payment| payment.amount.positive? }
     end
 
+    # Drift settles a special paid within tolerance of the real payment.
+    def run_of(payments)
+      CADENCES.flat_map { |cadence| payments.filter_map { |last| run_ending(last, cadence, payments) } }
+        .min_by { |run| [ -run.payments.size, run.drift ] }
+    end
+
     # The run that ends at `last`, newest first, or nil when there is none, or
     # when its next payment is so late that the payer has stopped.
     def run_ending(last, cadence, payments)
-      return nil if (last.date >> cadence.months) + cadence.tolerance_days < @as_of
-
-      run, drift = [ last ], 0
-      while (previous = payment_near(run.last.date << cadence.months, cadence, payments))
-        drift += days_apart(previous.date, run.last.date << cadence.months)
-        run << previous
+      on_run, drift = [ last ], 0
+      while (previous = payment_near(on_run.last.date << cadence.months, cadence, payments))
+        drift += days_apart(previous.date, on_run.last.date << cadence.months)
+        on_run << previous
       end
 
-      specials = payments.count { |payment| payment.date >= run.last.date } - run.size
-      return nil if run.size < cadence.min_payments || specials * SPECIALS_PER > run.size
+      run = Run.new(cadence: cadence, payments: on_run, drift: drift)
+      run if run.latest_date >= @as_of && on_run.size >= cadence.min_payments && specials_allowed?(on_run, payments)
+    end
 
-      Run.new(cadence: cadence, payments: run, drift: drift)
+    def specials_allowed?(on_run, payments)
+      specials = payments.select { |payment| payment.date >= on_run.last.date } - on_run
+
+      specials.size * SPECIALS_PER <= on_run.size && (payments.last(SPECIALS_PER) & specials).size <= 1
     end
 
     def payment_near(date, cadence, payments)

@@ -1561,7 +1561,7 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
                   fees: BigDecimal(0), average_value: BigDecimal(0), fee_ratio: nil },
         trailing: { total: BigDecimal(40) }, bars: [ { label: "Mar 2026", short_label: "Mar", income: 40.0, expense: 0.0 } ],
         securities: securities_table, yields: { aapl.id.to_s => BigDecimal("0.05"), msft.id.to_s => nil },
-        changes: {}, per_share: {}, calendar: { upcoming: [], rate_missing: false }, rate_missing: false
+        changes: {}, per_share: {}, calendar: { upcoming: [], withheld: [] }, rate_missing: false
       }
     )
     page = Nokogiri::HTML.fragment(html)
@@ -1672,14 +1672,16 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "the income section says why the calendar is withheld" do
+  test "the income section names a security the calendar withholds, and why" do
     travel_to Date.new(2026, 9, 15) do
       income_history(days_ago: { 40 => 30, 132 => 30, 222 => 30, 314 => 30 })
-      Portfolio::Performance.any_instance.stubs(:rate_missing?).returns(true)
+      eur = create_portfolio_account(family: @family, currency: "EUR")
+      eur.update!(owner: @user)
+      income_trade account: eur, date: Date.current - 40, amount: 5, security: @payer
 
       get portfolio_path(period: "last_30_days")
 
-      assert_select "#portfolio-income-calendar p", text: I18n.t("portfolios.income.calendar.rate_missing")
+      assert_select "#portfolio-income-calendar p", text: I18n.t("portfolios.income.calendar.withheld", securities: "TSTINC")
       assert_select "tr[data-portfolio-income-expected]", count: 0
     end
   end
