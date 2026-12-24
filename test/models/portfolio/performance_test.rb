@@ -179,9 +179,10 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
     assert_nil result.sortino
   end
 
-  # One observation has no sample deviation, as volatility has none.
+  # One observation has no sample deviation, as volatility has none. A
+  # falling day, so a single shortfall cannot slip through as a figure.
   test "sharpe and sortino are nil below the volatility minimum" do
-    lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_100, market_flow: 100, start_non_cash: 1_000
+    lay_balance account: @account, date: @day_one, opening: 1_000, closing: 900, market_flow: -100, start_non_cash: 1_000
 
     result = performance(end_date: @day_one, risk_free_rate: BigDecimal("0.04"))
 
@@ -211,6 +212,14 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
     assert_nil flat_at_zero.sharpe
     assert_nil flat_at_zero.sortino
 
+    # Three days of +10% each: equal, but not zero, so a variance computed
+    # from them leaves a rounding residue (about 3e-34) and a ratio near 1e16.
+    steady = create_portfolio_account(family: @family)
+    lay_balance account: steady, date: @day_one, opening: 1_000, closing: 1_100, market_flow: 100, start_non_cash: 1_000
+    lay_balance account: steady, date: @day_two, opening: 1_100, closing: 1_210, market_flow: 110
+    lay_balance account: steady, date: day_three, opening: 1_210, closing: 1_331, market_flow: 121
+    assert_nil performance(account_ids: [ steady.id ], end_date: day_three, risk_free_rate: BigDecimal("0.04")).sharpe
+
     other = create_portfolio_account(family: @family)
     lay_balance account: other, date: @day_one, opening: 1_000, closing: 1_000, start_non_cash: 1_000
     lay_balance account: other, date: @day_two, opening: 1_000, closing: 1_100, market_flow: 100
@@ -238,6 +247,7 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
     build_textbook_case
 
     assert_equal performance.cache_key, performance(risk_free_rate: nil).cache_key
+    assert_no_match(/_rf/, performance.cache_key, "no rate adds no segment")
     refute_equal performance.cache_key, performance(risk_free_rate: BigDecimal("0")).cache_key
   end
 
