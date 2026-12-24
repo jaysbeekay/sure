@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_09_100100) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_24_100000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pgcrypto"
@@ -923,6 +923,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_09_100100) do
     t.string "name"
     t.boolean "personal_budgets", default: false, null: false
     t.boolean "recurring_transactions_disabled", default: false, null: false
+    t.decimal "risk_free_rate_percent", precision: 5, scale: 2
     t.string "stripe_customer_id"
     t.string "timezone"
     t.datetime "updated_at", null: false
