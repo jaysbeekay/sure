@@ -36,7 +36,7 @@
       <% table.with_column(t("portfolios.income.calendar.columns.expected"), hide_below: :sm) { |entry| expected.call(entry) } %>
       <% table.with_column(t("portfolios.income.calendar.columns.last_payment"), numeric: true, class: "privacy-sensitive") do |entry| %>
         <p><%= format_money(Money.new(entry.amount, currency)) %></p>
-        <% if (share = income_per_share(per_share[entry.entry_id], currency)) %>
+        <% if (share = income_per_share(per_share[entry.entry_id]&.amount, currency)) %>
           <p class="text-xs text-secondary"><%= t("portfolios.income.payments.per_share", amount: share) %></p>
         <% end %>
       <% end %>

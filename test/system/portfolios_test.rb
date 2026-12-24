@@ -197,6 +197,32 @@ class PortfoliosTest < ApplicationSystemTestCase
     assert_selector "#portfolioIndexChart svg path[d]"
   end
 
+  # The whole loop an admin follows: no rate, so a prompt in place of the two
+  # cards; the prompt's link to Preferences; a rate entered there saves on
+  # change; back on the page the cards are shown and the prompt is gone.
+  test "setting a risk-free rate from the prompt shows Sharpe and Sortino" do
+    visit portfolio_path
+
+    within("#portfolio-performance") do
+      assert_no_text I18n.t("portfolios.performance.sharpe")
+      click_link I18n.t("portfolios.performance.risk_free_rate_link")
+    end
+
+    assert_current_path settings_preferences_path
+    fill_in I18n.t("settings.preferences.show.risk_free_rate_percent"), with: "4.25"
+    find("body").click
+    assert_selector "input[name='user[family_attributes][risk_free_rate_percent]'][value='4.25']"
+    assert_equal BigDecimal("4.25"), @user.family.reload.risk_free_rate_percent
+
+    visit portfolio_path
+
+    within("#portfolio-performance") do
+      assert_text I18n.t("portfolios.performance.sharpe")
+      assert_text I18n.t("portfolios.performance.sortino")
+      assert_no_selector "#portfolio-risk-free-rate-prompt"
+    end
+  end
+
   # <main> scrolls on the y axis, which makes its overflow-x auto too, so one
   # row wider than a phone pans the whole page sideways.
   test "portfolio page does not scroll sideways on a phone" do

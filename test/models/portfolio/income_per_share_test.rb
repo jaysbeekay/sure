@@ -60,6 +60,37 @@ class Portfolio::IncomePerShareTest < ActiveSupport::TestCase
     assert_nil per_share(entry)
   end
 
+  # Holdings that stop before the payment say nothing about the days between.
+  test "holdings must reach to within a week of the payment" do
+    hold_daily @aapl, qty: 40
+    entry = income_trade account: @account, date: @paid_on, amount: 20, security: @aapl
+    last_day = @paid_on - 1 - Portfolio::IncomePerShare::HOLDINGS_GAP_DAYS
+
+    @account.holdings.where("date > ?", last_day).delete_all
+    assert_equal BigDecimal("0.5"), per_share(entry)
+
+    @account.holdings.where(date: last_day).delete_all
+    assert_nil per_share(entry)
+  end
+
+  # IBKR books a payment in lieu beside the dividend, each for the shares it
+  # covered: 60 and 40 on 100 shares is $1.00 a share, not $0.60 and $0.40.
+  test "one day's payments are added up before they are divided" do
+    hold_daily @aapl, qty: 100
+    dividend = income_trade account: @account, date: @paid_on, amount: 60, security: @aapl
+    in_lieu = income_transaction account: @account, date: @paid_on, amount: 40, extra: { "security_id" => @aapl.id }
+    tax = income_trade account: @account, date: @paid_on, amount: -15, security: @aapl
+    alone = income_trade account: @account, date: @paid_on + 1, amount: 30, security: @aapl
+    hold @aapl, on: @paid_on, qty: 100
+
+    figures = per_shares
+
+    assert_equal [ BigDecimal(1), true ], [ figures[dividend.id].amount, figures[dividend.id].joint ]
+    assert_equal figures[dividend.id], figures[in_lieu.id]
+    assert_nil figures[tax.id]
+    assert_equal [ BigDecimal("0.3"), false ], [ figures[alone.id].amount, figures[alone.id].joint ]
+  end
+
   test "a position emptied before the window has no per-share figure" do
     hold_daily @aapl, qty: 0
     entry = income_trade account: @account, date: @paid_on, amount: 20, security: @aapl
@@ -96,9 +127,9 @@ class Portfolio::IncomePerShareTest < ActiveSupport::TestCase
 
     figures = per_shares(accounts: [ @account, other ])
 
-    assert_equal BigDecimal("0.5"), figures[first.id]
-    assert_equal BigDecimal("0.2"), figures[second.id]
-    assert_equal BigDecimal(2), figures[third.id]
+    assert_equal BigDecimal("0.5"), figures[first.id].amount
+    assert_equal BigDecimal("0.2"), figures[second.id].amount
+    assert_equal BigDecimal(2), figures[third.id].amount
   end
 
   private
@@ -111,7 +142,7 @@ class Portfolio::IncomePerShareTest < ActiveSupport::TestCase
     end
 
     def per_share(entry)
-      per_shares[entry.id]
+      per_shares[entry.id]&.amount
     end
 
     def per_shares(accounts: [ @account ])

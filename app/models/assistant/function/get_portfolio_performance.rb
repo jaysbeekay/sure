@@ -19,6 +19,17 @@ class Assistant::Function::GetPortfolioPerformance < Assistant::Function
 
         The money-weighted return, in the portfolio page's words: #{I18n.t("portfolios.performance.mwr_hint", locale: :en)}
 
+        sharpe and sortino are risk-adjusted ratios, plain numbers rather than
+        percentages: the return above the family's risk_free_rate per unit of
+        volatility (sortino counts only falls below that rate).
+        Days with nothing held are left out of both, though volatility counts
+        them as zero returns. They are annualised from 365 days held and
+        stated over the days held below that.
+        risk_free_rate_set is false when the family has set no risk-free rate;
+        both are then null, and the user can set one in Preferences.
+        risk_adjusted_withheld_because says why both are null when a rate is
+        set but an account in scope is valued by valuations.
+
         money_weighted_ambiguous is true when the deposits and withdrawals may fit
         more than one rate, so the money-weighted figures may be one of several
         that solve the same flows. Report the figure, and say it may not be the
@@ -66,6 +77,11 @@ class Assistant::Function::GetPortfolioPerformance < Assistant::Function
       money_weighted_ambiguous: performance.money_weighted_return_ambiguous?,
       volatility: percent(performance.volatility),
       max_drawdown: percent(performance.max_drawdown),
+      risk_free_rate_set: !performance.risk_free_rate.nil?,
+      risk_free_rate: percent(performance.risk_free_rate),
+      sharpe: performance.sharpe&.round(4)&.to_f,
+      sortino: performance.sortino&.round(4)&.to_f,
+      risk_adjusted_withheld_because: risk_adjusted_withheld_because(performance),
       suppressed_days: Array(performance.suppressed_dates).size,
       return_scopes: return_scope_rows(period),
       drivers: drivers(performance.drivers)
@@ -101,6 +117,13 @@ class Assistant::Function::GetPortfolioPerformance < Assistant::Function
         "Valued by valuations, with no record of money paid in or out, so its time-weighted figure " \
           "is a value return and it has no money-weighted return; it withholds the portfolio's money-weighted figure."
       end
+    end
+
+    def risk_adjusted_withheld_because(performance)
+      return nil if performance.risk_free_rate.nil? || !performance.valuation_tracked_in_scope?
+
+      "An account is valued by valuations, with no record of money paid in or out, so the daily " \
+        "returns include that money and do not measure return for risk."
     end
 
     def drivers(values)

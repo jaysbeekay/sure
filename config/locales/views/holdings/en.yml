@@ -67,6 +67,16 @@ en:
       provider_cost_hint: Your provider supplies this position's cost, so its
         lot costs cannot be set.
       provider_cost_clear_hint: A cost you set earlier can still be cleared.
+    fund_constituents:
+      more:
+        one: 1 more listed holding
+        other: "%{count} more listed holdings"
+      provider: the provider
+      read_on: As reported by %{source} on %{date}. Each holding is shown once;
+        a fund inside this fund is not expanded further.
+      read_unknown: The date these holdings were reported is not recorded. Each
+        holding is shown once; a fund inside this fund is not expanded further.
+      unlisted: Holdings the fund's list does not name
     missing_price_tooltip:
       description: This investment has missing values and we could not calculate
         its returns or value.
@@ -79,6 +89,7 @@ en:
         on this account.  This action cannot be undone.
       delete_title: Delete holding
       edit_security: Edit security
+      fund_holdings: Fund holdings
       history: History
       no_trade_history: No trade history available for this holding.
       overview: Overview

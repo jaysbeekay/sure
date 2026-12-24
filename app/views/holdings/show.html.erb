@@ -154,6 +154,11 @@
         </dl>
       </div>
     <% end %>
+    <% if @fund_breakdown %>
+      <% dialog.with_section(title: t(".fund_holdings"), open: false) do %>
+        <%= render "holdings/fund_constituents", holding: @holding, breakdown: @fund_breakdown %>
+      <% end %>
+    <% end %>
     <%# The only way to write `classification_source: "manual"` and
         `classification_locked`. Both are read by Security::Provided and
         Security#apply_classification_defaults, and neither had a writer before
