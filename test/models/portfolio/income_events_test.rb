@@ -166,6 +166,21 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
     assert_equal BigDecimal(0), by_security.cash_received
   end
 
+  # The quick-edit badge offers Reinvestment on a Transaction too, so the cash
+  # leg of a DRIP can carry the label beside the Trade that bought the units.
+  # Only the Trade is the reinvestment, or the purchase counts twice.
+  test "a transaction labelled reinvestment beside the trade is not counted again" do
+    income_trade account: @account, date: @mar, amount: 100, security: @msft
+    reinvestment_trade account: @account, date: @mar, security: @msft, qty: 5, price: 10
+    @account.entries.create!(
+      name: "Reinvestment", date: @mar, amount: 50, currency: "USD",
+      entryable: Transaction.new(kind: "standard", investment_activity_label: "Reinvestment", extra: { "security_id" => @msft.id })
+    )
+    lay_flat_balances cash_by_date: { @mar => 50 }
+
+    assert_equal BigDecimal(50), row_for(income_by_security, @msft).reinvested
+  end
+
   # A plain purchase of the same security is not a reinvestment, whatever day
   # it falls on.
   test "a buy of a security that paid is not reinvested income" do
@@ -228,10 +243,7 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
     income = Marshal.load(Marshal.dump(Portfolio::Performance.new(
       family: @family, account_ids: [ @account.id ], period: period
     ).income))
-    by_security = Portfolio::IncomeBySecurity.new(
-      amounts: income[:by_security], total: income[:total],
-      events: income[:events], reinvested: income[:reinvested_by_security]
-    )
+    by_security = Portfolio::IncomeBySecurity.from_income(income)
 
     assert_equal [ dividend.id ], row_for(by_security, @msft).events.map(&:entry_id)
     assert_equal [ @mar ], row_for(by_security, @msft).events.map(&:date)
@@ -250,10 +262,7 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
     def income_by_security
       income = income_for.to_h
 
-      Portfolio::IncomeBySecurity.new(
-        amounts: income[:by_security], total: income[:total],
-        events: income[:events], reinvested: income[:reinvested_by_security]
-      )
+      Portfolio::IncomeBySecurity.from_income(income)
     end
 
     def row_for(by_security, security)

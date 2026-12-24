@@ -14,11 +14,19 @@ class Portfolio::IncomeBySecurity
   # Keyed by the id as Security's uuid type casts it, as the row lookup reads it
   # back, so two spellings of one id are summed. An id that is not a uuid has
   # no key and stays in #unattributed.
-  def initialize(amounts:, total:, events: [], reinvested: {})
+  # The page and the assistant build it from a Portfolio::Income#to_h hash,
+  # cached or not, with #from_income; events and reinvested are required so a
+  # caller cannot drop them and report every dividend as cash received.
+  def initialize(amounts:, total:, events:, reinvested:)
     @amounts = canonical_sums(amounts)
     @total = total
     @events = Array(events).map { |event| event.to_h.with_indifferent_access }
     @reinvested_amounts = canonical_sums(reinvested)
+  end
+
+  def self.from_income(income)
+    income = income.to_h.with_indifferent_access
+    new(amounts: income[:by_security], total: income[:total], events: income[:events], reinvested: income[:reinvested_by_security])
   end
 
   def self.canonical_id(id)

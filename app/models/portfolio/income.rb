@@ -132,6 +132,11 @@ class Portfolio::Income
   # few days after its dividend still pairs. One that falls in the next period
   # counts there, capped by that period's income. An entry naming no security
   # pairs with nothing.
+  #
+  # LIMITATION: only a Trade labelled Reinvestment is read. Sharesight books a
+  # DRP allotment it also records as a trade with the trade's own label
+  # ("Buy"), pairing it with the payout only in memory during the import, so
+  # that payout reads as cash received.
   def reinvested_by_security
     @reinvested_by_security ||= begin
       income, reinvested = Hash.new(BigDecimal(0)), Hash.new(BigDecimal(0))

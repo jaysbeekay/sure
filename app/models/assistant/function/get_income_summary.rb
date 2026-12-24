@@ -42,7 +42,7 @@ class Assistant::Function::GetIncomeSummary < Assistant::Function
     return unavailable(period) unless performance.any? && history_in?(period)
 
     income = performance.income.to_h.with_indifferent_access
-    securities = Portfolio::IncomeBySecurity.new(amounts: income[:by_security], total: income[:total])
+    securities = Portfolio::IncomeBySecurity.from_income(income)
 
     {
       period: period_summary(period),
