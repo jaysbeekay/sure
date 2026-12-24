@@ -1,4 +1,4 @@
-<%# locals: (statement:, period:, as_of:, income:, trailing:, bars:, securities:, yields:, changes:, per_share:, rate_missing:) %>
+<%# locals: (statement:, period:, as_of:, income:, trailing:, bars:, securities:, yields:, changes:, per_share:, calendar:, rate_missing:) %>
 
 <%# Dividends and interest by the month they were paid. `income` is
     Portfolio::Performance#income for the selected period and `trailing` the
@@ -173,5 +173,9 @@
         </p>
       <% end %>
     </div>
+  <% end %>
+
+  <% if calendar[:upcoming].any? || calendar[:rate_missing] %>
+    <%= render "portfolios/income_calendar", calendar: calendar, as_of: as_of, per_share: per_share, currency: currency %>
   <% end %>
 </div>

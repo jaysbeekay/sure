@@ -1,0 +1,45 @@
+<%# locals: (calendar:, as_of:, per_share:, currency:) %>
+
+<%# The next payment expected of each held security that pays on a cadence
+    (Portfolio::IncomeCalendar). Every date is inferred, so the block says so
+    in its heading and each row says what from. %>
+<div id="portfolio-income-calendar" class="space-y-3">
+  <div class="px-4 space-y-1">
+    <div class="flex items-center gap-2">
+      <h3 class="text-sm font-medium text-primary"><%= t("portfolios.income.calendar.title") %></h3>
+      <%= render DS::Pill.new(label: t("portfolios.income.calendar.inferred"), tone: :neutral, marker: false) %>
+    </div>
+    <p class="text-xs text-secondary"><%= t("portfolios.income.calendar.#{calendar[:rate_missing] ? "rate_missing" : "description"}") %></p>
+  </div>
+
+  <% if calendar[:upcoming].any? %>
+    <%
+      expected = ->(entry) do
+        around = t("portfolios.income.calendar.around", date: l(entry.date, format: :long))
+        late = tag.p(t("portfolios.income.calendar.not_recorded"), class: "text-xs text-secondary") if entry.date < as_of
+        safe_join([ tag.p(around), late ].compact)
+      end
+    %>
+    <%= render DS::Table.new(
+          rows: calendar[:upcoming],
+          inset: true,
+          class: "@container",
+          label: t("portfolios.income.calendar.title"),
+          row_opts: ->(entry) { { data: { portfolio_income_expected: entry.security.ticker } } }
+        ) do |table| %>
+      <% table.with_column(t("portfolios.income.securities.columns.security"), row_header: true) do |entry| %>
+        <p><%= entry.security.ticker %></p>
+        <%# The date's column drops out of a table this narrow. %>
+        <div class="@sm:hidden font-normal"><%= expected.call(entry) %></div>
+        <p class="text-xs text-secondary font-normal"><%= t("portfolios.income.calendar.basis.#{entry.cadence}", payments: entry.payments) %></p>
+      <% end %>
+      <% table.with_column(t("portfolios.income.calendar.columns.expected"), hide_below: :sm) { |entry| expected.call(entry) } %>
+      <% table.with_column(t("portfolios.income.calendar.columns.last_payment"), numeric: true, class: "privacy-sensitive") do |entry| %>
+        <p><%= format_money(Money.new(entry.amount, currency)) %></p>
+        <% if (share = income_per_share(per_share[entry.entry_id], currency)) %>
+          <p class="text-xs text-secondary"><%= t("portfolios.income.payments.per_share", amount: share) %></p>
+        <% end %>
+      <% end %>
+    <% end %>
+  <% end %>
+</div>

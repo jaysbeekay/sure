@@ -117,6 +117,20 @@ de:
       positions_caption: Positionen in %{ticker} nach Konto
       toggle_positions: Positionen in %{ticker} anzeigen
     income:
+      calendar:
+        around: Um den %{date}
+        basis:
+          annual: Aus %{payments} jährlichen Zahlungen
+          monthly: Aus %{payments} monatlichen Zahlungen
+          quarterly: Aus %{payments} vierteljährlichen Zahlungen
+        columns:
+          expected: Erwartet
+          last_payment: Letzte Zahlung
+        description: Aus den bisherigen Zahlungsterminen deiner Positionen abgeleitet. Kein Unternehmen oder Anbieter hat diese Zahlungen angekündigt.
+        inferred: Abgeleitet
+        not_recorded: Noch nicht erfasst
+        rate_missing: "Nicht angezeigt: Für eine frühere Zahlung fehlt der Wechselkurs, daher lassen sich die Termine nicht ableiten."
+        title: Erwartete Zahlungen
       cash_received: Bar erhalten
       chart_label: Dividenden und Zinsen
       fee_ratio: "%{ratio} des durchschnittlichen Werts"

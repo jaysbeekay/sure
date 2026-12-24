@@ -331,6 +331,47 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
     assert_equal({ dividend.id => BigDecimal("0.91") }, income_locals[:per_share])
   end
 
+  # Three annual payments are three years of history, which neither the period
+  # nor the comparison years hold.
+  test "the calendar reads three years back whatever the period is, for securities still held" do
+    aapl = securities(:aapl)
+    msft = securities(:msft)
+    [ aapl, msft ].each do |security|
+      [ 0, 1, 2 ].each { |years| income_trade account: @account, date: Date.new(2026, 3, 18).prev_year(years), amount: 50, security: security }
+    end
+    lay_history
+    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
+
+    calendar = income_locals[:calendar]
+
+    assert_equal [ [ aapl, Date.new(2027, 3, 18), :annual ] ], calendar[:upcoming].map { |entry| [ entry.security, entry.date, entry.cadence ] }
+    assert_equal false, calendar[:rate_missing]
+  end
+
+  # The payment that dropped out could be the one that breaks the cadence, or
+  # the latest one.
+  test "the calendar is withheld when a payment in its history has no exchange rate" do
+    aapl = securities(:aapl)
+    3.times { |years| income_trade account: @account, date: Date.new(2026, 3, 18).prev_year(years), amount: 50, security: aapl }
+    lay_history
+    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
+    assert_equal 1, income_locals[:calendar][:upcoming].size, "the control: every rate is present"
+
+    eur = create_portfolio_account(family: @family, currency: "EUR")
+    income_trade account: eur, date: @as_of.prev_year(3) + 1, amount: 3, security: aapl
+
+    calendar = income_locals[:calendar]
+    assert_empty calendar[:upcoming]
+    assert_equal true, calendar[:rate_missing]
+  end
+
+  test "a missing rate with no payment on record leaves nothing to withhold" do
+    lay_history
+    fee_entry account: create_portfolio_account(family: @family, currency: "EUR"), date: @as_of - 5, amount: 2
+
+    assert_equal({ upcoming: [], rate_missing: false }, income_locals[:calendar])
+  end
+
   private
     def pay(date, amount)
       entry = income_trade account: @account, date: date, amount: amount

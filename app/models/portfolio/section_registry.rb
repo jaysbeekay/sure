@@ -177,6 +177,7 @@ class Portfolio::SectionRegistry
           locals: shared_locals.merge(income: income, trailing: trailing_income, bars: income_bars,
                                       securities: income_by_security, yields: income_yields,
                                       changes: income_changes, per_share: income_per_share,
+                                      calendar: income_calendar,
                                       rate_missing: income_rate_missing?),
           visible: true,
           collapsible: true
@@ -643,6 +644,18 @@ class Portfolio::SectionRegistry
       @trailing_performance ||= performance_over_year_to(as_of)
     end
 
+    # The payments the calendar infers from. Its own window: a yearly payer
+    # needs more history than the period or the comparison years hold.
+    def income_history
+      @income_history ||= statement.performance(
+        period: Period.custom(start_date: as_of.prev_year(Portfolio::IncomeCalendar::HISTORY_YEARS) + 1.day, end_date: as_of)
+      )
+    end
+
+    def income_history_rows
+      @income_history_rows ||= Portfolio::IncomeBySecurity.from_income(income_history.income).rows
+    end
+
     def performance_over_year_to(date)
       statement.performance(period: Period.custom(start_date: date.prev_year + 1.day, end_date: date))
     end
@@ -669,8 +682,23 @@ class Portfolio::SectionRegistry
       end
     end
 
+    # For the payments listed under each security and the calendar's last ones.
     def income_per_share
-      @income_per_share ||= Portfolio::IncomePerShare.new(income_by_security.rows).to_h
+      @income_per_share ||= Portfolio::IncomePerShare.new(income_by_security.rows + income_history_rows).to_h
+    end
+
+    # The next expected payment of each security held now. Withheld when a rate
+    # is missing from the history (R13): the payment that dropped out could be
+    # the latest one, or the one that breaks the cadence.
+    def income_calendar
+      @income_calendar ||= begin
+        rate_missing = income_history_rows.any? && income_history.rate_missing?
+        calendar = Portfolio::IncomeCalendar.new(
+          rows: income_history_rows, held_security_ids: holdings_rows.map { |row| row.security.id }, as_of: as_of
+        )
+
+        { upcoming: rate_missing ? [] : calendar.upcoming, rate_missing: rate_missing }
+      end
     end
 
     # Yield-on-cost for each security in the table: the trailing twelve months'
