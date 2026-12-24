@@ -133,9 +133,10 @@ de:
         label: Zahlungen von %{security}
         not_compared:
           no_base: "Kein Vergleich: Im Vorjahr gab es keine Nettoerträge."
-          partial_year: "Kein Vergleich: Es ist nicht erfasst, dass du dieses Wertpapier zu Beginn des Vorjahres gehalten hast."
-          rate_missing: "Kein Vergleich: Für eine Zahlung in einem dieser Jahre fehlt der Wechselkurs."
+          partial_year: "Kein Vergleich: Nicht für jedes Konto mit einer Zahlung ist erfasst, dass es das Wertpapier zu Beginn des Vorjahres hielt."
+          rate_missing: "Kein Vergleich: In einem dieser Jahre fehlt ein Wechselkurs."
         per_share: "%{amount} pro Anteil"
+        per_share_joint: "%{amount} pro Anteil für den Tag"
         reinvested: "%{amount} von %{total} wurden wieder angelegt."
         two_years: "%{current} in den letzten 12 Monaten, %{previous} in den 12 Monaten davor."
       period_total: Dividenden und Zinsen im Zeitraum (%{period})

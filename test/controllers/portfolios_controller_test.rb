@@ -1624,6 +1624,17 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "two income payments on one day each show what the day came to per share" do
+    travel_to Date.new(2026, 9, 15) do
+      income_history(days_ago: { 10 => 24 })
+      income_trade account: accounts(:investment), date: Date.current - 10, amount: 16, security: @payer
+
+      get portfolio_path(period: "last_30_days")
+
+      assert_select "tr[data-portfolio-income-payment] p", text: I18n.t("portfolios.income.payments.per_share_joint", amount: "$1.00"), count: 2
+    end
+  end
+
   test "the income section's query count does not grow with payers or payments" do
     travel_to Date.new(2026, 9, 15) do
       income_history(days_ago: { 10 => 12 })

@@ -160,9 +160,10 @@ en:
         label: Payments from %{security}
         not_compared:
           no_base: "Not compared: there was no net income in the previous year."
-          partial_year: "Not compared: there is no record of holding this security when the previous year began."
-          rate_missing: "Not compared: a payment in one of these years has no exchange rate."
+          partial_year: "Not compared: not every account it paid into is on record as holding it when the previous year began."
+          rate_missing: "Not compared: an exchange rate is missing in one of these years."
         per_share: "%{amount} per share"
+        per_share_joint: "%{amount} per share for the day"
         reinvested: "%{amount} of the %{total} was reinvested."
         two_years: "%{current} in the last 12 months, %{previous} in the 12 months before."
       period_total: Dividends and interest in %{period}

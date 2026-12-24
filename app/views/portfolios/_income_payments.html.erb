@@ -35,8 +35,9 @@
       <% table.with_column(t("portfolios.income.payments.columns.date")) { |event| l(event.date, format: :long) } %>
       <% table.with_column(t("portfolios.income.payments.columns.amount"), numeric: true, class: "privacy-sensitive") do |event| %>
         <p><%= format_money(Money.new(event.amount, currency)) %></p>
-        <% if (share = income_per_share(per_share[event.entry_id], currency)) %>
-          <p class="text-xs text-secondary"><%= t("portfolios.income.payments.per_share", amount: share) %></p>
+        <% figure = per_share[event.entry_id] %>
+        <% if (share = income_per_share(figure&.amount, currency)) %>
+          <p class="text-xs text-secondary"><%= t("portfolios.income.payments.#{figure.joint ? "per_share_joint" : "per_share"}", amount: share) %></p>
         <% end %>
       <% end %>
     <% end %>

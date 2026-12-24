@@ -9,12 +9,20 @@
 # day they cover from ENTITLEMENT_DAYS before the payment to the day before
 # it: whichever day was the ex-date, the answer is the same. Otherwise the
 # event has no figure rather than a guess.
+#
+# What one security paid into one account on one day is added up first. A
+# broker can book a dividend in parts, such as a payment in lieu for the
+# shares it had lent out, and each part divided by every share would be too
+# little. Each part then carries the day's figure, marked joint.
 class Portfolio::IncomePerShare
+  Figure = Data.define(:amount, :joint)
+
   ENTITLEMENT_DAYS = 60
 
-  # Holdings from an account that syncs weekly need not have a row on the
-  # window's first day. One this close to it still covers the window.
-  COVERAGE_SLACK_DAYS = 7
+  # Calculated holdings have a row for every day (Holding::Gapfillable). A
+  # provider's own rows are written when it syncs, so the first and the last
+  # of a window may be up to a week inside it.
+  HOLDINGS_GAP_DAYS = 7
 
   # `rows` are Portfolio::IncomeBySecurity rows, whose events come from
   # accounts already scoped to the family.
@@ -22,45 +30,51 @@ class Portfolio::IncomePerShare
     @rows = rows
   end
 
-  # { entry_id => BigDecimal }, without the events that have no figure.
+  # { entry_id => Figure }, without the events that have no figure.
   def to_h
-    @to_h ||= begin
-      payments = @rows.flat_map { |row| row.events.select { |event| event.amount.positive? }.map { |event| [ row.security.id, event ] } }
-      shares = steady_shares(payments)
+    @to_h ||= days.each_with_index.with_object({}) do |((_key, events), index), figures|
+      next unless steady_shares[index]
 
-      payments.each_with_object({}) do |(_security_id, event), figures|
-        figures[event.entry_id] = event.amount / shares[event.entry_id] if shares[event.entry_id]
-      end
+      figure = Figure.new(amount: events.sum(BigDecimal(0), &:amount) / steady_shares[index], joint: events.many?)
+      events.each { |event| figures[event.entry_id] = figure }
     end
   end
 
   private
-    # { entry_id => shares }, in one query however many payments there are.
-    # A position kept in two currencies has a row for each, so its count is
-    # not known from either.
-    def steady_shares(payments)
-      return {} if payments.empty?
+    # [[[account, security, date], events], ...], reversals and tax left out.
+    def days
+      @days ||= @rows
+        .flat_map { |row| row.events.select { |event| event.amount.positive? }.map { |event| [ row.security.id, event ] } }
+        .group_by { |security_id, event| [ event.account_id, security_id, event.date ] }
+        .map { |key, payments| [ key, payments.map(&:last) ] }
+    end
 
-      sql = <<~SQL
-        SELECT payments.entry_id, MIN(holdings.qty) AS shares
-        FROM jsonb_to_recordset(CAST(:payments AS jsonb))
-          AS payments(entry_id text, account_id uuid, security_id uuid, date date)
-        JOIN holdings ON holdings.account_id = payments.account_id
-          AND holdings.security_id = payments.security_id
-          AND holdings.date BETWEEN payments.date - :entitlement_days AND payments.date - 1
-        GROUP BY payments.entry_id, payments.date
-        HAVING MIN(holdings.qty) = MAX(holdings.qty)
-          AND MIN(holdings.qty) > 0
-          AND COUNT(DISTINCT holdings.currency) = 1
-          AND MIN(holdings.date) <= payments.date - :entitlement_days + :slack_days
-      SQL
-      binds = {
-        payments: payments.map { |security_id, event| event.to_h.slice(:entry_id, :account_id, :date).merge(security_id: security_id) }.to_json,
-        entitlement_days: ENTITLEMENT_DAYS,
-        slack_days: COVERAGE_SLACK_DAYS
-      }
+    # { position in #days => shares }, in one query however many there are. A
+    # position kept in two currencies has a row for each, so its count is not
+    # known from either.
+    def steady_shares
+      @steady_shares ||= if days.empty?
+        {}
+      else
+        sql = <<~SQL
+          SELECT payments.index, MIN(holdings.qty) AS shares
+          FROM jsonb_to_recordset(CAST(:payments AS jsonb))
+            AS payments(index integer, account_id uuid, security_id uuid, date date)
+          JOIN holdings ON holdings.account_id = payments.account_id
+            AND holdings.security_id = payments.security_id
+            AND holdings.date BETWEEN payments.date - :entitlement_days AND payments.date - 1
+          GROUP BY payments.index, payments.date
+          HAVING MIN(holdings.qty) = MAX(holdings.qty)
+            AND MIN(holdings.qty) > 0
+            AND COUNT(DISTINCT holdings.currency) = 1
+            AND MIN(holdings.date) <= payments.date - :entitlement_days + :gap_days
+            AND MAX(holdings.date) >= payments.date - 1 - :gap_days
+        SQL
+        payments = days.each_with_index.map { |((account_id, security_id, date), _events), index| { index: index, account_id: account_id, security_id: security_id, date: date } }
+        binds = { payments: payments.to_json, entitlement_days: ENTITLEMENT_DAYS, gap_days: HOLDINGS_GAP_DAYS }
 
-      ActiveRecord::Base.connection.select_rows(ActiveRecord::Base.sanitize_sql_array([ sql, binds ]))
-        .to_h { |entry_id, shares| [ entry_id, BigDecimal(shares.to_s) ] }
+        ActiveRecord::Base.connection.select_rows(ActiveRecord::Base.sanitize_sql_array([ sql, binds ]))
+          .to_h { |index, shares| [ index.to_i, BigDecimal(shares.to_s) ] }
+      end
     end
 end

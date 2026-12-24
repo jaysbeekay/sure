@@ -13,7 +13,7 @@
     the three add up to the figure above the chart, so a provider that records
     no security shows up as a row rather than as a gap. Each row opens on its
     payments. `changes` is { "security-uuid" => Portfolio::IncomeYearOverYear::Change }
-    and `per_share` is { entry_id => amount }, without the unknown ones. %>
+    and `per_share` is Portfolio::IncomePerShare#to_h. %>
 <% currency = statement.family.currency %>
 <div id="portfolio-income" class="space-y-4">
   <%# Above both branches: when every payout was unconvertible, "nothing was
