@@ -276,8 +276,8 @@ class InvestmentStatement
   EXPOSURE_ROWS = 15
   FUND_SUB_CLASSES = %w[etf mutual_fund].freeze
 
-  Exposure = Data.define(:rows, :other_count, :other_amount, :total, :opaque_funds, :read_at) do
-    def expanded? = rows.any?(&:through_funds)
+  Exposure = Data.define(:rows, :other_count, :other_amount, :total, :opaque_funds, :read_at, :expanded) do
+    def expanded? = expanded
   end
   ExposureRow = Data.define(:id, :name, :amount, :weight, :held_directly, :through_funds, :unlisted)
 
@@ -285,12 +285,14 @@ class InvestmentStatement
   # stored weights: the allocation look-through's rows, summed per exposure
   # identity, so a stock held directly and through funds is one line. A partial
   # list's remainder stays its fund's own row, and a fund with nothing stored
-  # stays one opaque row, so the rows add up to the holdings. `read_at` is the
-  # oldest fetch among the funds that were expanded.
+  # stays one opaque row, so the rows add up to the holdings. Zero-value rows
+  # (a zero-weight constituent) are dropped, as `build_segments` drops them.
+  # `read_at` is the oldest fetch among the funds that were expanded, and
+  # `expanded` looks at every row, not only those within `limit`.
   def exposure(limit: EXPOSURE_ROWS)
     grouped = look_through_rows.group_by { |row| row[:id].to_s }.map do |id, rows|
       [ id, rows.first[:name], rows.sum { |row| row[:value] }, rows.map { |row| row[:held_directly] }.uniq ]
-    end.sort_by { |_, _, value, _| -value }
+    end.select { |_, _, value, _| value.positive? }.sort_by { |_, _, value, _| -value }
     total = grouped.sum { |_, _, value, _| value }
     rows = grouped.first(limit).map do |id, name, value, held|
       ExposureRow.new(id: id, name: name, amount: Money.new(value, family.currency),
@@ -306,7 +308,8 @@ class InvestmentStatement
       other_amount: Money.new(other.sum { |_, _, value, _| value }, family.currency),
       total: Money.new(total, family.currency),
       opaque_funds: funds.count { |s| s.asset_sub_class.in?(FUND_SUB_CLASSES) && constituent_weights_for(s).empty? },
-      read_at: funds.reject { |s| constituent_weights_for(s).empty? }.filter_map(&:constituents_fetched_at).min
+      read_at: funds.reject { |s| constituent_weights_for(s).empty? }.filter_map(&:constituents_fetched_at).min,
+      expanded: grouped.any? { |_, _, _, held| held.include?(false) }
     )
   end
 

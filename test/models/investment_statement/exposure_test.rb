@@ -140,6 +140,35 @@ class InvestmentStatement::ExposureTest < ActiveSupport::TestCase
     assert_equal old, exposure.read_at
   end
 
+  # Visibility is about the whole portfolio, not the rows that fit the limit:
+  # a small fund below many large direct holdings is still expanded.
+  test "a fund below the row limit still counts as expanded" do
+    fund = hold_fund("SMALL", 10)
+    fund.constituents.create!(ticker: "TINY", weight: 100)
+
+    exposure = @statement.exposure(limit: 1)
+
+    assert_not exposure.rows.any?(&:through_funds), "the fund's row fits the limit; the test proves nothing"
+    assert exposure.expanded?
+  end
+
+  # A zero-weight constituent is worth nothing: no $0.00 row, and it does not
+  # swell the "more positions" count.
+  test "zero-value rows are dropped before the limit" do
+    before = @statement.exposure(limit: 1000).rows.size
+    fund = hold_fund("ZERO", 1000)
+    fund.constituents.create!(ticker: "REAL", weight: 100)
+    fund.constituents.create!(ticker: "ZERO1", weight: 0)
+    fund.constituents.create!(ticker: "ZERO2", weight: 0)
+
+    statement = InvestmentStatement.new(@family)
+    rows = statement.exposure(limit: 1000).rows
+
+    assert_nil rows.find { |row| row.id.start_with?("ZERO") }, "a zero-value constituent got a row"
+    assert_equal before + 1, rows.size
+    assert_equal before, statement.exposure(limit: 1).other_count
+  end
+
   private
     def row_for(id, exposure = @statement.exposure(limit: 100))
       exposure.rows.find { |row| row.id == id.to_s }
