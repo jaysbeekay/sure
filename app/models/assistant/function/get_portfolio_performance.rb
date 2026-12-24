@@ -26,7 +26,7 @@ class Assistant::Function::GetPortfolioPerformance < Assistant::Function
         risk_free_rate_set is false when the family has set no risk-free rate;
         both are then null, and the user can set one in Preferences.
         risk_adjusted_withheld_because says why both are null when a rate is
-        set but an account's flows are unknown.
+        set but an account in scope is valued by valuations.
 
         money_weighted_ambiguous is true when the deposits and withdrawals may fit
         more than one rate, so the money-weighted figures may be one of several
@@ -118,7 +118,7 @@ class Assistant::Function::GetPortfolioPerformance < Assistant::Function
     end
 
     def risk_adjusted_withheld_because(performance)
-      return nil if performance.risk_free_rate.nil? || performance.flows_known?
+      return nil if performance.risk_free_rate.nil? || !performance.valuation_tracked_in_scope?
 
       "An account is valued by valuations, with no record of money paid in or out, so the daily " \
         "returns include that money and do not measure return for risk."

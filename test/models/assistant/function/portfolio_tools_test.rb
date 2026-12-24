@@ -183,6 +183,15 @@ class Assistant::Function::PortfolioToolsTest < ActiveSupport::TestCase
     assert_not_nil known[:sharpe], "precondition: a figure while every account's flows are known"
     assert_nil known[:risk_adjusted_withheld_because]
 
+    # A brokerage synced today: its flows are not yet known, but it is not
+    # valued by hand, so the figures stay and no valuation reason is given.
+    synced_today = create_portfolio_account(family: @family, name: "New brokerage")
+    synced_today.update!(owner: @admin)
+    lay_balance account: synced_today, date: @day_two, opening: 500, closing: 550, market_flow: 50, start_non_cash: 500
+    with_new = call(Assistant::Function::GetPortfolioPerformance, { "period" => "last_30_days" })
+    assert_not_nil with_new[:sharpe]
+    assert_nil with_new[:risk_adjusted_withheld_because]
+
     valued = create_portfolio_account(family: @family, name: "Valued brokerage")
     valued.update!(owner: @admin)
     lay_balance account: valued, date: @day_one, opening: 500, closing: 500

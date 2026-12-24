@@ -648,12 +648,14 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     why = I18n.t("portfolios.performance.risk_adjusted_flows_unknown")
     card_text = -> { css_select("#portfolio-performance .grid > div").select { |card| card.at_css("span").text.strip == I18n.t("portfolios.performance.sharpe") }.map(&:text).join }
 
-    Portfolio::Performance.any_instance.stubs(:flows_known?).returns(false)
+    Portfolio::Performance.any_instance.stubs(:valuation_tracked_in_scope?).returns(true)
     get portfolio_path
     assert_response :success
     assert_includes card_text.call, why
 
-    Portfolio::Performance.any_instance.stubs(:flows_known?).returns(true)
+    # Flows not yet known, but no account valued by hand: no reason given.
+    Portfolio::Performance.any_instance.stubs(:flows_known?).returns(false)
+    Portfolio::Performance.any_instance.stubs(:valuation_tracked_in_scope?).returns(false)
     get portfolio_path
     assert_response :success
     assert_includes card_text.call, I18n.t("portfolios.performance.sharpe_hint")

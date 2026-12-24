@@ -117,10 +117,10 @@ class Portfolio::Performance
   # standard deviation of those excess returns. Annualised by
   # sqrt(TRADING_PERIODS_PER_YEAR) from MIN_DAYS_FOR_ANNUALISATION; below it,
   # stated over the period by sqrt of the observation count. nil when no
-  # risk-free rate is set, when volatility is withheld, when any account's
-  # flows are unknown (#flows_known?: the series is then a change in value,
-  # deposits included, not a return on risk), or when every return is the
-  # same.
+  # risk-free rate is set, when volatility is withheld, when an account in
+  # scope is valuation tracked (#valuation_tracked_in_scope?: the series is
+  # then a change in value, deposits included, not a return on risk), or when
+  # every return is the same.
   def sharpe
     metrics[:sharpe]
   end
@@ -185,6 +185,16 @@ class Portfolio::Performance
   # change in value, and the UI must not call them time-weighted.
   def flows_known?
     metrics[:flows_known]
+  end
+
+  # True when an account in the scope is valuation tracked: its deposits are
+  # unknown and chain as return. Narrower than !#flows_known?, which an
+  # account with a single balance day also turns (a brokerage synced today);
+  # DailyReturns prices that one's arrival as a composition flow, so it does
+  # not make the series a value change, and #time_weighted_supported? does
+  # not blank the portfolio for it either.
+  def valuation_tracked_in_scope?
+    metrics[:valuation_tracked]
   end
 
   # True when a currency pair had no rate anywhere in the period, in which
@@ -310,8 +320,7 @@ class Portfolio::Performance
       # Applied to the whole scope: see #time_weighted_supported? and
       # #money_weighted_supported?.
       withhold_time_weighted = rate_missing || !time_weighted_supported?
-      # The rule #money_weighted_supported? applies to each account.
-      flows_known = return_scopes.values.all? { |scope| scope.balance_days.zero? || scope.supports_money_weighted_return? }
+      valuation_tracked = return_scopes.values.any?(&:valuation_tracked?)
       chained = withhold_time_weighted ? nil : chain(returns)
       money_weighted_result = rate_missing || !money_weighted_supported?(rows) ? nil : money_weighted(rows)
       money_weighted_rate = money_weighted_result&.fetch(:rate)
@@ -326,10 +335,12 @@ class Portfolio::Performance
         mwr_ambiguous: money_weighted_result.present? && money_weighted_result.fetch(:ambiguous),
         volatility: withhold_time_weighted ? nil : annualized_volatility(returns),
         max_drawdown: withhold_time_weighted ? nil : drawdown(returns),
-        **risk_adjusted(withhold_time_weighted || !flows_known ? [] : returns),
+        **risk_adjusted(withhold_time_weighted || valuation_tracked ? [] : returns),
         index_series: withhold_time_weighted ? [] : rebased_index(returns),
         drivers: drivers.to_h,
-        flows_known: flows_known,
+        # The rule #money_weighted_supported? applies to each account.
+        flows_known: return_scopes.values.all? { |scope| scope.balance_days.zero? || scope.supports_money_weighted_return? },
+        valuation_tracked: valuation_tracked,
         rate_missing: rate_missing,
         suppressed_dates: rows.select(&:suppressed).map(&:date),
         day_count: rows.size

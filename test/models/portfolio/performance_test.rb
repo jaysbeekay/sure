@@ -143,6 +143,25 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
     refute_in_delta 6.7884, result.sharpe.to_f, 0.01
   end
 
+  # A second brokerage synced today has one balance day: its flows are not
+  # yet known (flows_known? is false), but nothing in it is a value change
+  # posing as return -- DailyReturns prices its arrival as a composition
+  # flow. Only a valuation-tracked account withholds the ratios, as only one
+  # turns the return label; time_weighted_supported? declines to blank the
+  # portfolio for an account like this.
+  test "an account synced today does not withhold sharpe and sortino" do
+    lay_risk_series
+    today = create_portfolio_account(family: @family)
+    lay_balance account: today, date: risk_series_end, opening: 500, closing: 550, market_flow: 50, start_non_cash: 500
+
+    result = performance(account_ids: [ @account.id, today.id ], end_date: risk_series_end, risk_free_rate: BigDecimal("0.04"))
+
+    assert_not result.flows_known?, "precondition: one balance day leaves its flows unknown"
+    assert_not result.valuation_tracked_in_scope?
+    assert_not_nil result.sharpe
+    assert_not_nil result.sortino
+  end
+
   # A valuation-tracked account's deposits move its value and chain as
   # return, so the daily returns are a change in value, not a return on
   # risk. Volatility of that series is still reported; a return-per-risk
@@ -158,6 +177,7 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
     unknown = performance(account_ids: [ @account.id, valued.id ], end_date: risk_series_end, risk_free_rate: BigDecimal("0.04"))
 
     assert_not unknown.flows_known?
+    assert unknown.valuation_tracked_in_scope?
     assert_not_nil unknown.volatility, "the series itself is still reported"
     assert_nil unknown.sharpe
     assert_nil unknown.sortino

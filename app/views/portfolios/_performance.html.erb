@@ -96,11 +96,11 @@
 
     <%# Measured against the family's risk-free rate, so with none set there
         is nothing to show: the prompt below takes their place. With a rate,
-        nil reads as no data, withheld on volatility's terms -- and, with any
-        account's flows unknown, because the series is a change in value
-        rather than a return on risk, which the hint then says. %>
+        nil reads as no data, withheld on volatility's terms -- and, with a
+        valuation-tracked account in scope, because the series is a change in
+        value rather than a return on risk, which the hint then says. %>
     <% unless performance.risk_free_rate.nil? %>
-      <% flows_unknown_hint = t("portfolios.performance.risk_adjusted_flows_unknown") unless performance.flows_known? %>
+      <% flows_unknown_hint = t("portfolios.performance.risk_adjusted_flows_unknown") if performance.valuation_tracked_in_scope? %>
       <%= render "portfolios/kpi_card",
             icon: "scale",
             label: t("portfolios.performance.sharpe"),
