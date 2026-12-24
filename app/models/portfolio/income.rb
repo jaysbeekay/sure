@@ -138,8 +138,13 @@ class Portfolio::Income
   # a Transaction, so beside a Trade it is at most the purchase's cash leg,
   # which can post days later; a feed that writes only Transactions has no
   # Trade, and the Transaction is then the only record of the purchase.
-  # DailyReturns#income_entries already leaves out one that brought cash in,
-  # and split parts.
+  # DailyReturns#income_entries already leaves out one that brought cash in.
+  #
+  # Accepted by this rule: one Trade hides every labelled Transaction for its
+  # account and security over the period; a cash leg posting in the next
+  # period, which holds no Trade, counts there as well as the Trade here; a
+  # reversal (cash in) is ignored rather than
+  # netted; a split part labelled Reinvestment counts, a fee part included.
   #
   # LIMITATION: only an entry labelled Reinvestment is read. Sharesight books a
   # DRP allotment it also records as a trade with the trade's own label

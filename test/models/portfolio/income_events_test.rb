@@ -222,15 +222,16 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
   end
 
   # Entry#split! copies the label to every part, so a Reinvestment debit split
-  # into the purchase and a fee leaves a "Reinvestment" fee. A split part is
-  # not read as a reinvestment.
-  test "the parts of a split transaction labelled reinvestment are not counted" do
+  # into the purchase and a fee leaves a "Reinvestment" fee. The parts count,
+  # fee included: dropping them would drop the purchase with it, and the fee
+  # overstating the reinvestment is the accepted cost.
+  test "the parts of a split transaction labelled reinvestment are counted" do
     income_trade account: @account, date: @mar, amount: 100, security: @msft
     debit = reinvestment_transaction account: @account, date: @mar, amount: 100, security: @msft
     debit.split!([ { name: "Units", amount: 90 }, { name: "Fee", amount: 10 } ])
     lay_flat_balances cash_by_date: { @mar => 0 }
 
-    assert_equal BigDecimal(0), row_for(income_by_security, @msft).reinvested
+    assert_equal BigDecimal(100), row_for(income_by_security, @msft).reinvested
   end
 
   # A plain purchase of the same security is not a reinvestment, whatever day

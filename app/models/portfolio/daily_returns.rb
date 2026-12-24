@@ -1435,7 +1435,6 @@ class Portfolio::DailyReturns
             entries.account_id::text AS account_id,
             entries.date AS date,
             entries.entryable_type AS entryable_type,
-            entries.parent_entry_id AS parent_entry_id,
             COALESCE(
               trades.security_id::text,
               LOWER(NULLIF(transactions.extra->>'security_id', '')),
@@ -1466,11 +1465,11 @@ class Portfolio::DailyReturns
           CASE WHEN flow_class = 'income' THEN 'income' ELSE 'reinvestment' END AS kind,
           CASE WHEN flow_class = 'income' THEN -amount ELSE amount END AS amount
         FROM classified
-        -- A Reinvestment Transaction only as cash going out, and not a split
-        -- part: Entry#split! copies the label to every part, fees included.
+        -- A Reinvestment Transaction only as cash going out. A split part
+        -- counts, a fee part included, since Entry#split! copies the label.
         WHERE flow_class = 'income'
           OR (flow_class = 'internal' AND label = 'Reinvestment'
-            AND (entryable_type = 'Trade' OR (parent_entry_id IS NULL AND amount > 0)))
+            AND (entryable_type = 'Trade' OR amount > 0))
         ORDER BY date, entry_id
       SQL
     end
