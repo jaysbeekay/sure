@@ -302,6 +302,35 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
     assert_equal BigDecimal(10), securities.cash_received
   end
 
+  # Both comparison years are fixed by `as_of`: the 30-day period holds one of
+  # the four payments and must not become the comparison.
+  test "each listed security compares the year to as_of with the year before, whatever the period is" do
+    aapl = securities(:aapl)
+    holding_snapshot account: @account, date: @as_of.prev_year(2) + 1, qty: 10, price: 50, cost_basis: 40, security: aapl
+    [ [ 10, 6 ], [ 200, 5 ], [ 400, 4 ], [ 700, 4 ] ].each do |days, amount|
+      income_trade account: @account, date: @as_of - days, amount: amount, security: aapl
+    end
+    lay_history
+
+    change = income_locals[:changes].fetch(aapl.id.to_s)
+
+    assert_equal BigDecimal(11), change.current
+    assert_equal BigDecimal(8), change.previous
+    assert_in_delta 0.375, change.fraction.to_f, 0.0000001
+  end
+
+  test "the section's per-share figures are keyed by payment" do
+    aapl = securities(:aapl)
+    paid_on = @as_of - 10
+    Portfolio::IncomePerShare::ENTITLEMENT_DAYS.downto(1) do |days|
+      holding_snapshot account: @account, date: paid_on - days, qty: 40, price: 50, cost_basis: 40, security: aapl
+    end
+    dividend = income_trade account: @account, date: paid_on, amount: BigDecimal("36.4"), security: aapl
+    lay_history
+
+    assert_equal({ dividend.id => BigDecimal("0.91") }, income_locals[:per_share].transform_values(&:amount))
+  end
+
   private
     def pay(date, amount)
       entry = income_trade account: @account, date: date, amount: amount

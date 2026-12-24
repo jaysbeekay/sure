@@ -1556,7 +1556,7 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
                   fees: BigDecimal(0), average_value: BigDecimal(0), fee_ratio: nil },
         trailing: { total: BigDecimal(40) }, bars: [ { label: "Mar 2026", short_label: "Mar", income: 40.0, expense: 0.0 } ],
         securities: securities_table, yields: { aapl.id.to_s => BigDecimal("0.05"), msft.id.to_s => nil },
-        rate_missing: false
+        changes: {}, per_share: {}, rate_missing: false
       }
     )
     page = Nokogiri::HTML.fragment(html)
@@ -1565,6 +1565,88 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     assert_no_match(/%/, page.at_css("tr[data-portfolio-income-security=MSFT]").text,
                     "no yield for MSFT: a dash, not 0.00%")
     assert_includes page.at_css("tr[data-portfolio-income-security=MSFT]").text, "—"
+  end
+
+  # Rendered from real entries: each row opens on the payments behind its
+  # amount, and the amounts of both kinds of row reach the page.
+  test "an income row opens on its payments, newest first, with the change on the previous year" do
+    travel_to Date.new(2026, 9, 15) do
+      dividends = income_history(days_ago: { 10 => 12, 100 => 10, 400 => 20 })
+      unnamed = income_transaction account: accounts(:investment), date: Date.new(2026, 9, 1), amount: 7
+
+      get portfolio_path(period: "last_365_days")
+
+      assert_response :success
+      assert_select "#portfolio-income-securities" do
+        assert_select "tr[data-portfolio-income-security=TSTINC] button[aria-controls='portfolio-income-securities-detail-0']"
+        assert_select "tr#portfolio-income-securities-detail-0[hidden]" do
+          assert_equal [ dividends[10].id, dividends[100].id ],
+                       css_select("#portfolio-income-securities-detail-0 tr[data-portfolio-income-payment]").map { |row| row["data-portfolio-income-payment"] }
+          assert_select "td.privacy-sensitive p", text: money(12)
+          assert_select "td.privacy-sensitive p", text: I18n.t("portfolios.income.payments.per_share", amount: "$0.30"), message: "12 over the 40 shares held"
+          assert_select "span.privacy-sensitive", text: I18n.t("portfolios.income.payments.two_years", current: money(22), previous: money(20))
+        end
+        assert_select "tr[data-portfolio-income-security=TSTINC] td.privacy-sensitive .text-success", text: "+10.0%"
+        assert_select "[data-portfolio-income-narrow].privacy-sensitive", text: /\+10\.0%/, message: "a phone drops the column"
+        assert_select "tr#portfolio-income-securities-detail-1 tr[data-portfolio-income-payment='#{unnamed.id}']"
+        assert_select "tr[data-portfolio-income-total] button", count: 0
+      end
+      assert_select "[data-portfolio-income-payers]", text: I18n.t("portfolios.income.payers", count: 1)
+      assert_select "[data-portfolio-income-split]", count: 0, message: "nothing was reinvested"
+    end
+  end
+
+  test "the income section splits cash received from reinvested once something was reinvested" do
+    travel_to Date.new(2026, 9, 15) do
+      income_history(days_ago: { 10 => 12 })
+      accounts(:investment).entries.create!(
+        name: "Reinvestment", date: Date.new(2026, 9, 6), amount: 9, currency: "USD",
+        entryable: Trade.new(security: @payer, qty: 1, price: 9, currency: "USD", investment_activity_label: "Reinvestment")
+      )
+
+      get portfolio_path(period: "last_30_days")
+
+      assert_select "[data-portfolio-income-split=cash_received] p.privacy-sensitive", text: money(3)
+      assert_select "[data-portfolio-income-split=reinvested] p.privacy-sensitive", text: money(9)
+      assert_select "#portfolio-income-securities-detail-0 p.privacy-sensitive", text: I18n.t("portfolios.income.payments.reinvested", amount: money(9), total: money(12))
+    end
+  end
+
+  test "an income row with no year to compare with says why in its detail" do
+    travel_to Date.new(2026, 9, 15) do
+      income_history(days_ago: { 10 => 12 }, held_since: Date.new(2026, 3, 1))
+
+      get portfolio_path(period: "last_30_days")
+
+      assert_select "tr[data-portfolio-income-security=TSTINC] td", text: "—", minimum: 1
+      assert_select "tr[data-portfolio-income-security=TSTINC] td", text: /%/, count: 0
+      assert_select "#portfolio-income-securities-detail-0 p", text: /#{Regexp.escape(I18n.t("portfolios.income.payments.not_compared.partial_year"))}/
+    end
+  end
+
+  test "two income payments on one day each show what the day came to per share" do
+    travel_to Date.new(2026, 9, 15) do
+      income_history(days_ago: { 10 => 24 })
+      income_trade account: accounts(:investment), date: Date.current - 10, amount: 16, security: @payer
+
+      get portfolio_path(period: "last_30_days")
+
+      assert_select "tr[data-portfolio-income-payment] p", text: I18n.t("portfolios.income.payments.per_share_joint", amount: "$1.00"), count: 2
+    end
+  end
+
+  test "the income section's query count does not grow with payers or payments" do
+    travel_to Date.new(2026, 9, 15) do
+      income_history(days_ago: { 10 => 12 })
+      one = capture_sql_queries { get portfolio_path(period: "last_30_days") }
+      assert_select "tr[data-portfolio-income-security]", count: 1
+
+      3.times { |index| income_history(ticker: "TSTINC#{index}", days_ago: { 11 => 5, 20 => 5 }) }
+      four = capture_sql_queries { get portfolio_path(period: "last_30_days") }
+      assert_select "tr[data-portfolio-income-security]", count: 4
+
+      assert_equal one.size, four.size, (four - one).join("\n")
+    end
   end
 
   # R13: the totals are reported whatever happens, so the section has to say
@@ -2101,6 +2183,26 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     # the cache answers the second only when both name the same ids in the
     # same order, so a count without cached reads follows the order of the
     # ids rather than the number of cards.
+    def money(amount)
+      ApplicationController.helpers.format_money(Money.new(amount, "USD"))
+    end
+
+    # Dividends of a new security, { days ago => amount }, on 40 shares held
+    # every day since `held_since`. Returns { days ago => entry }.
+    def income_history(days_ago:, ticker: "TSTINC", held_since: Date.current.prev_year(2))
+      account = accounts(:investment)
+      @payer = Security.create!(ticker: ticker, name: "Test Income Fund")
+      Holding.insert_all!((held_since..Date.current).map { |date|
+        { account_id: account.id, security_id: @payer.id, date: date, qty: 40, price: 10, amount: 400, currency: "USD" }
+      })
+      ((Date.current - 366)..Date.current).each do |date|
+        next if account.balances.exists?(date: date)
+        lay_balance account: account, date: date, opening: 1_000, closing: 1_000
+      end
+
+      days_ago.to_h { |days, amount| [ days, income_trade(account: account, date: Date.current - days, amount: amount, security: @payer) ] }
+    end
+
     def provider_queries(&block)
       reads = 0
       callback = ->(*, payload) { reads += 1 if payload[:sql].include?(%(FROM "lunchflow_accounts")) }

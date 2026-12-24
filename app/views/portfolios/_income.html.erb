@@ -1,4 +1,4 @@
-<%# locals: (statement:, period:, as_of:, income:, trailing:, bars:, securities:, yields:, rate_missing:) %>
+<%# locals: (statement:, period:, as_of:, income:, trailing:, bars:, securities:, yields:, changes:, per_share:, rate_missing:) %>
 
 <%# Dividends and interest by the month they were paid. `income` is
     Portfolio::Performance#income for the selected period and `trailing` the
@@ -11,7 +11,9 @@
     `yields` is { "security-uuid" => fraction or nil } (trailing twelve months
     over cost basis). The table is its rows, an unattributed row, and the total:
     the three add up to the figure above the chart, so a provider that records
-    no security shows up as a row rather than as a gap. %>
+    no security shows up as a row rather than as a gap. Each row opens on its
+    payments. `changes` is { "security-uuid" => Portfolio::IncomeYearOverYear::Change }
+    and `per_share` is Portfolio::IncomePerShare#to_h. %>
 <% currency = statement.family.currency %>
 <div id="portfolio-income" class="space-y-4">
   <%# Above both branches: when every payout was unconvertible, "nothing was
@@ -33,7 +35,23 @@
           <%= format_money(Money.new(income[:total], currency)) %>
         </p>
         <p class="text-xs text-secondary"><%= t("portfolios.income.period_total", period: period.label) %></p>
+        <% if securities.payers.positive? %>
+          <p class="text-xs text-secondary" data-portfolio-income-payers><%= t("portfolios.income.payers", count: securities.payers) %></p>
+        <% end %>
       </div>
+
+      <%# Only when something was reinvested. Otherwise all of it was cash and
+          the split would print the total twice. %>
+      <% if securities.reinvested.positive? %>
+        <% { cash_received: securities.cash_received, reinvested: securities.reinvested }.each do |key, amount| %>
+          <div class="space-y-1" data-portfolio-income-split="<%= key %>">
+            <p class="text-xl font-medium tabular-nums privacy-sensitive text-primary">
+              <%= format_money(Money.new(amount, currency)) %>
+            </p>
+            <p class="text-xs text-secondary"><%= t("portfolios.income.#{key}") %></p>
+          </div>
+        <% end %>
+      <% end %>
 
       <div class="space-y-1">
         <p class="text-xl font-medium tabular-nums privacy-sensitive text-primary">
@@ -68,56 +86,60 @@
     <%# `any?`, not `rows.any?`: with no income tied to a security there are no
         rows, and the unattributed row is then the whole table. %>
     <% if securities.any? %>
-      <div id="portfolio-income-securities" class="bg-container-inset rounded-xl p-1 overflow-x-auto">
-        <table class="w-full text-sm">
-          <thead>
-            <tr class="uppercase text-xs font-medium text-secondary">
-              <th scope="col" class="px-4 py-2 font-medium text-left"><%= t("portfolios.income.securities.columns.security") %></th>
-              <th scope="col" class="px-4 py-2 font-medium text-right"><%= t("portfolios.income.securities.columns.income") %></th>
-              <th scope="col" class="px-4 py-2 font-medium text-right"><%= t("portfolios.income.securities.columns.yield_on_cost") %></th>
-            </tr>
-          </thead>
-          <tbody class="bg-container shadow-border-xs text-primary font-medium">
-            <% securities.rows.each do |row| %>
-              <% yield_on_cost = yields[row.security.id.to_s] %>
-              <tr data-portfolio-income-security="<%= row.security.ticker %>" class="hover:bg-container-hover">
-                <td class="px-4 py-3">
-                  <span><%= row.security.ticker %></span>
-                  <% if row.security.name.present? && row.security.name != row.security.ticker %>
-                    <span class="text-xs text-secondary font-normal"><%= row.security.name %></span>
-                  <% end %>
-                </td>
-                <td class="px-4 py-3 text-right tabular-nums privacy-sensitive"><%= format_money(Money.new(row.amount, currency)) %></td>
-                <td class="px-4 py-3 text-right tabular-nums privacy-sensitive">
-                  <% if yield_on_cost %>
-                    <%= number_to_percentage(yield_on_cost * 100, precision: 2) %>
-                  <% else %>
-                    <span class="text-secondary" title="<%= t("portfolios.income.securities.yield_unavailable") %>">—</span>
-                  <% end %>
-                </td>
-              </tr>
+      <%= render DS::Table.new(
+            rows: securities.table_rows,
+            inset: true,
+            id: "portfolio-income-securities",
+            class: "@container",
+            label: t("portfolios.income.securities.label"),
+            row_class: ->(row) { row.kind == :total ? "font-medium" : "hover:bg-container-hover" },
+            row_opts: ->(row) { { data: { "portfolio_income_#{row.kind}": row.security&.ticker || true } } },
+            row_detail: ->(row) { render("portfolios/income_payments", row: row, change: changes[row.security&.id.to_s], yield_on_cost: yields[row.security&.id.to_s], per_share: per_share, currency: currency) unless row.kind == :total }
+          ) do |table| %>
+        <% table.with_column(t("portfolios.income.securities.columns.security"), row_header: true) do |row, index| %>
+          <% name = row.security&.ticker || t("portfolios.income.securities.#{row.kind}") %>
+          <div class="flex items-center gap-3 min-w-0">
+            <% unless row.kind == :total %>
+              <%= render DS::Button.new(
+                    variant: :icon,
+                    size: :sm,
+                    icon: "chevron-right",
+                    class: "shrink-0 transition-transform",
+                    data: { controller: "row-expander", action: "row-expander#toggle" },
+                    aria: { expanded: false, controls: table.row_detail_id(index), label: t("portfolios.income.securities.toggle_payments", security: name) }
+                  ) %>
             <% end %>
-            <%# Income the provider did not tie to a security. A row of its own
-                rather than a footnote, so the column adds up to the total below
-                and a provider that records none is visible. %>
-            <% unless securities.unattributed.zero? %>
-              <tr data-portfolio-income-unattributed class="hover:bg-container-hover">
-                <td class="px-4 py-3">
-                  <span><%= t("portfolios.income.securities.unattributed") %></span>
-                  <span class="block text-xs text-secondary font-normal"><%= t("portfolios.income.securities.unattributed_hint") %></span>
-                </td>
-                <td class="px-4 py-3 text-right tabular-nums privacy-sensitive"><%= format_money(Money.new(securities.unattributed, currency)) %></td>
-                <td class="px-4 py-3 text-right text-secondary">—</td>
-              </tr>
-            <% end %>
-            <tr data-portfolio-income-total class="border-t border-primary">
-              <td class="px-4 py-3"><%= t("portfolios.income.securities.total") %></td>
-              <td class="px-4 py-3 text-right tabular-nums privacy-sensitive"><%= format_money(Money.new(securities.total, currency)) %></td>
-              <td class="px-4 py-3"></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+            <div class="min-w-0 text-left">
+              <p><%= name %></p>
+              <% if row.kind == :unattributed %>
+                <p class="text-xs text-secondary font-normal"><%= t("portfolios.income.securities.unattributed_hint") %></p>
+              <% elsif row.security&.name.present? && row.security.name != row.security.ticker %>
+                <p class="text-xs text-secondary font-normal wrap-anywhere"><%= row.security.name %></p>
+              <% end %>
+            </div>
+          </div>
+        <% end %>
+
+        <% table.with_column(t("portfolios.income.securities.columns.income"), numeric: true, class: "privacy-sensitive") { |row| format_money(Money.new(row.amount, currency)) } %>
+
+        <% table.with_column(t("portfolios.income.securities.columns.year_over_year"), numeric: true, hide_below: :sm, class: "privacy-sensitive") do |row| %>
+          <% change = changes[row.security&.id.to_s] %>
+          <% if change&.fraction %>
+            <%= tag.span income_change_percentage(change.fraction), class: { "text-success" => change.fraction.positive?, "text-destructive" => change.fraction.negative? } %>
+          <% elsif row.kind != :total %>
+            <%= tag.span "—", class: "text-secondary", title: (t("portfolios.income.payments.not_compared.#{change.status}") if change) %>
+          <% end %>
+        <% end %>
+
+        <% table.with_column(t("portfolios.income.securities.columns.yield_on_cost"), numeric: true, hide_below: :sm, class: "privacy-sensitive") do |row| %>
+          <% yield_on_cost = yields[row.security&.id.to_s] %>
+          <% if yield_on_cost %>
+            <%= number_to_percentage(yield_on_cost * 100, precision: 2) %>
+          <% elsif row.kind != :total %>
+            <%= tag.span "—", class: "text-secondary", title: (t("portfolios.income.securities.yield_unavailable") if row.security) %>
+          <% end %>
+        <% end %>
+      <% end %>
     <% end %>
   <% else %>
     <%# Nothing paid in the period: say so and stop. A zero total over an empty

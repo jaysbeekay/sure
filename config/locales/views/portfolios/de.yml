@@ -117,20 +117,41 @@ de:
       positions_caption: Positionen in %{ticker} nach Konto
       toggle_positions: Positionen in %{ticker} anzeigen
     income:
+      cash_received: Bar erhalten
       chart_label: Dividenden und Zinsen
       fee_ratio: "%{ratio} des durchschnittlichen Werts"
       fee_ratio_hint: Im Zeitraum angefallene Gebühren als Anteil am durchschnittlichen Portfoliowert in diesem Zeitraum. Nicht auf ein Jahr hochgerechnet.
       fees: Gebühren im Zeitraum (%{period})
       no_income: Im ausgewählten Zeitraum (%{period}) wurden keine Dividenden oder Zinsen gezahlt.
+      payers:
+        one: Von %{count} Wertpapier
+        other: Von %{count} Wertpapieren
+      payments:
+        columns:
+          amount: Betrag
+          date: Gezahlt am
+        label: Zahlungen von %{security}
+        not_compared:
+          no_base: "Kein Vergleich: Im Vorjahr gab es keine Nettoerträge."
+          partial_year: "Kein Vergleich: Nicht für jedes Konto mit einer Zahlung ist erfasst, dass es das Wertpapier zu Beginn des Vorjahres hielt."
+          rate_missing: "Kein Vergleich: In einem dieser Jahre fehlt ein Wechselkurs."
+        per_share: "%{amount} pro Anteil"
+        per_share_joint: "%{amount} pro Anteil für den Tag"
+        reinvested: "%{amount} von %{total} wurden wieder angelegt."
+        two_years: "%{current} in den letzten 12 Monaten, %{previous} in den 12 Monaten davor."
       period_total: Dividenden und Zinsen im Zeitraum (%{period})
       rate_missing_body: Mindestens eine Dividende, Zinszahlung oder Gebühr liegt in einer Währung ohne Wechselkurs nach %{currency} und ist in den folgenden Werten nicht enthalten. Sie können zu niedrig ausfallen.
       rate_missing_title: Einige Erträge konnten nicht umgerechnet werden
+      reinvested: Wieder angelegt
       reversals: Rückbuchungen
       securities:
         columns:
           income: Erträge
           security: Wertpapier
+          year_over_year: Ggü. Vorjahr
           yield_on_cost: Rendite auf Kostenbasis
+        label: Erträge nach Wertpapier
+        toggle_payments: Zahlungen von %{security} ein- oder ausblenden
         total: Summe
         unattributed: Keinem Wertpapier zugeordnet
         unattributed_hint: Erträge, zu denen dein Anbieter kein Wertpapier angegeben hat.

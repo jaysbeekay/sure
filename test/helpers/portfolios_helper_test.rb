@@ -133,4 +133,19 @@ class PortfoliosHelperTest < ActionView::TestCase
       assert_equal "text-primary", portfolio_driver_amount_class(key, BigDecimal(-1)), key
     end
   end
+
+  test "an income change is signed" do
+    assert_equal "+11.1%", income_change_percentage(BigDecimal("0.1111"))
+    assert_equal "-25.0%", income_change_percentage(BigDecimal("-0.25"))
+    assert_equal "0.0%", income_change_percentage(BigDecimal(0))
+  end
+
+  test "a per-share amount keeps up to four decimals and never prints a payment as zero" do
+    assert_equal "$0.91", income_per_share(BigDecimal("0.91"), "USD")
+    assert_equal "$0.50", income_per_share(BigDecimal("0.5"), "USD")
+    assert_equal "$2.00", income_per_share(BigDecimal(2), "USD")
+    assert_equal "$0.2778", income_per_share(BigDecimal("0.27777"), "USD")
+    assert_nil income_per_share(BigDecimal("0.00004"), "USD")
+    assert_nil income_per_share(nil, "USD")
+  end
 end

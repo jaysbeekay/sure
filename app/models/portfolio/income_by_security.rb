@@ -5,9 +5,10 @@
 # `events` and `reinvested_by_security`), so it survives a cached
 # Portfolio::Performance#income.
 class Portfolio::IncomeBySecurity
-  Row = Data.define(:security, :amount, :events, :reinvested)
+  # `kind` is :security, :unattributed or :total; the last two name no security.
+  Row = Data.define(:kind, :security, :amount, :events, :reinvested)
   # One income entry. A reversal is a negative amount.
-  Event = Data.define(:entry_id, :date, :amount)
+  Event = Data.define(:entry_id, :account_id, :date, :amount)
 
   attr_reader :amounts, :total, :reinvested_amounts
 
@@ -38,11 +39,20 @@ class Portfolio::IncomeBySecurity
   def rows
     @rows ||= securities.filter_map { |security|
       Row.new(
-        security: security, amount: amounts.fetch(security.id.to_s),
+        kind: :security, security: security, amount: amounts.fetch(security.id.to_s),
         events: events_by_security.fetch(security.id.to_s, []),
         reinvested: reinvested_amounts.fetch(security.id.to_s, BigDecimal(0))
       )
     }.sort_by { |row| [ -row.amount, row.security.ticker.to_s, row.security.id.to_s ] }
+  end
+
+  # The section's table: #rows, the income tied to no security when there is
+  # any, and the total they add up to.
+  def table_rows
+    unattributed_row = Row.new(kind: :unattributed, security: nil, amount: unattributed, events: unattributed_events, reinvested: BigDecimal(0))
+    total_row = Row.new(kind: :total, security: nil, amount: total, events: [], reinvested: reinvested)
+
+    [ *rows, (unattributed_row unless unattributed.zero?), total_row ].compact
   end
 
   # Takes a Security or its id; zero when nothing is attributed to it. A
@@ -100,17 +110,19 @@ class Portfolio::IncomeBySecurity
     end
 
     # { canonical id or nil => [Event] }, in the order given: oldest first,
-    # as Portfolio::Income#events lists them.
+    # as Portfolio::Income#events lists them. An event of nothing is left out:
+    # a stock dividend pays units, and its entry carries no cash.
     def events_by_security
       @events_by_security ||= @events
         .map { |event| [ event[:security_id] && self.class.canonical_id(event[:security_id]), build_event(event) ] }
+        .reject { |_id, event| event.amount.zero? }
         .group_by(&:first)
         .transform_values { |pairs| pairs.map(&:last) }
     end
 
     def build_event(event)
       date = event[:date].is_a?(Date) ? event[:date] : Date.iso8601(event[:date].to_s)
-      Event.new(entry_id: event[:entry_id], date: date, amount: BigDecimal(event[:amount].to_s))
+      Event.new(entry_id: event[:entry_id], account_id: event[:account_id], date: date, amount: BigDecimal(event[:amount].to_s))
     end
 
     def securities

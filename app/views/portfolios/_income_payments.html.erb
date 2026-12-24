@@ -1,0 +1,45 @@
+<%# locals: (row:, change:, yield_on_cost:, per_share:, currency:) %>
+
+<%# One income row's payments, newest first, which add up to its amount. The
+    year-over-year figures are spelled out here as well: the column shows only
+    a percentage, and its reason for a dash is a tooltip no touch or keyboard
+    user can read. `change` is nil for the row tied to no security. %>
+<div class="space-y-2">
+  <%# The two ratio columns drop out of a table this narrow, so that the
+      payments fit beside each other; their figures move here. %>
+  <% if row.security %>
+    <p class="@sm:hidden text-xs text-secondary privacy-sensitive" data-portfolio-income-narrow>
+      <%= t("portfolios.income.securities.columns.year_over_year") %>: <%= change&.fraction ? income_change_percentage(change.fraction) : "—" %>
+      · <%= t("portfolios.income.securities.columns.yield_on_cost") %>: <%= yield_on_cost ? number_to_percentage(yield_on_cost * 100, precision: 2) : "—" %>
+    </p>
+  <% end %>
+  <% if change %>
+    <p class="text-xs text-secondary">
+      <span class="privacy-sensitive"><%= t("portfolios.income.payments.two_years", current: format_money(Money.new(change.current, currency)), previous: format_money(Money.new(change.previous, currency))) %></span>
+      <% unless change.fraction %>
+        <%= t("portfolios.income.payments.not_compared.#{change.status}") %>
+      <% end %>
+    </p>
+  <% end %>
+  <% if row.reinvested.positive? %>
+    <p class="text-xs text-secondary privacy-sensitive"><%= t("portfolios.income.payments.reinvested", amount: format_money(Money.new(row.reinvested, currency)), total: format_money(Money.new(row.amount, currency))) %></p>
+  <% end %>
+  <% if row.events.any? %>
+    <%= render DS::Table.new(
+          rows: row.events.reverse,
+          inset: true,
+          sticky_header: true,
+          label: t("portfolios.income.payments.label", security: row.security&.ticker || t("portfolios.income.securities.unattributed")),
+          row_opts: ->(event) { { data: { portfolio_income_payment: event.entry_id } } }
+        ) do |table| %>
+      <% table.with_column(t("portfolios.income.payments.columns.date")) { |event| l(event.date, format: :long) } %>
+      <% table.with_column(t("portfolios.income.payments.columns.amount"), numeric: true, class: "privacy-sensitive") do |event| %>
+        <p><%= format_money(Money.new(event.amount, currency)) %></p>
+        <% figure = per_share[event.entry_id] %>
+        <% if (share = income_per_share(figure&.amount, currency)) %>
+          <p class="text-xs text-secondary"><%= t("portfolios.income.payments.#{figure.joint ? "per_share_joint" : "per_share"}", amount: share) %></p>
+        <% end %>
+      <% end %>
+    <% end %>
+  <% end %>
+</div>
