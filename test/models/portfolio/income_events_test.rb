@@ -138,6 +138,7 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
 
     by_security = income_by_security
 
+    assert_equal BigDecimal(20), row_for(by_security, @msft).amount, "the reinvestment is not income itself"
     assert_equal BigDecimal(20), row_for(by_security, @msft).reinvested
     assert_equal BigDecimal(0), row_for(by_security, @aapl).reinvested
     assert_equal BigDecimal(20), by_security.reinvested
