@@ -1,0 +1,28 @@
+<%# locals: (holding:, breakdown:) %>
+
+<%# Shares are of the fund, so a row's value is the holding's value times its
+    share. A partial list's remainder is the fund's own row, never spread over
+    the names listed, and the rows add up to the holding. %>
+<div id="holding-fund-constituents" class="px-3 py-2 space-y-3">
+  <p class="text-xs text-secondary">
+    <% if breakdown.fetched_at %>
+      <%= t(".read_on", date: l(breakdown.fetched_at.to_date, format: :long), source: breakdown.fetched_from.to_s.humanize.presence || t(".provider")) %>
+    <% else %>
+      <%= t(".read_unknown") %>
+    <% end %>
+  </p>
+  <ul class="bg-container-inset rounded-lg divide-y divide-divider text-sm">
+    <% breakdown.rows.each do |row| %>
+      <%= render "holdings/fund_constituent_row", key: row.ticker, label: row.name.presence || row.ticker,
+            detail: [ row.ticker, row.exchange ].compact.join(" · "), value: holding.amount_money, share: row.share %>
+    <% end %>
+    <% if breakdown.more_count.positive? %>
+      <%= render "holdings/fund_constituent_row", key: "more", label: t(".more", count: breakdown.more_count),
+            value: holding.amount_money, share: breakdown.more_share %>
+    <% end %>
+    <% if breakdown.unlisted.positive? %>
+      <%= render "holdings/fund_constituent_row", key: "unlisted", label: t(".unlisted"),
+            value: holding.amount_money, share: breakdown.unlisted %>
+    <% end %>
+  </ul>
+</div>

@@ -20,7 +20,7 @@ class Portfolio::SectionRegistry
   # The built-in section keys, in declaration order. The preferences
   # endpoint accepts only these, so a saved order or collapsed set cannot
   # carry arbitrary strings into the user's preferences.
-  KEYS = %w[kpis performance index_chart comparison drivers value_chart realized_gains income holdings accounts allocation data_quality retirement].freeze
+  KEYS = %w[kpis performance index_chart comparison drivers value_chart realized_gains income holdings accounts allocation exposure data_quality retirement].freeze
 
   attr_reader :statement, :period, :as_of, :user, :sort, :dir, :by, :look_through, :extra_sections
 
@@ -207,6 +207,14 @@ class Portfolio::SectionRegistry
         },
         # Hidden when there is nothing to fix: an empty "data quality" section
         # would read as a problem in itself.
+        {
+          key: "exposure",
+          title: "portfolios.sections.exposure",
+          partial: "portfolios/exposure",
+          locals: shared_locals.merge(exposure: exposure),
+          visible: exposure.expanded?,
+          collapsible: true
+        },
         {
           key: "data_quality",
           title: "portfolios.sections.data_quality",
@@ -762,6 +770,10 @@ class Portfolio::SectionRegistry
       return false unless by.to_s.in?(%w[asset_class asset_sub_class sector region])
 
       statement.holds_any_fund_constituents?
+    end
+
+    def exposure
+      @exposure ||= statement.exposure
     end
 
     def allocation_segments

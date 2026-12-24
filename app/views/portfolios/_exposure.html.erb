@@ -1,0 +1,46 @@
+<%# locals: (statement:, period:, as_of:, exposure:) %>
+
+<%# The holdings with every fund expanded one level by its stored weights. A
+    partial list's remainder and a fund with nothing stored stay rows of their
+    own, so the rows add up to the holdings. %>
+<div id="portfolio-exposure" class="space-y-3">
+  <p class="text-xs text-secondary">
+    <%= t(".description") %>
+    <% if exposure.read_at %>
+      <%= t(".read_on", date: l(exposure.read_at.to_date, format: :long)) %>
+    <% end %>
+  </p>
+  <ul class="bg-container-inset rounded-lg divide-y divide-divider text-sm">
+    <% exposure.rows.each do |row| %>
+      <li class="flex items-center justify-between gap-4 px-4 py-2" data-exposure-row="<%= row.id %>">
+        <div class="min-w-0">
+          <p class="<%= row.unlisted ? "text-secondary" : "text-primary" %> truncate"><%= row.name %></p>
+          <% unless row.unlisted %>
+            <p class="text-xs text-secondary">
+              <% if row.held_directly && row.through_funds %>
+                <%= t(".held.direct_funds") %>
+              <% elsif row.held_directly %>
+                <%= t(".held.direct") %>
+              <% else %>
+                <%= t(".held.funds") %>
+              <% end %>
+            </p>
+          <% end %>
+        </div>
+        <div class="text-right shrink-0">
+          <p class="text-primary"><%= format_money(row.amount) %></p>
+          <p class="text-xs text-secondary"><%= number_to_percentage(row.weight, precision: 2) %></p>
+        </div>
+      </li>
+    <% end %>
+    <% if exposure.other_count.positive? %>
+      <li class="flex items-center justify-between gap-4 px-4 py-2" data-exposure-row="other">
+        <p class="text-secondary"><%= t(".other", count: exposure.other_count) %></p>
+        <p class="text-primary shrink-0"><%= format_money(exposure.other_amount) %></p>
+      </li>
+    <% end %>
+  </ul>
+  <% if exposure.opaque_funds.positive? %>
+    <p class="text-xs text-secondary"><%= t(".opaque_funds", count: exposure.opaque_funds) %></p>
+  <% end %>
+</div>

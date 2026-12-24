@@ -1,0 +1,14 @@
+<%# locals: (key:, label:, value:, share:, detail: nil) %>
+
+<li class="flex items-center justify-between gap-4 px-3 py-2" data-constituent="<%= key %>">
+  <div class="min-w-0">
+    <p class="<%= detail ? "text-primary" : "text-secondary" %> truncate"><%= label %></p>
+    <% if detail %>
+      <p class="text-xs text-secondary"><%= detail %></p>
+    <% end %>
+  </div>
+  <div class="text-right shrink-0">
+    <p class="text-primary"><%= number_to_percentage(share * 100, precision: 2) %></p>
+    <p class="text-xs text-secondary"><%= format_money(value * share) %></p>
+  </div>
+</li>

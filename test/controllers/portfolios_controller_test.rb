@@ -1922,6 +1922,35 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
+
+  test "the exposure section lists a fund's holdings, its remainder and the opaque funds" do
+    fund = Security.create!(ticker: "EXPF", name: "Exposure Fund", exchange_operating_mic: "XNAS", asset_sub_class: "etf")
+    fund.constituents.create!(ticker: "EXPA", name: "Exposed Co", weight: 50)
+    fund.update_columns(constituents_fetched_at: Time.zone.parse("2026-11-03 10:00"))
+    opaque = Security.create!(ticker: "OPQF", name: "Opaque Fund", exchange_operating_mic: "XNAS", asset_sub_class: "etf")
+    [ fund, opaque ].each do |security|
+      accounts(:investment).holdings.create!(security: security, date: Date.current, qty: 1, price: 1000, amount: 1000, currency: "USD")
+    end
+
+    get portfolio_path
+
+    assert_select "[data-section-key=?]", "exposure", count: 1
+    assert_select "#portfolio-exposure" do
+      assert_select "[data-exposure-row=EXPA]", text: /Exposed Co.*\$500\.00/m
+      assert_select "[data-exposure-row='unlisted:#{fund.id}']", text: /\$500\.00/
+      assert_select "[data-exposure-row='#{opaque.id}']", text: /Opaque Fund/
+      assert_select "p", text: I18n.t("portfolios.exposure.opaque_funds", count: 1)
+      assert_select "p", text: /#{Regexp.escape(I18n.l(Date.new(2026, 11, 3), format: :long))}/
+    end
+  end
+
+  test "the exposure section is hidden when no fund has stored holdings" do
+    get portfolio_path
+
+    assert_response :success
+    assert_select "[data-section-key=?]", "exposure", count: 0
+  end
+
   private
     def enable_preview(user)
       user.update!(preferences: (user.preferences || {}).merge("preview_features_enabled" => true))

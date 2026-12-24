@@ -14,7 +14,7 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
   test "registers the built-in sections with their partials and locals" do
     sections = registry.sections
 
-    assert_equal %w[kpis performance index_chart comparison drivers value_chart realized_gains income holdings accounts allocation data_quality retirement], sections.map { |s| s[:key] }
+    assert_equal %w[kpis performance index_chart comparison drivers value_chart realized_gains income holdings accounts allocation exposure data_quality retirement], sections.map { |s| s[:key] }
     assert_equal %w[portfolios/kpi_row portfolios/performance portfolios/index_chart portfolios/comparison], sections.first(4).map { |s| s[:partial] }
     assert sections.all? { |s| s[:collapsible] }
 
@@ -384,7 +384,7 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
   test "orders sections by the user's saved order, appending anything it omits" do
     @user.update_section_preferences("portfolio", order: %w[value_chart kpis])
 
-    assert_equal %w[value_chart kpis performance index_chart comparison drivers realized_gains income holdings accounts allocation data_quality retirement],
+    assert_equal %w[value_chart kpis performance index_chart comparison drivers realized_gains income holdings accounts allocation exposure data_quality retirement],
                  registry.sections.map { |s| s[:key] }
   end
 
@@ -400,7 +400,7 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
   test "ignores keys in the saved order that no longer exist" do
     @user.update_section_preferences("portfolio", order: %w[gone value_chart])
 
-    assert_equal %w[value_chart kpis performance index_chart comparison drivers realized_gains income holdings accounts allocation data_quality retirement],
+    assert_equal %w[value_chart kpis performance index_chart comparison drivers realized_gains income holdings accounts allocation exposure data_quality retirement],
                  registry.sections.map { |s| s[:key] }
   end
 
@@ -417,7 +417,7 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
     sections = registry(extra_sections: [ stub ]).sections
 
     assert_equal "stub", sections.last[:key]
-    assert_equal 14, sections.size
+    assert_equal 15, sections.size
   end
 
   # A family whose investment accounts hold nothing has no rows to list, so
@@ -431,6 +431,21 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
 
     assert_not sections.find { |s| s[:key] == "holdings" }[:visible]
     assert sections.find { |s| s[:key] == "accounts" }[:visible], "the accounts still list with nothing held"
+  end
+
+  # A fund with nothing stored is not an expansion: the section appears only
+  # once some fund is opened into its holdings.
+  test "the exposure section is visible only when a held fund has stored holdings" do
+    fund = Security.create!(ticker: "EXPV", name: "Fund", exchange_operating_mic: "XNAS", asset_sub_class: "etf")
+    accounts(:investment).holdings.create!(security: fund, date: Date.current, qty: 1, price: 100, amount: 100, currency: "USD")
+    assert_not registry.sections.find { |s| s[:key] == "exposure" }[:visible]
+
+    fund.constituents.create!(ticker: "EXPC", weight: 40)
+    @statement = InvestmentStatement.new(@family, user: @user)
+    section = registry.sections.find { |s| s[:key] == "exposure" }
+
+    assert section[:visible]
+    assert_kind_of InvestmentStatement::Exposure, section[:locals][:exposure]
   end
 
   # The statement falls back on its own for an unknown sort, so the view must
@@ -850,7 +865,7 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
              locals: {}, visible: true, collapsible: true }
     @user.update_section_preferences("portfolio", order: %w[stub kpis])
 
-    assert_equal %w[stub kpis performance index_chart comparison drivers value_chart realized_gains income holdings accounts allocation data_quality retirement],
+    assert_equal %w[stub kpis performance index_chart comparison drivers value_chart realized_gains income holdings accounts allocation exposure data_quality retirement],
                  registry(extra_sections: [ stub ]).sections.map { |s| s[:key] }
   end
 
