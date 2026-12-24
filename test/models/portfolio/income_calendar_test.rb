@@ -79,6 +79,24 @@ class Portfolio::IncomeCalendarTest < ActiveSupport::TestCase
     assert_empty upcoming(payments)
   end
 
+  # Twenty days before the date is outside the quarterly tolerance, so it is
+  # not on the run. It is still this quarter's payment, and nothing is due.
+  test "a payment ahead of the expected date is the expected one, come early" do
+    regular = quarterly(4, last: Date.new(2026, 7, 15))
+    early = event(Date.new(2026, 9, 25), 4)
+
+    assert_equal 1, upcoming(regular, as_of: Date.new(2026, 9, 26)).size
+    assert_empty upcoming(regular + [ early ], as_of: Date.new(2026, 9, 26))
+  end
+
+  # From 15 July to 15 October is 92 days, so 30 August is as far from both.
+  test "a payment nearer the last one than the expected date is a special" do
+    regular = quarterly(4, last: Date.new(2026, 7, 15))
+
+    assert_equal [ Date.new(2026, 10, 15) ], upcoming(regular + [ event(Date.new(2026, 8, 30), 4) ]).map(&:date)
+    assert_empty upcoming(regular + [ event(Date.new(2026, 8, 31), 4) ])
+  end
+
   test "a payment that is late stays listed until the tolerance runs out" do
     due = Date.new(2026, 9, 1)
     payments = quarterly(4, last: Date.new(2026, 6, 1))
@@ -130,6 +148,29 @@ class Portfolio::IncomeCalendarTest < ActiveSupport::TestCase
     assert_equal [ Date.new(2026, 10, 15), 4 ], [ entry.date, entry.payments ]
     assert_equal BigDecimal(14), entry.amount
     assert_equal first.last.entry_id, entry.entry_id
+  end
+
+  # The amount is both accounts', after the tax one of them withheld. The
+  # other's per-share figure is before tax, whichever is credited first.
+  test "tax withheld in either account leaves the entry without a per-share figure" do
+    first = quarterly(4, last: Date.new(2026, 7, 15))
+    second = first.map { |payment| event(payment.date + 10, 10, account: "second") }
+    assert_equal first.last.entry_id, upcoming(first + second).sole.entry_id, "the control: neither is taxed"
+
+    [ first.last, second.last ].each do |payment|
+      entry = upcoming(first + second + [ event(payment.date, -1, account: payment.account_id) ]).sole
+
+      assert_equal BigDecimal(13), entry.amount
+      assert_nil entry.entry_id, "taxed in the #{payment.account_id} account"
+    end
+  end
+
+  # What is not in the amount cannot make the figure wrong.
+  test "tax withheld from a payment outside the amount leaves the figure" do
+    paid_already = quarterly(5, last: Date.new(2026, 9, 10)) + [ event(Date.new(2026, 9, 10), -1) ]
+    due = quarterly(4, last: Date.new(2026, 6, 20), account: "second")
+
+    assert_equal due.last.entry_id, upcoming(paid_already + due).sole.entry_id
   end
 
   # The first account is already paid for this quarter, so what is still to

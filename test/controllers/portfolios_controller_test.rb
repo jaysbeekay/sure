@@ -1341,11 +1341,10 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
   #             (we-promise/sure#5817, #5818) reads its coverage and exclusion
   #             counts -- value and unrealised unconvertible counts, day change
   #             coverage, unpriced journal accounts -- each once per page
-  #  140 -> 143 the income calendar (#1128): one Portfolio::Performance over the
-  #             three years it infers from. Measured in the same environment:
-  #             140 on fork main, 143 here. Once per page, and not per payer
-  #             (see "the income section's query count does not grow with
-  #             payers or payments")
+  #
+  # The income calendar's three years of history are read by one
+  # Portfolio::Performance of their own, once per page and not per payer (see
+  # "the income section's query count does not grow with payers or payments").
   #
   # No rise is per holding, and the comparison's is bounded rather than
   # merely small: the two tests above prove both, and those assertions -- not

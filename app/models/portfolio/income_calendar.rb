@@ -8,7 +8,8 @@
 # tolerance. A payment off the run is a special. A run may have one for every
 # SPECIALS_PER payments on it, and no more than one among the latest
 # SPECIALS_PER payments, so a payer that changed its cadence is not read by the
-# old one.
+# old one. A payment since the run's last one that is nearer the expected date
+# is the expected one, come early: nothing more is due from that run.
 #
 # A security then has one entry: the soonest date any account expects, and the
 # last payments of the accounts that expect one within the tolerance of it.
@@ -70,6 +71,8 @@ class Portfolio::IncomeCalendar
   end
 
   private
+    # The per-share figure is before tax and the amount after it, so the entry is
+    # named only when every payment in the amount could name its own.
     def upcoming_for(row)
       runs = row.events.group_by(&:account_id).filter_map do |account_id, events|
         run_of(payments_from(events)) if @positions.include?([ account_id.to_s, row.security.id.to_s ])
@@ -77,10 +80,11 @@ class Portfolio::IncomeCalendar
       soonest = runs.min_by { |run| [ run.next_date, -run.payments.size ] }
       return nil if soonest.nil?
 
+      due = runs.select { |run| run.next_date <= soonest.latest_date }.map(&:last)
+
       Upcoming.new(
-        security: row.security, date: soonest.next_date,
-        amount: runs.select { |run| run.next_date <= soonest.latest_date }.sum(BigDecimal(0)) { |run| run.last.amount },
-        entry_id: soonest.last.entry_id, cadence: soonest.cadence.key, payments: soonest.payments.size
+        security: row.security, date: soonest.next_date, amount: due.sum(BigDecimal(0), &:amount),
+        entry_id: (soonest.last.entry_id if due.all?(&:entry_id)), cadence: soonest.cadence.key, payments: soonest.payments.size
       )
     end
 
@@ -100,7 +104,7 @@ class Portfolio::IncomeCalendar
     end
 
     # The run that ends at `last`, newest first, or nil when there is none, or
-    # when its next payment is so late that the payer has stopped.
+    # when its next payment came early or is so late that the payer has stopped.
     def run_ending(last, cadence, payments)
       on_run, drift = [ last ], 0
       while (previous = payment_near(on_run.last.date << cadence.months, cadence, payments))
@@ -109,7 +113,13 @@ class Portfolio::IncomeCalendar
       end
 
       run = Run.new(cadence: cadence, payments: on_run, drift: drift)
-      run if run.latest_date >= @as_of && on_run.size >= cadence.min_payments && specials_allowed?(on_run, payments)
+      run if run.latest_date >= @as_of && on_run.size >= cadence.min_payments && specials_allowed?(on_run, payments) && !paid_early?(run, payments)
+    end
+
+    def paid_early?(run, payments)
+      payments.any? do |payment|
+        payment.date > run.last.date && days_apart(payment.date, run.next_date) < days_apart(payment.date, run.last.date)
+      end
     end
 
     def specials_allowed?(on_run, payments)
