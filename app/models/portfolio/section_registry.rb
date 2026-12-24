@@ -652,7 +652,7 @@ class Portfolio::SectionRegistry
     # and the drivers table report, so the table and its unattributed row add up
     # to it by construction (see Portfolio::IncomeBySecurity).
     def income_by_security
-      @income_by_security ||= Portfolio::IncomeBySecurity.new(amounts: income[:by_security], total: income[:total])
+      @income_by_security ||= Portfolio::IncomeBySecurity.from_income(income)
     end
 
     # Yield-on-cost for each security in the table: the trailing twelve months'
@@ -680,7 +680,7 @@ class Portfolio::SectionRegistry
     #   basis was converted at parity (see #unrated_currencies).
     def income_yields
       @income_yields ||= begin
-        trailing = Portfolio::IncomeBySecurity.new(amounts: trailing_income[:by_security], total: trailing_income[:total])
+        trailing = Portfolio::IncomeBySecurity.from_income(trailing_income)
         withheld = income_rate_missing?
         held = holdings_rows.index_by { |row| row.security.id.to_s }
 

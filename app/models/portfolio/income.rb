@@ -91,8 +91,12 @@ class Portfolio::Income
   # { "security-uuid" => amount } for Portfolio::IncomeBySecurity, not Security
   # records, for the same reason.
   #
-  # Each bucket's `month` is an ISO 8601 date string ("2026-03-01"), not a
-  # Date. A Marshal-based store would hand a Date back, but one with a JSON
+  # `events` and `reinvested_by_security` are the inputs for the per-event
+  # rows and the cash-versus-reinvested split; see #events and
+  # #reinvested_by_security.
+  #
+  # Each bucket's `month`, and each event's `date`, is an ISO 8601 date
+  # string ("2026-03-01"), not a Date. A Marshal-based store would hand a Date back, but one with a JSON
   # serializer turns it into this string anyway, so a caller would read a Date
   # or a String depending on the store. As a string it reads the same from
   # every store; `Date.iso8601` turns it back into the month.
@@ -103,13 +107,87 @@ class Portfolio::Income
       fees: fees,
       average_value: average_value,
       fee_ratio: fee_ratio,
-      by_security: daily_returns.income_by_security
+      by_security: daily_returns.income_by_security,
+      events: events,
+      reinvested_by_security: reinvested_by_security
     }
+  end
+
+  # The period's income entries, oldest first, as plain values: the rows
+  # Portfolio::IncomeBySecurity lists under each security.
+  def events
+    @events ||= income_entries.select { |entry| entry[:kind] == "income" }.map do |entry|
+      entry.slice(:entry_id, :account_id, :security_id, :amount).merge(date: entry[:date].iso8601)
+    end
+  end
+
+  # How much of each security's income was reinvested:
+  # { "security-uuid" => BigDecimal }, only securities with some.
+  #
+  # Nothing on a Dividend entry marks it reinvested, and no provider links a
+  # Reinvestment trade to the dividend that paid for it, so the two are paired
+  # by security and account over the period: reinvested is the lesser of the
+  # Reinvestment amounts and the income, never below zero. Keyed by security,
+  # two payers on one day cannot swap amounts, and a reinvestment settling a
+  # few days after its dividend still pairs. One that falls in the next period
+  # counts there, capped by that period's income. An entry naming no security
+  # pairs with nothing.
+  #
+  # A Reinvestment Transaction counts only when its account and security have
+  # no Reinvestment Trade anywhere in the period. The badge offers the label on
+  # a Transaction, so beside a Trade it is at most the purchase's cash leg,
+  # which can post days later; a feed that writes only Transactions has no
+  # Trade, and the Transaction is then the only record of the purchase.
+  # DailyReturns#income_entries already leaves out any Reinvestment entry,
+  # Trade or Transaction, that brought cash in.
+  #
+  # Accepted by this rule: one Trade hides every labelled Transaction for its
+  # account and security over the period; a cash leg posting in the next
+  # period, which holds no Trade, counts there as well as the Trade here; a
+  # reversal (cash in) is ignored rather than netted; a split part labelled
+  # Reinvestment counts, a fee part included, and each part is read on its
+  # own sign, so a 100 debit split into 110 and -10 counts 110.
+  #
+  # LIMITATION: only an entry labelled Reinvestment is read. Sharesight books a
+  # DRP allotment it also records as a trade with the trade's own label
+  # ("Buy"), pairing it with the payout only in memory during the import, so
+  # that payout reads as cash received.
+  def reinvested_by_security
+    @reinvested_by_security ||= begin
+      income, reinvested = Hash.new(BigDecimal(0)), Hash.new(BigDecimal(0))
+      named = income_entries.filter_map do |entry|
+        entry.merge(security_id: Portfolio::IncomeBySecurity.canonical_id(entry[:security_id])) if entry[:security_id]
+      end
+      named.reject! { |entry| entry[:security_id].nil? }
+      traded = named.select { |entry| reinvestment_trade?(entry) }.map { |entry| entry.values_at(:account_id, :security_id) }.to_set
+
+      named.each do |entry|
+        key = [ entry[:security_id], entry[:account_id] ]
+        if entry[:kind] == "income"
+          income[key] += entry[:amount]
+        elsif reinvestment_trade?(entry) || !traded.include?(entry.values_at(:account_id, :security_id))
+          reinvested[key] += entry[:amount]
+        end
+      end
+
+      reinvested.each_with_object({}) do |((security_id, account_id), amount), by_security|
+        paired = [ amount, income[[ security_id, account_id ]] ].min
+        by_security[security_id] = by_security.fetch(security_id, BigDecimal(0)) + paired if paired.positive?
+      end
+    end
   end
 
   private
     def rows
       daily_returns.rows
+    end
+
+    def income_entries
+      daily_returns.income_entries
+    end
+
+    def reinvestment_trade?(entry)
+      entry[:kind] == "reinvestment" && entry[:entryable_type] == "Trade"
     end
 
     # nil for a month in which no income row is non-zero, which is a month that

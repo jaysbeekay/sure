@@ -282,10 +282,31 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
     assert_equal BigDecimal(0), section[:locals][:income][:total]
   end
 
+  # The section's table is built from the cached income hash, so it has to
+  # carry the events and the reinvested split as well as the amounts, or every
+  # dividend reads as received in cash.
+  test "the section's table carries each security's events and reinvested amount" do
+    dividend = pay @as_of - 10, 30
+    @account.entries.create!(
+      name: "Reinvestment", date: @as_of - 10, amount: 20, currency: "USD",
+      entryable: Trade.new(security: security_under_test, qty: 2, price: 10, currency: "USD",
+                           investment_activity_label: "Reinvestment")
+    )
+    lay_history
+
+    securities = income_locals[:securities]
+    row = securities.rows.sole
+
+    assert_equal [ dividend.id ], row.events.map(&:entry_id)
+    assert_equal BigDecimal(20), row.reinvested
+    assert_equal BigDecimal(10), securities.cash_received
+  end
+
   private
     def pay(date, amount)
-      income_trade account: @account, date: date, amount: amount
+      entry = income_trade account: @account, date: date, amount: amount
       (@payouts ||= {})[date] = BigDecimal(amount.to_s)
+      entry
     end
 
     # A balance row for every day from before the earliest payout to `as_of`,
