@@ -10,9 +10,9 @@
       <%= t(".read_on", date: l(exposure.read_at.to_date, format: :long)) %>
     <% end %>
   </p>
-  <ul class="bg-container-inset rounded-lg divide-y divide-divider text-sm">
+  <ul class="bg-container-inset rounded-lg text-sm">
     <% exposure.rows.each do |row| %>
-      <li class="flex items-center justify-between gap-4 px-4 py-2" data-exposure-row="<%= row.id %>">
+      <li class="flex items-center justify-between gap-4 px-4 py-2 border-t border-divider first:border-t-0" data-exposure-row="<%= row.id %>">
         <div class="min-w-0">
           <p class="<%= row.unlisted ? "text-secondary" : "text-primary" %> truncate"><%= row.name %></p>
           <% unless row.unlisted %>
@@ -34,7 +34,7 @@
       </li>
     <% end %>
     <% if exposure.other_count.positive? %>
-      <li class="flex items-center justify-between gap-4 px-4 py-2" data-exposure-row="other">
+      <li class="flex items-center justify-between gap-4 px-4 py-2 border-t border-divider first:border-t-0" data-exposure-row="other">
         <p class="text-secondary"><%= t(".other", count: exposure.other_count) %></p>
         <p class="text-primary shrink-0"><%= format_money(exposure.other_amount) %></p>
       </li>

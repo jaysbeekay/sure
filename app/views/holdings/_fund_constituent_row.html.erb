@@ -1,6 +1,6 @@
 <%# locals: (key:, label:, value:, share:, detail: nil) %>
 
-<li class="flex items-center justify-between gap-4 px-3 py-2" data-constituent="<%= key %>">
+<li class="flex items-center justify-between gap-4 px-3 py-2 border-t border-divider first:border-t-0" data-constituent="<%= key %>">
   <div class="min-w-0">
     <p class="<%= detail ? "text-primary" : "text-secondary" %> truncate"><%= label %></p>
     <% if detail %>

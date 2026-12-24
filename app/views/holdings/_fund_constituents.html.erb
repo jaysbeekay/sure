@@ -11,7 +11,7 @@
       <%= t(".read_unknown") %>
     <% end %>
   </p>
-  <ul class="bg-container-inset rounded-lg divide-y divide-divider text-sm">
+  <ul class="bg-container-inset rounded-lg text-sm">
     <% breakdown.rows.each do |row| %>
       <%= render "holdings/fund_constituent_row", key: row.ticker, label: row.name.presence || row.ticker,
             detail: [ row.ticker, row.exchange ].compact.join(" · "), value: holding.amount_money, share: row.share %>

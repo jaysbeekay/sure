@@ -109,7 +109,8 @@ en:
     exposure:
       description: What your holdings add up to with each fund opened one level
         by its reported weights, so a company held directly and through funds is
-        one line. A fund inside a fund is not opened further.
+        one line. Shares are of the holdings, without cash. A fund inside a fund
+        is not opened further.
       held:
         direct: Held directly
         direct_funds: Held directly and through funds
