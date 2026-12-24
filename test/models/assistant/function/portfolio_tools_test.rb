@@ -133,6 +133,57 @@ class Assistant::Function::PortfolioToolsTest < ActiveSupport::TestCase
     assert_nil result[:time_weighted_return]
   end
 
+  # Sharpe and Sortino are ratios, not rates: reported as plain numbers, with
+  # the family's risk-free rate they were measured against.
+  test "performance reports sharpe and sortino against the family's risk-free rate" do
+    @family.update!(risk_free_rate_percent: 4)
+    Portfolio::Performance.any_instance.stubs(:sharpe).returns(BigDecimal("0.361249"))
+    Portfolio::Performance.any_instance.stubs(:sortino).returns(BigDecimal("-0.5"))
+
+    result = call(Assistant::Function::GetPortfolioPerformance, { "period" => "last_30_days" })
+
+    assert_equal true, result[:risk_free_rate_set]
+    assert_equal({ value: 0.04, formatted: "4.0%" }, result[:risk_free_rate])
+    assert_equal 0.3612, result[:sharpe]
+    assert_equal(-0.5, result[:sortino])
+  end
+
+  # No rate set is a different reason from a withheld figure, and says so.
+  test "performance reports sharpe and sortino as null with risk_free_rate_set false when no rate is set" do
+    result = call(Assistant::Function::GetPortfolioPerformance, { "period" => "last_30_days" })
+
+    assert result[:available]
+    assert_equal false, result[:risk_free_rate_set]
+    assert_nil result[:risk_free_rate]
+    assert_nil result[:sharpe]
+    assert_nil result[:sortino]
+  end
+
+  # An unconverted currency in the scope withholds them, as it withholds
+  # volatility, even with a rate set.
+  test "sharpe and sortino are null when an exchange rate is missing" do
+    @family.update!(risk_free_rate_percent: 4)
+    eur = create_portfolio_account(family: @family, currency: "EUR", name: "Euro brokerage")
+    eur.update!(owner: @admin)
+    lay_balance account: eur, date: @day_one, opening: 1_000, closing: 1_000
+    lay_balance account: eur, date: @day_two, opening: 1_000, closing: 1_100, market_flow: 100
+
+    result = call(Assistant::Function::GetPortfolioPerformance, { "period" => "last_30_days" })
+
+    assert result[:rate_missing], "precondition: the euro account has no rate"
+    assert_equal true, result[:risk_free_rate_set]
+    assert_nil result[:sharpe]
+    assert_nil result[:sortino]
+  end
+
+  test "the performance description explains sharpe, sortino and risk_free_rate_set" do
+    description = Assistant::Function::GetPortfolioPerformance.description
+
+    assert_match(/sharpe/, description)
+    assert_match(/sortino/, description)
+    assert_match(/risk_free_rate_set/, description)
+  end
+
   # The page hedges a money-weighted figure whose flows may fit several rates;
   # the tool reports the same flag beside the same figure, so the assistant
   # can hedge it too. Off, then on, against the same figures.

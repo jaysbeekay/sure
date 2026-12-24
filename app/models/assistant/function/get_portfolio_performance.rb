@@ -19,6 +19,13 @@ class Assistant::Function::GetPortfolioPerformance < Assistant::Function
 
         The money-weighted return, in the portfolio page's words: #{I18n.t("portfolios.performance.mwr_hint", locale: :en)}
 
+        sharpe and sortino are risk-adjusted ratios, plain numbers rather than
+        percentages: the return above the family's risk_free_rate per unit of
+        volatility (sortino counts only falls below that rate). They are
+        annualised from a year of history and stated over the period below it.
+        risk_free_rate_set is false when the family has set no risk-free rate;
+        both are then null, and the user can set one in Preferences.
+
         money_weighted_ambiguous is true when the deposits and withdrawals may fit
         more than one rate, so the money-weighted figures may be one of several
         that solve the same flows. Report the figure, and say it may not be the
@@ -66,6 +73,10 @@ class Assistant::Function::GetPortfolioPerformance < Assistant::Function
       money_weighted_ambiguous: performance.money_weighted_return_ambiguous?,
       volatility: percent(performance.volatility),
       max_drawdown: percent(performance.max_drawdown),
+      risk_free_rate_set: !performance.risk_free_rate.nil?,
+      risk_free_rate: percent(performance.risk_free_rate),
+      sharpe: performance.sharpe&.round(4)&.to_f,
+      sortino: performance.sortino&.round(4)&.to_f,
       suppressed_days: Array(performance.suppressed_dates).size,
       return_scopes: return_scope_rows(period),
       drivers: drivers(performance.drivers)
