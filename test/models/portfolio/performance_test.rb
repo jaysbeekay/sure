@@ -146,9 +146,9 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
   # A second brokerage synced today has one balance day: its flows are not
   # yet known (flows_known? is false), but nothing in it is a value change
   # posing as return -- DailyReturns prices its arrival as a composition
-  # flow. Only a valuation-tracked account withholds the ratios, as only one
-  # turns the return label; time_weighted_supported? declines to blank the
-  # portfolio for an account like this.
+  # flow. Only a valuation-tracked account withholds the ratios, and
+  # time_weighted_supported? likewise declines to blank the portfolio for an
+  # account like this.
   test "an account synced today does not withhold sharpe and sortino" do
     lay_risk_series
     today = create_portfolio_account(family: @family)
