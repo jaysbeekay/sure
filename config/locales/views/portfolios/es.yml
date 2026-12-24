@@ -72,9 +72,9 @@ es:
       risk_free_rate_prompt: Los ratios de Sharpe y Sortino comparan tu rentabilidad con lo que podrías haber ganado sin riesgo. Establece un tipo libre de riesgo para verlos.
       risk_free_rate_prompt_member: Los ratios de Sharpe y Sortino comparan tu rentabilidad con lo que podrías haber ganado sin riesgo. Aparecen cuando un administrador establece un tipo libre de riesgo.
       sharpe: Ratio de Sharpe
-      sharpe_hint: Rentabilidad por encima del tipo libre de riesgo por unidad de volatilidad. Anualizado a partir de un año; sobre el periodo en los más cortos.
+      sharpe_hint: Rentabilidad por encima del tipo libre de riesgo por unidad de volatilidad. Anualizado a partir de un año; sobre el periodo en los más cortos. Los días sin posiciones cuentan como rentabilidad cero.
       sortino: Ratio de Sortino
-      sortino_hint: Como Sharpe, pero medido solo frente a las caídas por debajo del tipo libre de riesgo. Anualizado a partir de un año; sobre el periodo en los más cortos.
+      sortino_hint: Como Sharpe, pero medido solo frente a las caídas por debajo del tipo libre de riesgo. Anualizado a partir de un año; sobre el periodo en los más cortos. Los días sin posiciones cuentan como rentabilidad cero.
       suppressed_days:
         one: Un día se contó como rentabilidad cero porque no se pudo medir.
         other: "%{count} días se contaron como rentabilidad cero porque no se pudieron medir."

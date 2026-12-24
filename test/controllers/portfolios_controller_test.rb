@@ -638,6 +638,24 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     assert_select "#portfolio-risk-free-rate-prompt", count: 0
   end
 
+  # Days with nothing held enter the series as zero returns, as they do for
+  # volatility, so a short history over a long period reads lower. Both
+  # ratio cards say so.
+  test "the sharpe and sortino hints say days with nothing held count as zero returns" do
+    @family.update!(risk_free_rate_percent: 4)
+    Portfolio::Performance.any_instance.stubs(:rate_missing?).returns(false)
+    Portfolio::Performance.any_instance.stubs(:suppressed_dates).returns([])
+    Portfolio::Performance.any_instance.stubs(:valuation_tracked_in_scope?).returns(false)
+
+    get portfolio_path
+
+    assert_response :success
+    hints = css_select("#portfolio-performance .grid > div").to_h { |card| [ card.at_css("span").text.strip, card.text ] }
+    [ :sharpe, :sortino ].each do |key|
+      assert_includes hints.fetch(I18n.t("portfolios.performance.#{key}")), "Days with nothing held count as zero returns."
+    end
+  end
+
   # With an account whose flows are unknown the ratios are withheld, and the
   # cards say why rather than reading as an ordinary missing figure. Both
   # sides from the same page.
