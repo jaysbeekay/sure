@@ -326,6 +326,35 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
     assert_equal BigDecimal(10), row_for(by_security, @msft).reinvested
   end
 
+  # SnapTrade books a stock dividend as a Dividend trade with units and no
+  # cash, and the classifier reads the label.
+  test "a stock dividend's entry of nothing is not listed" do
+    cash = income_trade account: @account, date: @mar, amount: 30, security: @aapl
+    @account.entries.create!(
+      name: "Stock dividend", date: @mar + 1, amount: 0, currency: "USD",
+      entryable: Trade.new(security: @aapl, qty: 2, price: 0, currency: "USD", investment_activity_label: "Dividend")
+    )
+    lay_flat_balances cash_by_date: { @mar => 30 }
+    assert_equal 2, income_for.to_h[:events].size, "the classifier does count both entries"
+
+    row = row_for(income_by_security, @aapl)
+
+    assert_equal [ cash.id ], row.events.map(&:entry_id)
+    assert_equal BigDecimal(30), row.amount
+  end
+
+  test "the table's rows end with the unattributed income and the total they add up to" do
+    income_trade account: @account, date: @mar, amount: 30, security: @aapl
+    unnamed = income_transaction account: @account, date: @mar + 1, amount: 7
+    lay_flat_balances cash_by_date: { @mar => 30, @mar + 1 => 7 }
+
+    rows = income_by_security.table_rows
+
+    assert_equal %i[security unattributed total], rows.map(&:kind)
+    assert_equal [ unnamed.id ], rows.second.events.map(&:entry_id)
+    assert_equal rows.last.amount, rows[0..-2].sum(BigDecimal(0), &:amount)
+  end
+
   private
     def period
       Period.custom(start_date: @mar - 1, end_date: @last_day)

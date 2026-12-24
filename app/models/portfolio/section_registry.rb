@@ -176,6 +176,7 @@ class Portfolio::SectionRegistry
           partial: "portfolios/income",
           locals: shared_locals.merge(income: income, trailing: trailing_income, bars: income_bars,
                                       securities: income_by_security, yields: income_yields,
+                                      changes: income_changes, per_share: income_per_share,
                                       rate_missing: income_rate_missing?),
           visible: true,
           collapsible: true
@@ -639,9 +640,11 @@ class Portfolio::SectionRegistry
     end
 
     def trailing_performance
-      @trailing_performance ||= statement.performance(
-        period: Period.custom(start_date: as_of.prev_year + 1.day, end_date: as_of)
-      )
+      @trailing_performance ||= performance_over_year_to(as_of)
+    end
+
+    def performance_over_year_to(date)
+      statement.performance(period: Period.custom(start_date: date.prev_year + 1.day, end_date: date))
     end
 
     # The selected period's income by security. `total` is the figure the bars
@@ -649,6 +652,25 @@ class Portfolio::SectionRegistry
     # to it by construction (see Portfolio::IncomeBySecurity).
     def income_by_security
       @income_by_security ||= Portfolio::IncomeBySecurity.from_income(income)
+    end
+
+    # Each listed security's last twelve months against the twelve before:
+    # { "security-uuid" => Portfolio::IncomeYearOverYear::Change }. Like the
+    # trailing total, it moves with `as_of` and not with the period picker.
+    # The previous year is read only when a security is listed.
+    def income_changes
+      @income_changes ||= begin
+        securities = income_by_security.rows.map(&:security)
+        comparison = Portfolio::IncomeYearOverYear.new(
+          current: trailing_performance, previous: performance_over_year_to(as_of.prev_year), securities: securities
+        )
+
+        securities.to_h { |security| [ security.id.to_s, comparison.change_for(security) ] }
+      end
+    end
+
+    def income_per_share
+      @income_per_share ||= Portfolio::IncomePerShare.new(income_by_security.rows).to_h
     end
 
     # Yield-on-cost for each security in the table: the trailing twelve months'

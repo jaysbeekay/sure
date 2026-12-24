@@ -69,6 +69,24 @@ module PortfoliosHelper
     parts.join(" · ").presence
   end
 
+  # An income row's change on the previous year, signed: "+11.1%".
+  def income_change_percentage(fraction)
+    percentage = number_to_percentage(fraction * 100, precision: 1)
+    fraction.positive? ? "+#{percentage}" : percentage
+  end
+
+  # A per-share amount, with up to four decimals because most dividends run to
+  # a fraction of a cent. nil when there is none, or when four decimals would
+  # print a payment as zero.
+  def income_per_share(amount, currency)
+    rounded = amount&.round(4)
+    return nil if rounded.nil? || rounded.zero?
+
+    decimals = rounded.to_s("F").split(".").last.sub(/0+\z/, "").length
+    money = Money.new(rounded, currency)
+    money.format(precision: [ decimals, money.currency.default_precision ].max)
+  end
+
   # Deterministic segment colours for the allocation donut (D5): the chart
   # palette the app already uses for categories, indexed by the segment's
   # position, so a grouping renders the same colours on every reload.

@@ -60,6 +60,31 @@ class PortfoliosTest < ApplicationSystemTestCase
     assert_equal "false", toggle["aria-expanded"]
   end
 
+  # The table scrolls sideways in its own region, so an amount pushed past its
+  # edge is still in the DOM: the assertion is on where it is drawn.
+  test "an income row's toggle reveals its payments on a phone, amounts in view" do
+    payer = Security.create!(ticker: "TSTINC", name: "Test Income Fund")
+    account = accounts(:investment)
+    account.balances.find_or_create_by!(date: Date.current, currency: "USD") { |balance| balance.balance = 1_000 }
+    account.entries.create!(
+      name: "Dividend", date: Date.current, amount: -12, currency: "USD",
+      entryable: Trade.new(security: payer, qty: 0, price: 0, currency: "USD", investment_activity_label: "Dividend")
+    )
+    page.current_window.resize_to(390, 844)
+    visit portfolio_path
+
+    toggle = find("tr[data-portfolio-income-security='TSTINC'] button[aria-controls]")
+    assert_no_selector "tr[data-portfolio-income-payment]"
+
+    toggle.click
+    assert_selector "##{toggle["aria-controls"]} tr[data-portfolio-income-payment]", text: "$12.00"
+    assert_equal "true", toggle["aria-expanded"]
+    region = find("#portfolio-income-securities > [role='region']")
+    assert page.evaluate_script("arguments[0].scrollWidth <= arguments[0].clientWidth", region),
+           "the payments' amounts are past the edge of the table"
+    assert_selector "[data-portfolio-income-narrow]"
+  end
+
   test "a holdings column header sorts the table and flips on a second click" do
     # Name and ticker order disagree ("Aardvark" before "Apple", ZZZ
     # after AAPL), so a name sort that compared tickers would fail.
