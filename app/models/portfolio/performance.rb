@@ -18,7 +18,7 @@
 class Portfolio::Performance
   # Bumped whenever the meaning of a cached figure changes, so warm caches stop
   # serving the old interpretation under the same name.
-  CACHE_VERSION = "v19".freeze
+  CACHE_VERSION = "v20".freeze
 
   # The balance rows are calendar daily, so the series includes weekends and
   # holidays as structural zeros. Annualising that by the trading-day convention
@@ -50,14 +50,17 @@ class Portfolio::Performance
   # return is shown to.
   CHAIN_PRECISION = 20
 
-  attr_reader :family, :period, :user, :active_until_dates
+  attr_reader :family, :period, :user, :active_until_dates, :risk_free_rate
 
-  def initialize(family:, account_ids:, period:, user: nil, active_until_dates: {})
+  # `risk_free_rate` is an annual fraction (0.04 == 4%), or nil when none is
+  # set, in which case #sharpe and #sortino are nil.
+  def initialize(family:, account_ids:, period:, user: nil, active_until_dates: {}, risk_free_rate: nil)
     @family = family
     @requested_account_ids = Array(account_ids).compact.map(&:to_s)
     @period = period
     @user = user
     @active_until_dates = active_until_dates || {}
+    @risk_free_rate = risk_free_rate&.to_d
   end
 
   # The requested ids that belong to the family, and only those. Neither
@@ -108,6 +111,23 @@ class Portfolio::Performance
   # Annualised standard deviation of daily returns.
   def volatility
     metrics[:volatility]
+  end
+
+  # Mean daily return in excess of the risk-free rate, over the sample
+  # standard deviation of those excess returns. Annualised by
+  # sqrt(TRADING_PERIODS_PER_YEAR) from MIN_DAYS_FOR_ANNUALISATION; below it,
+  # stated over the period by sqrt of the observation count. nil when no
+  # risk-free rate is set, when volatility is withheld, or when every return
+  # is the same.
+  def sharpe
+    metrics[:sharpe]
+  end
+
+  # As #sharpe, over the downside deviation instead: the excess returns below
+  # zero, squared and summed over every observation, divided by n - 1 as the
+  # sample deviation is. nil, too, when no return falls below the rate.
+  def sortino
+    metrics[:sortino]
   end
 
   # Largest peak-to-trough fall of the chained index, as a positive fraction.
@@ -204,7 +224,9 @@ class Portfolio::Performance
   # round trip would only re-parse them.
   #
   # No figure reads `user`; it is in the key only to keep each user's entry
-  # apart, so identical figures are cached once per user.
+  # apart, so identical figures are cached once per user. The risk-free rate
+  # is the family's for the same reason, and nil (no rate) leaves the key as
+  # it was without one.
   #
   # The digest only shortens the key; nothing depends on it being secret.
   # SHA-256 rather than MD5 so code scanning does not flag account ids fed to a
@@ -224,6 +246,7 @@ class Portfolio::Performance
           ].join("|")
         ),
         period.start_date, period.end_date,
+        risk_free_rate && "rf#{risk_free_rate.to_s("F")}",
         # A rate stored or corrected changes every converted figure, and the
         # rate importers touch no family timestamp.
         ExchangeRate.updated_at_version,
@@ -298,6 +321,7 @@ class Portfolio::Performance
         mwr_ambiguous: money_weighted_result.present? && money_weighted_result.fetch(:ambiguous),
         volatility: withhold_time_weighted ? nil : annualized_volatility(returns),
         max_drawdown: withhold_time_weighted ? nil : drawdown(returns),
+        **risk_adjusted(withhold_time_weighted ? [] : returns),
         index_series: withhold_time_weighted ? [] : rebased_index(returns),
         drivers: drivers.to_h,
         # The rule #money_weighted_supported? applies to each account.
@@ -474,6 +498,29 @@ class Portfolio::Performance
       return nil if variance.negative?
 
       BigDecimal((Math.sqrt(variance) * Math.sqrt(TRADING_PERIODS_PER_YEAR)).to_s)
+    end
+
+    # Float throughout, as #annualized_volatility is. A suppressed day is in
+    # `returns` as a zero, so with a positive rate it is a day below it.
+    def risk_adjusted(returns)
+      none = { sharpe: nil, sortino: nil }
+      return none if risk_free_rate.nil? || returns.size < 2
+
+      daily_rate = ((1 + risk_free_rate.to_f)**(1.0 / TRADING_PERIODS_PER_YEAR)) - 1
+      excess = returns.map { |(_date, r)| r.to_f - daily_rate }
+      n = excess.size
+      mean = excess.sum / n
+      scale = Math.sqrt(period.days < MIN_DAYS_FOR_ANNUALISATION ? n : TRADING_PERIODS_PER_YEAR)
+
+      # Compared, not computed: equal values can leave a rounding residue in
+      # a computed variance, and dividing by it would print a huge ratio.
+      sd = excess.minmax.uniq.size == 1 ? 0.0 : Math.sqrt(excess.sum { |v| (v - mean)**2 } / (n - 1))
+      downside = Math.sqrt(excess.sum { |v| [ v, 0.0 ].min**2 } / (n - 1))
+
+      {
+        sharpe: sd.positive? ? BigDecimal((mean / sd * scale).to_s) : nil,
+        sortino: downside.positive? ? BigDecimal((mean / downside * scale).to_s) : nil
+      }
     end
 
     def drawdown(returns)

@@ -80,6 +80,167 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
                     "the trading-day convention does not fit a calendar-daily series"
   end
 
+  # Twenty daily returns from closes 1,000 -> 1,010 -> 1,005 -> ... -> 1,085,
+  # against a 4% annual risk-free rate, worked by hand (rf_d = 1.04^(1/365) - 1,
+  # about 0.000107 a day):
+  #
+  #   Sharpe  = mean(r - rf_d) / sample sd(r - rf_d) * sqrt(20)         = 1.5890
+  #   Sortino = mean(r - rf_d) / sqrt(sum(min(0, r - rf_d)^2) / 19) * sqrt(20)
+  #                                                                     = 4.0549
+  #
+  # Under a year the figures are stated over the period (sqrt of the 20
+  # observations), not annualised. The series is short on purpose: the two
+  # conventions a long one cannot tell apart differ here at 2 dp --
+  # population sd gives a Sharpe of 1.6303, and a downside deviation over the
+  # downside days alone gives a Sortino of 2.9418.
+  test "sharpe and sortino over a short period follow the pinned conventions" do
+    lay_risk_series
+
+    result = performance(end_date: risk_series_end, risk_free_rate: BigDecimal("0.04"))
+
+    assert_equal 20, result.daily_returns.returns.size, "precondition: twenty observations"
+    assert_in_delta 1.5890, result.sharpe.to_f, 0.0001
+    refute_in_delta 1.6303, result.sharpe.to_f, 0.005, "population sd, / n"
+    refute_in_delta 1.6313, result.sharpe.to_f, 0.005, "the risk-free rate left out"
+    assert_in_delta 4.0549, result.sortino.to_f, 0.0001
+    refute_in_delta 2.9418, result.sortino.to_f, 0.005, "downside deviation over the downside days only"
+    refute_in_delta 4.1603, result.sortino.to_f, 0.005, "downside deviation over n, not n - 1"
+  end
+
+  # The same returns padded with flat days. 364 days is under a year, so the
+  # ratio is stated over the period, sqrt(364); 400 days is annualised with
+  # sqrt(365), not sqrt(400). Each side's figure is the other side's scaling's
+  # wrong answer.
+  test "sharpe and sortino annualise from a year and are stated over the period below it" do
+    lay_risk_series
+
+    under = performance(end_date: @day_one + 363, risk_free_rate: BigDecimal("0.04"))
+    assert_equal 364, under.daily_returns.returns.size
+    assert_in_delta 0.83016, under.sharpe.to_f, 0.0003
+    refute_in_delta 0.83130, under.sharpe.to_f, 0.0003, "annualised under a year"
+    assert_in_delta 2.24251, under.sortino.to_f, 0.0003
+
+    over = performance(end_date: @day_one + 399, risk_free_rate: BigDecimal("0.04"))
+    assert_in_delta 0.72292, over.sharpe.to_f, 0.0003
+    refute_in_delta 0.75679, over.sharpe.to_f, 0.0003, "scaled by the observation count past a year"
+    assert_in_delta 1.95235, over.sortino.to_f, 0.0003
+  end
+
+  # A suppressed day stays in the series as a zero return, as volatility
+  # counts it, so with a positive risk-free rate it is a downside day. Here
+  # day one held nothing (suppressed), then 1,000 arrived and the twenty
+  # returns above follow: 21 observations.
+  #
+  #   counted as a zero:  Sharpe 1.5836, Sortino 4.0546
+  #   left out:           Sharpe 1.6283, Sortino 4.1551 (sqrt(21) scaling)
+  test "a suppressed day counts as a zero return in sharpe and sortino" do
+    lay_balance account: @account, date: @day_one, opening: 0, closing: 0
+    lay_risk_series(from: @day_one + 1, cash_flow_on_first: 1_000)
+    deposit account: @account, date: @day_one + 1, amount: 1_000
+
+    result = performance(end_date: risk_series_end + 1, risk_free_rate: BigDecimal("0.04"))
+
+    assert result.daily_returns.rows.first.suppressed, "precondition: day one is suppressed"
+    assert_equal 21, result.daily_returns.returns.size
+    assert_in_delta 1.5836, result.sharpe.to_f, 0.0001
+    refute_in_delta 1.6283, result.sharpe.to_f, 0.005
+    assert_in_delta 4.0546, result.sortino.to_f, 0.0001
+    refute_in_delta 4.1551, result.sortino.to_f, 0.005
+  end
+
+  test "sharpe and sortino are nil without a risk free rate" do
+    lay_risk_series
+
+    result = performance(end_date: risk_series_end)
+
+    assert_not_nil result.volatility, "precondition: the series supports the other figures"
+    assert_nil result.sharpe
+    assert_nil result.sortino
+  end
+
+  # A zero rate is a rate, not an unset one.
+  test "a zero risk free rate is used, not treated as unset" do
+    lay_risk_series
+
+    result = performance(end_date: risk_series_end, risk_free_rate: BigDecimal("0"))
+
+    assert_in_delta 1.6313, result.sharpe.to_f, 0.0001
+  end
+
+  test "sharpe and sortino are withheld when an exchange rate is missing" do
+    eur = create_portfolio_account(family: @family, currency: "EUR")
+    lay_balance account: eur, date: @day_one, opening: 1_000, closing: 1_000
+    lay_balance account: eur, date: @day_two, opening: 1_000, closing: 1_100, market_flow: 100
+
+    result = performance(account_ids: [ eur.id ], risk_free_rate: BigDecimal("0.04"))
+
+    assert result.rate_missing?
+    assert_nil result.sharpe
+    assert_nil result.sortino
+  end
+
+  # One observation has no sample deviation, as volatility has none.
+  test "sharpe and sortino are nil below the volatility minimum" do
+    lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_100, market_flow: 100, start_non_cash: 1_000
+
+    result = performance(end_date: @day_one, risk_free_rate: BigDecimal("0.04"))
+
+    assert_equal 1, result.daily_returns.returns.size
+    assert_nil result.volatility
+    assert_nil result.sharpe
+    assert_nil result.sortino
+  end
+
+  # Each ratio is nil when its own deviation is zero, never 0 or Infinity.
+  # Every return equal leaves Sharpe nothing to divide by. Sortino divides by
+  # the returns below the rate, so it is nil when none falls short of it, and
+  # a flat series under a positive rate still has a figure: every day falls
+  # short by the same amount.
+  test "zero deviation gives nil sharpe and sortino" do
+    day_three = @day_two + 1
+    lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_000, start_non_cash: 1_000
+    lay_balance account: @account, date: @day_two, opening: 1_000, closing: 1_000
+    lay_balance account: @account, date: day_three, opening: 1_000, closing: 1_000
+
+    flat = performance(end_date: day_three, risk_free_rate: BigDecimal("0.04"))
+    assert_not_nil flat.volatility
+    assert_nil flat.sharpe
+    assert_in_delta(-Math.sqrt(2), flat.sortino.to_f, 0.000001, "mean -rf_d over sqrt(3 rf_d^2 / 2), times sqrt(3)")
+
+    flat_at_zero = performance(end_date: day_three, risk_free_rate: BigDecimal("0"))
+    assert_nil flat_at_zero.sharpe
+    assert_nil flat_at_zero.sortino
+
+    other = create_portfolio_account(family: @family)
+    lay_balance account: other, date: @day_one, opening: 1_000, closing: 1_000, start_non_cash: 1_000
+    lay_balance account: other, date: @day_two, opening: 1_000, closing: 1_100, market_flow: 100
+    rising = performance(account_ids: [ other.id ], risk_free_rate: BigDecimal("0"))
+    assert_not_nil rising.sharpe, "precondition: the returns differ"
+    assert_nil rising.sortino, "no return falls below a zero rate"
+  end
+
+  # The rate is a constructor argument and changes both figures, so it is in
+  # the key: a warm entry must not answer for a different rate.
+  test "a changed risk free rate is not served from the warm entry" do
+    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
+    lay_risk_series
+
+    first = performance(end_date: risk_series_end, risk_free_rate: BigDecimal("0.04"))
+    assert_in_delta 1.5890, first.sharpe.to_f, 0.0001
+
+    second = performance(end_date: risk_series_end, risk_free_rate: BigDecimal("0.02"))
+    assert_in_delta 1.6100, second.sharpe.to_f, 0.0001, "the 2% figure, not the cached 4% one"
+    assert_in_delta 4.1452, second.sortino.to_f, 0.0001
+    refute_equal first.cache_key, second.cache_key
+  end
+
+  test "an unset risk free rate leaves the cache key as it was" do
+    build_textbook_case
+
+    assert_equal performance.cache_key, performance(risk_free_rate: nil).cache_key
+    refute_equal performance.cache_key, performance(risk_free_rate: BigDecimal("0")).cache_key
+  end
+
   # Same portfolio, two questions. TWR asks how the holdings did;
   # MWR asks how the investor did, and rewards or punishes the timing of their
   # own contributions. Averaging or substituting one for the other is the error
@@ -1223,11 +1384,34 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
       deposit account: @account, date: @day_two, amount: 1_000
     end
 
-    def performance(account_ids: [ @account.id ], start_date: @day_one, end_date: @day_two)
+    def performance(account_ids: [ @account.id ], start_date: @day_one, end_date: @day_two, risk_free_rate: nil)
       Portfolio::Performance.new(
         family: @family,
         account_ids: account_ids,
-        period: Period.custom(start_date: start_date, end_date: end_date)
+        period: Period.custom(start_date: start_date, end_date: end_date),
+        risk_free_rate: risk_free_rate
       )
+    end
+
+    RISK_SERIES_CLOSES = [ 1_000, 1_010, 1_005, 1_020, 1_015, 1_030, 1_025, 1_018, 1_040, 1_035, 1_050,
+                           1_042, 1_060, 1_055, 1_048, 1_070, 1_065, 1_080, 1_072, 1_090, 1_085 ].freeze
+
+    # Twenty daily returns, one balance row a day from `from`. With
+    # `cash_flow_on_first`, the first day opens empty and the opening value
+    # arrives as a deposit at the start of it.
+    def lay_risk_series(from: @day_one, cash_flow_on_first: nil)
+      RISK_SERIES_CLOSES.each_cons(2).with_index do |(open, close), i|
+        if i.zero? && cash_flow_on_first
+          lay_balance account: @account, date: from, opening: 0, closing: close,
+                      cash_flow: cash_flow_on_first, market_flow: close - open
+        else
+          lay_balance account: @account, date: from + i, opening: open, closing: close,
+                      market_flow: close - open, start_non_cash: i.zero? ? open : 0
+        end
+      end
+    end
+
+    def risk_series_end
+      @day_one + 19
     end
 end
