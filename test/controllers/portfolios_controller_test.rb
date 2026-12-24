@@ -1460,7 +1460,8 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     aapl = securities(:aapl)
     msft = securities(:msft)
     securities_table = Portfolio::IncomeBySecurity.new(
-      amounts: { aapl.id.to_s => BigDecimal(30), msft.id.to_s => BigDecimal(10) }, total: BigDecimal(40)
+      amounts: { aapl.id.to_s => BigDecimal(30), msft.id.to_s => BigDecimal(10) }, total: BigDecimal(40),
+      events: [], reinvested: {}
     )
 
     html = ApplicationController.render(
