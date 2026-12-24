@@ -85,6 +85,26 @@ class Security::FundBreakdownTest < ActiveSupport::TestCase
     assert_equal BigDecimal("0.4"), breakdown.unlisted
   end
 
+  # A zero weight is a valid stored row (rounding), but it holds nothing, so
+  # it is not listed at 0% nor counted among the folded rows.
+  test "a zero-weight row beside weighted rows is left out" do
+    @fund.constituents.create!(ticker: "AAA", weight: 60)
+    @fund.constituents.create!(ticker: "ZERO", weight: 0)
+
+    breakdown = @fund.fund_breakdown
+
+    assert_equal [ "AAA" ], breakdown.rows.map(&:ticker)
+    assert_equal 0, breakdown.more_count
+    assert_equal BigDecimal("0.4"), breakdown.unlisted
+  end
+
+  test "the smallest stored weight stays listed" do
+    @fund.constituents.create!(ticker: "AAA", weight: 60)
+    @fund.constituents.create!(ticker: "TINY", weight: BigDecimal("0.01"))
+
+    assert_equal [ "AAA", "TINY" ], @fund.fund_breakdown.rows.map(&:ticker)
+  end
+
   test "a long list stops at the cap and carries the rest as one listed share" do
     limit = Security::FUND_BREAKDOWN_ROWS
     (limit + 2).times { |i| @fund.constituents.create!(ticker: "T#{i}", weight: 1) }

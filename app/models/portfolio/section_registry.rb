@@ -205,8 +205,6 @@ class Portfolio::SectionRegistry
           visible: allocation_segments.any?,
           collapsible: true
         },
-        # Hidden when there is nothing to fix: an empty "data quality" section
-        # would read as a problem in itself.
         {
           key: "exposure",
           title: "portfolios.sections.exposure",
@@ -215,6 +213,8 @@ class Portfolio::SectionRegistry
           visible: exposure.expanded?,
           collapsible: true
         },
+        # Hidden when there is nothing to fix: an empty "data quality" section
+        # would read as a problem in itself.
         {
           key: "data_quality",
           title: "portfolios.sections.data_quality",

@@ -445,8 +445,9 @@ class Security < ApplicationRecord
   FundBreakdownRow = Data.define(:name, :ticker, :exchange, :share)
 
   # The fund's stored constituents as shares of the fund, largest first, by
-  # the same rule as `look_through_weights`. nil when nothing usable is
-  # stored, so the caller shows the fund as opaque rather than as empty.
+  # the same rule as `look_through_weights`. A zero-weight row holds nothing
+  # and is not listed. nil when nothing usable is stored, so the caller shows
+  # the fund as opaque rather than as empty.
   def fund_breakdown
     stored = constituents.where.not(weight: nil).to_a
     shares = Security::Constituent.fund_shares(stored)
@@ -455,7 +456,7 @@ class Security < ApplicationRecord
     rows = stored.map do |row|
       FundBreakdownRow.new(name: row.name, ticker: row.ticker, exchange: row.exchange.presence,
                            share: shares.listed[[ row.ticker, row.exchange.presence ]])
-    end.sort_by { |row| [ -row.share, row.ticker ] }
+    end.reject { |row| row.share.zero? }.sort_by { |row| [ -row.share, row.ticker ] }
     more = rows.drop(FUND_BREAKDOWN_ROWS)
 
     FundBreakdown.new(rows: rows.first(FUND_BREAKDOWN_ROWS), more_count: more.size, more_share: more.sum(&:share),
