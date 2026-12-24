@@ -308,6 +308,22 @@ class Trade < ApplicationRecord
     @realized_gain_unconvertible
   end
 
+  # What measured the cost in #realized_gain_loss: the account's cost basis
+  # method, "chosen_lot" for units that came from the lot this sale names, or
+  # both when that lot covered only part of the sale. Empty when there is no
+  # known gain. Read from what the sale consumed, because a named lot that had
+  # already sold out has no effect.
+  # It names the method only, never who supplied the cost (user or provider).
+  def realized_gain_methods
+    return [] unless realized_gain_loss
+
+    account = entry.account
+    return [ account.cost_basis_method ] unless account.cost_basis_by_lots? && lot_source_entry_id
+
+    chosen, rest = lot_disposals.partition { |disposal| disposal.lot_source_entry_id == lot_source_entry_id }
+    [ ("chosen_lot" if chosen.any?), (account.cost_basis_method if rest.any?) ].compact
+  end
+
   # Trades are always excluded from expense budgets
   # They represent portfolio management, not living expenses
   def excluded_from_budget?

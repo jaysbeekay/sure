@@ -224,6 +224,7 @@ pt-BR:
       gains_by_tax_treatment: Ganhos por tratamento tributário
       unrealized_gains: Ganhos Não Realizados
       realized_gains: Ganhos Realizados
+      chosen_lot: Lote escolhido
       total_gains: Ganhos Totais
       taxable_realized_note: Esses ganhos podem estar sujeitos a impostos
       unconverted_note:

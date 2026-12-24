@@ -224,6 +224,7 @@ en:
       gains_by_tax_treatment: Gains by Tax Treatment
       unrealized_gains: Unrealized Gains
       realized_gains: Realized Gains
+      chosen_lot: Chosen lot
       total_gains: Total Gains
       taxable_realized_note: These gains may be subject to taxes
       unconverted_note:

@@ -339,6 +339,121 @@ class HoldingLotDisposalTest < ActiveSupport::TestCase
     end
   end
 
+  # --- What a realized gain was measured by -----------------------------------
+
+  test "a gain names the account's method, and changes with it" do
+    travel_to TODAY do
+      setup_account(method: "fifo")
+      security = priced_security("METH", 30)
+      trade(security, 100, 10, 2)
+      trade(security, 50, 30, 4)
+      sale = trade(security, -120, 25, 6)
+
+      %w[fifo hifo lifo average].each do |method|
+        @account.update!(cost_basis_method: method)
+        materialize(:forward)
+
+        assert_equal [ method ], methods_of(sale)
+      end
+    end
+  end
+
+  test "a gain measured from the lot a sale names is not put down to the account's method" do
+    travel_to TODAY do
+      setup_account(method: "fifo")
+      security = priced_security("METN", 30)
+      trade(security, 60, 12, 2)
+      twenty = trade(security, 40, 20, 4)
+      whole = trade(security, -30, 25, 5)
+      over = trade(security, -30, 25, 6)
+      late = trade(security, -10, 25, 7)
+      [ whole, over, late ].each { |sale| name_lot(sale, twenty) }
+      materialize(:forward)
+
+      assert_equal %w[chosen_lot], methods_of(whole), "30 of the 40 named"
+      assert_equal %w[chosen_lot fifo], methods_of(over), "the last 10 named, then 20 of the oldest"
+      assert_equal %w[fifo], methods_of(late), "the named lot is sold out, so its name had no effect"
+
+      @account.update!(cost_basis_method: "average")
+      materialize(:forward)
+      assert_equal %w[average], methods_of(whole), "average ignores a named lot"
+    end
+  end
+
+  # The label names the method, not who supplied the cost: a stated cost is
+  # averaged with later buys, so no one source would describe the figure.
+  test "an average account's gain reads average when the user or a provider supplied the cost" do
+    travel_to TODAY do
+      setup_account
+      security = priced_security("METS", 30)
+      trade(security, 100, 10, 2)
+      sale = trade(security, -10, 25, 6)
+      materialize(:forward)
+      row = @account.holdings.find_by!(security: security, date: d(6))
+      assert_equal 150, gain(sale)
+
+      row.set_manual_cost_basis!(15)
+      assert_equal [ 100, %w[average] ], [ gain(sale), methods_of(sale) ], "set by the user"
+
+      row.unlock_cost_basis!
+      row.update!(cost_basis: 20, cost_basis_source: "provider")
+      assert_equal [ 50, %w[average] ], [ gain(sale), methods_of(sale) ], "from the provider"
+    end
+  end
+
+  # A cost set by the user restates what the open lots cost. The method still
+  # decides which of them a sale takes.
+  test "a lot account's gain keeps its method when the user has set the cost" do
+    travel_to TODAY do
+      setup_account(method: "fifo")
+      security = priced_security("METL", 30)
+      trade(security, 100, 10, 2)
+      sale = trade(security, -10, 25, 6)
+      materialize(:forward)
+      assert_equal 150, gain(sale)
+
+      @account.holdings.find_by!(security: security, date: d(3)).set_manual_cost_basis!(15)
+      materialize(:forward)
+
+      assert_equal [ 100, %w[fifo] ], [ gain(sale), methods_of(sale) ]
+
+      # Nor when the cost set is on the sale's own row, which average reads.
+      @account.holdings.find_by!(security: security, date: d(6)).set_manual_cost_basis!(18)
+      assert_equal [ 100, %w[fifo] ], [ gain(sale), methods_of(sale) ]
+    end
+  end
+
+  # Deleting a lot's purchase clears it from the disposals until the next sync.
+  # A sale that names no lot must not match on both being blank.
+  test "a sale that names no lot keeps the account's method when its lot's purchase is deleted" do
+    travel_to TODAY do
+      setup_account(method: "fifo")
+      security = priced_security("METD", 30)
+      buy = trade(security, 60, 12, 2)
+      trade(security, 40, 20, 4)
+      sale = trade(security, -60, 25, 6)
+      materialize(:forward)
+      buy.destroy!
+
+      assert_equal 780, gain(sale), "the stored record is still read"
+      assert_equal %w[fifo], methods_of(sale)
+    end
+  end
+
+  test "a trade with no known gain names no method" do
+    travel_to TODAY do
+      setup_account(method: "fifo")
+      security = priced_security("METU", 30)
+      buy = trade(security, 5, 12, 2)
+      sale = trade(security, -8, 25, 6)
+      materialize(:forward)
+
+      assert_nil gain(sale), "3 of the 8 have no cost"
+      assert_empty methods_of(sale)
+      assert_empty methods_of(buy)
+    end
+  end
+
   test "naming another account's lot is rejected" do
     travel_to TODAY do
       setup_account(method: "fifo")
@@ -1251,6 +1366,10 @@ class HoldingLotDisposalTest < ActiveSupport::TestCase
 
     def gain(entry)
       Trade.find(entry.entryable_id).realized_gain_loss&.value&.amount
+    end
+
+    def methods_of(entry)
+      Trade.find(entry.entryable_id).realized_gain_methods
     end
 
     # The clock is frozen, so entries made one after another share a created_at

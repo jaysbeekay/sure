@@ -199,6 +199,18 @@ class I18nTest < ActiveSupport::TestCase
     end
   end
 
+  # Reports names a realized gain's method from the account form's names, or as
+  # a chosen lot. Fallbacks would mix English into a translated list of them.
+  def test_chosen_lot_label_exists_wherever_the_cost_basis_methods_are_translated
+    locales = I18n.available_locales.select do |locale|
+      I18n.t("accounts.form.cost_basis_methods.average", locale: locale, fallback: false, default: nil)
+    end
+    assert_includes locales, :de
+
+    missing = locales.reject { |locale| I18n.t("reports.investment_performance.chosen_lot", locale: locale, fallback: false, default: nil) }
+    assert_empty missing, "reports.investment_performance.chosen_lot is missing for: #{missing.join(", ")}"
+  end
+
   # The card Overview's interest and daily rate lines. Fallbacks would show
   # English beside the translated label, so each locale that translates the
   # label carries every form, with the placeholders English passes.

@@ -4,7 +4,7 @@ class ReportsController < ApplicationController
   SIGN_AGNOSTIC_EXPENSE_KINDS = %w[loan_payment investment_contribution].freeze
 
   # Bump when the body's markup changes, so a deploy never serves the old one.
-  REPORT_BODY_CACHE_VERSION = 7
+  REPORT_BODY_CACHE_VERSION = 8
   # Every parameter the body is built from, as a background rebuild repeats
   # it and as part of the cache key: the period, the tag and entry filters,
   # the breakdown's sort and the trend chart's selection.
@@ -1028,6 +1028,8 @@ class ReportsController < ApplicationController
           # and the card's own total are the same arithmetic. The partial used
           # to re-label `gain.value` as family currency without converting it.
           realized_gain_by_trade: realized_by_trade,
+          # The methods behind that total. A sale it leaves out names none.
+          realized_gain_methods: trades.select { |t| realized_by_trade.key?(t.id) }.flat_map(&:realized_gain_methods),
           # The same for each holding's unrealised gain; one with no rate has
           # no entry, and its line says so.
           unrealized_gain_by_holding: unrealized_by_holding,

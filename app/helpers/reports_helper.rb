@@ -51,6 +51,14 @@ module ReportsHelper
     { filter_tag_ids: filter_tags.map(&:id).presence }.compact
   end
 
+  # Names Trade#realized_gain_methods for one sale or a total of several, in a
+  # fixed order, so a total over different methods lists them all.
+  def realized_gain_methods_label(methods)
+    names = { "chosen_lot" => t("reports.investment_performance.chosen_lot") }
+    Account.cost_basis_methods.each_key { |method| names[method] = t("accounts.form.cost_basis_methods.#{method}") }
+    names.values_at(*(names.keys & methods)).join(" · ")
+  end
+
   # Returns the DS::Pill tone for a given tax treatment. Mirrors the
   # mapping used by `accounts/_tax_treatment_badge.html.erb` so the
   # report and the per-account badge stay visually aligned.
