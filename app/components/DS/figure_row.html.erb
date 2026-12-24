@@ -1,0 +1,10 @@
+<%= tag.li class: container_classes, **container_opts do %>
+  <div class="min-w-0">
+    <%= tag.p label, class: label_classes %>
+    <%= tag.p hint, class: "text-xs text-secondary" if hint.present? %>
+  </div>
+  <div class="text-right shrink-0">
+    <%= tag.p value, class: value_classes %>
+    <%= tag.p value_hint, class: "text-xs text-secondary privacy-sensitive" if value_hint.present? %>
+  </div>
+<% end %>

@@ -20,7 +20,7 @@ class Portfolio::SectionRegistry
   # The built-in section keys, in declaration order. The preferences
   # endpoint accepts only these, so a saved order or collapsed set cannot
   # carry arbitrary strings into the user's preferences.
-  KEYS = %w[kpis performance index_chart comparison drivers value_chart realized_gains income holdings accounts allocation data_quality retirement].freeze
+  KEYS = %w[kpis performance index_chart comparison drivers value_chart realized_gains income holdings accounts allocation exposure data_quality retirement].freeze
 
   attr_reader :statement, :period, :as_of, :user, :sort, :dir, :by, :look_through, :extra_sections
 
@@ -95,7 +95,9 @@ class Portfolio::SectionRegistry
           key: "performance",
           title: "portfolios.sections.performance",
           partial: "portfolios/performance",
-          locals: shared_locals.merge(performance: performance, returns: returns),
+          # Only an admin can set the risk-free rate, so only an admin's
+          # prompt links to the setting.
+          locals: shared_locals.merge(performance: performance, returns: returns, can_set_risk_free_rate: user&.admin? || false),
           visible: true,
           collapsible: true
         },
@@ -206,6 +208,14 @@ class Portfolio::SectionRegistry
           visible: allocation_segments.any?,
           collapsible: true
         },
+        {
+          key: "exposure",
+          title: "portfolios.sections.exposure",
+          partial: "portfolios/exposure",
+          locals: shared_locals.merge(exposure: exposure),
+          visible: exposure.expanded?,
+          collapsible: true
+        },
         # Hidden when there is nothing to fix: an empty "data quality" section
         # would read as a problem in itself.
         {
@@ -290,7 +300,9 @@ class Portfolio::SectionRegistry
         mwr: performance.money_weighted_return,
         annualized_mwr: performance.annualized_money_weighted_return,
         volatility: performance.volatility,
-        max_drawdown: performance.max_drawdown
+        max_drawdown: performance.max_drawdown,
+        sharpe: performance.sharpe,
+        sortino: performance.sortino
       }
     end
 
@@ -784,6 +796,10 @@ class Portfolio::SectionRegistry
       return false unless by.to_s.in?(%w[asset_class asset_sub_class sector region])
 
       statement.holds_any_fund_constituents?
+    end
+
+    def exposure
+      @exposure ||= statement.exposure
     end
 
     def allocation_segments
