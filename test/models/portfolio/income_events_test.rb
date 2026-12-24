@@ -181,6 +181,23 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
     assert_equal BigDecimal(50), row_for(income_by_security, @msft).reinvested
   end
 
+  # A feed that writes only Transactions (or a cash debit the user labelled)
+  # has no Trade for the purchase; the labelled Transaction is then the only
+  # record of it and is the reinvestment.
+  test "a transaction labelled reinvestment with no trade beside it is the reinvestment" do
+    income_trade account: @account, date: @mar, amount: 100, security: @msft
+    @account.entries.create!(
+      name: "Reinvestment", date: @mar, amount: 100, currency: "USD",
+      entryable: Transaction.new(kind: "standard", investment_activity_label: "Reinvestment", extra: { "security_id" => @msft.id })
+    )
+    lay_flat_balances cash_by_date: { @mar => 0 }
+
+    by_security = income_by_security
+
+    assert_equal BigDecimal(100), row_for(by_security, @msft).reinvested
+    assert_equal BigDecimal(0), by_security.cash_received
+  end
+
   # A plain purchase of the same security is not a reinvestment, whatever day
   # it falls on.
   test "a buy of a security that paid is not reinvested income" do

@@ -133,18 +133,32 @@ class Portfolio::Income
   # counts there, capped by that period's income. An entry naming no security
   # pairs with nothing.
   #
-  # LIMITATION: only a Trade labelled Reinvestment is read. Sharesight books a
+  # A Reinvestment Transaction counts only when no Reinvestment Trade shares
+  # its account, security and date. The badge offers the label on a
+  # Transaction, so beside the Trade it is at most the purchase's cash leg and
+  # would count it twice; a feed that writes only Transactions has no Trade,
+  # and the Transaction is then the only record of the purchase.
+  #
+  # LIMITATION: only an entry labelled Reinvestment is read. Sharesight books a
   # DRP allotment it also records as a trade with the trade's own label
   # ("Buy"), pairing it with the payout only in memory during the import, so
   # that payout reads as cash received.
   def reinvested_by_security
     @reinvested_by_security ||= begin
       income, reinvested = Hash.new(BigDecimal(0)), Hash.new(BigDecimal(0))
-      income_entries.each do |entry|
-        security_id = Portfolio::IncomeBySecurity.canonical_id(entry[:security_id]) if entry[:security_id]
-        next unless security_id
+      named = income_entries.filter_map do |entry|
+        entry.merge(security_id: Portfolio::IncomeBySecurity.canonical_id(entry[:security_id])) if entry[:security_id]
+      end
+      named.reject! { |entry| entry[:security_id].nil? }
+      traded = named.select { |entry| reinvestment_trade?(entry) }.map { |entry| entry.values_at(:account_id, :security_id, :date) }.to_set
 
-        (entry[:kind] == "income" ? income : reinvested)[[ security_id, entry[:account_id] ]] += entry[:amount]
+      named.each do |entry|
+        key = [ entry[:security_id], entry[:account_id] ]
+        if entry[:kind] == "income"
+          income[key] += entry[:amount]
+        elsif reinvestment_trade?(entry) || !traded.include?(entry.values_at(:account_id, :security_id, :date))
+          reinvested[key] += entry[:amount]
+        end
       end
 
       reinvested.each_with_object({}) do |((security_id, account_id), amount), by_security|
@@ -161,6 +175,10 @@ class Portfolio::Income
 
     def income_entries
       daily_returns.income_entries
+    end
+
+    def reinvestment_trade?(entry)
+      entry[:kind] == "reinvestment" && entry[:entryable_type] == "Trade"
     end
 
     # nil for a month in which no income row is non-zero, which is a month that

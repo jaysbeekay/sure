@@ -225,8 +225,8 @@ class Portfolio::DailyReturns
     end
   end
 
-  # Each income entry the rows count, and each Reinvestment Trade, one Hash per
-  # entry: { entry_id:, account_id:, security_id:, date:, kind:, amount: } in
+  # Each income entry the rows count, and each Reinvestment entry, one Hash per
+  # entry: { entry_id:, account_id:, security_id:, date:, kind:, entryable_type:, amount: } in
   # the family currency. `kind` is "income" (amount signed as income: a
   # reversal is negative) or "reinvestment" (the cash it spent, positive for a
   # purchase). `security_id` is nil when the entry names none.
@@ -245,6 +245,7 @@ class Portfolio::DailyReturns
         security_id: raw["security_id"],
         date: Date.parse(raw["date"].to_s),
         kind: raw["kind"],
+        entryable_type: raw["entryable_type"],
         amount: decimal(raw["amount"])
       }
     end
@@ -1460,14 +1461,11 @@ class Portfolio::DailyReturns
             AND fx.rate IS NOT NULL
         )
         SELECT
-          entry_id, account_id, security_id, date,
+          entry_id, account_id, security_id, date, entryable_type,
           CASE WHEN flow_class = 'income' THEN 'income' ELSE 'reinvestment' END AS kind,
           CASE WHEN flow_class = 'income' THEN -amount ELSE amount END AS amount
         FROM classified
-        -- A Reinvestment is the Trade that bought the units. The badge offers
-        -- the label on a Transaction too, which is at most the cash leg of
-        -- that purchase; counted as well, it would count it twice.
-        WHERE flow_class = 'income' OR (flow_class = 'internal' AND label = 'Reinvestment' AND entryable_type = 'Trade')
+        WHERE flow_class = 'income' OR (flow_class = 'internal' AND label = 'Reinvestment')
         ORDER BY date, entry_id
       SQL
     end
