@@ -226,6 +226,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_24_110000) do
     t.string "currency"
     t.decimal "current_balance", precision: 19, scale: 4
     t.string "formatted_account"
+    t.boolean "ignored", default: false, null: false
     t.jsonb "institution_metadata"
     t.string "name"
     t.string "provider"
@@ -1821,6 +1822,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_24_110000) do
     t.boolean "pending_account_setup", default: false
     t.jsonb "raw_institution_payload"
     t.jsonb "raw_payload"
+    t.datetime "requires_update_at"
     t.boolean "scheduled_for_deletion", default: false
     t.string "status", default: "good"
     t.datetime "sync_start_date"
