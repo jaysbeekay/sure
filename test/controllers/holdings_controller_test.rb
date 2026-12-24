@@ -584,9 +584,28 @@ class HoldingsControllerTest < ActionDispatch::IntegrationTest
     assert_select "#holding-fund-constituents" do
       assert_select "[data-constituent=HALF]", text: /Half Co.*50\.00%.*\$500\.00/m
       assert_select "[data-constituent=THIRTY]", text: /30\.00%/
+      assert_select "[data-constituent=HALF].px-3 p.text-primary", text: "Half Co"
+      assert_select "[data-constituent=HALF] p.text-secondary", text: "HALF"
+      assert_select "[data-constituent=unlisted].px-3 div:first-child p.text-secondary", count: 1
       assert_select "[data-constituent=unlisted]", text: /20\.00%.*\$200\.00/m
       assert_select "p", text: /#{Regexp.escape(I18n.l(Date.new(2026, 11, 3), format: :long))}/
     end
+  end
+
+  # The value is the user's; the percentage is the fund's published weight.
+  test "privacy mode blurs what a fund's holdings are worth but not their share of the fund" do
+    holding = hold_fund_with_constituents([ [ "HALF", "Half Co", 50 ] ] + Array.new(26) { |i| [ "T#{i}", "Tiny #{i}", 1 ] })
+
+    get holding_url(holding)
+
+    { "HALF" => [ "50.00%", "$500.00" ], "more" => [ "2.00%", "$20.00" ], "unlisted" => [ "24.00%", "$240.00" ] }.each do |key, (share, value)|
+      assert_select "[data-constituent=#{key}] p.privacy-sensitive", text: value, count: 1
+      assert_select "[data-constituent=#{key}] p:not(.privacy-sensitive)", text: share, count: 1
+    end
+
+    section = css_select("#holding-fund-constituents").first
+    section.css(".privacy-sensitive").each(&:remove)
+    assert_no_match(/\$/, section.to_html)
   end
 
   test "a whole-fund list shows no unlisted row" do

@@ -12,32 +12,31 @@
   </p>
   <ul class="bg-container-inset rounded-lg text-sm">
     <% exposure.rows.each do |row| %>
-      <li class="flex items-center justify-between gap-4 px-4 py-2 border-t border-divider first:border-t-0" data-exposure-row="<%= row.id %>">
-        <div class="min-w-0">
-          <p class="<%= row.unlisted ? "text-secondary" : "text-primary" %> truncate"><%= row.name %></p>
-          <% unless row.unlisted %>
-            <p class="text-xs text-secondary">
-              <% if row.held_directly && row.through_funds %>
-                <%= t(".held.direct_funds") %>
-              <% elsif row.held_directly %>
-                <%= t(".held.direct") %>
-              <% else %>
-                <%= t(".held.funds") %>
-              <% end %>
-            </p>
-          <% end %>
-        </div>
-        <div class="text-right shrink-0">
-          <p class="text-primary"><%= format_money(row.amount) %></p>
-          <p class="text-xs text-secondary"><%= number_to_percentage(row.weight, precision: 2) %></p>
-        </div>
-      </li>
+      <% held = if row.held_directly && row.through_funds
+                  t(".held.direct_funds")
+                elsif row.held_directly
+                  t(".held.direct")
+                else
+                  t(".held.funds")
+                end %>
+      <%= render DS::FigureRow.new(
+            label: row.name,
+            hint: (held unless row.unlisted),
+            value: format_money(row.amount),
+            value_hint: number_to_percentage(row.weight, precision: 2),
+            muted: row.unlisted,
+            class: "px-4",
+            data: { exposure_row: row.id }
+          ) %>
     <% end %>
     <% if exposure.other_count.positive? %>
-      <li class="flex items-center justify-between gap-4 px-4 py-2 border-t border-divider first:border-t-0" data-exposure-row="other">
-        <p class="text-secondary"><%= t(".other", count: exposure.other_count) %></p>
-        <p class="text-primary shrink-0"><%= format_money(exposure.other_amount) %></p>
-      </li>
+      <%= render DS::FigureRow.new(
+            label: t(".other", count: exposure.other_count),
+            value: format_money(exposure.other_amount),
+            muted: true,
+            class: "px-4",
+            data: { exposure_row: "other" }
+          ) %>
     <% end %>
   </ul>
   <% if exposure.opaque_funds.positive? %>

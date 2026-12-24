@@ -1942,9 +1942,33 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
       assert_select "[data-exposure-row='unlisted:#{fund.id}']", text: /\$400\.00/
       assert_select "[data-exposure-row='#{securities(:aapl).id}']", text: /#{I18n.t("portfolios.exposure.held.direct_funds")}/
       assert_select "[data-exposure-row='#{opaque.id}']", text: /Opaque Fund/
+      assert_select "[data-exposure-row=EXPA].px-4 p.text-primary", text: "Exposed Co"
+      assert_select "[data-exposure-row=EXPA] p.text-secondary", text: I18n.t("portfolios.exposure.held.funds")
+      assert_select "[data-exposure-row='unlisted:#{fund.id}'].px-4 div:first-child p.text-secondary", count: 1
+      assert_select "[data-exposure-row='unlisted:#{fund.id}'] p", count: 3
+      assert_select "[data-exposure-row='#{opaque.id}'] p.text-secondary", text: I18n.t("portfolios.exposure.held.direct")
       assert_select "p", text: I18n.t("portfolios.exposure.opaque_funds", count: 1)
       assert_select "p", text: /#{Regexp.escape(I18n.l(Date.new(2026, 11, 3), format: :long))}/
     end
+  end
+
+  # 17 names at 5% each, so rows are left over for the "other" line as well.
+  test "privacy mode blurs every figure in the exposure section" do
+    fund = Security.create!(ticker: "EXPF", name: "Exposure Fund", exchange_operating_mic: "XNAS", asset_sub_class: "etf")
+    17.times { |i| fund.constituents.create!(ticker: "EXP#{i}", name: "Exposed #{i}", weight: 5) }
+    accounts(:investment).holdings.create!(security: fund, date: Date.current, qty: 1, price: 10_000, amount: 10_000, currency: "USD")
+
+    get portfolio_path
+
+    assert_select "[data-exposure-row='unlisted:#{fund.id}'] p.privacy-sensitive", text: "$1,500.00", count: 1
+    assert_select "[data-exposure-row='unlisted:#{fund.id}'] p.privacy-sensitive", text: /\A\d+\.\d{2}%\z/, count: 1
+    assert_select "[data-exposure-row=other] p.privacy-sensitive", text: /\A\$[\d,]+\.\d{2}\z/, count: 1
+    assert_select "[data-exposure-row=other].px-4 div:first-child p.text-secondary", count: 1
+
+    # With the blurred elements gone, neither text nor an attribute holds a figure.
+    section = css_select("#portfolio-exposure").first
+    section.css(".privacy-sensitive").each(&:remove)
+    assert_no_match(/\$|\d%/, section.to_html)
   end
 
   test "the exposure section is hidden when no fund has stored holdings" do
