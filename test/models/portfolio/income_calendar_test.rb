@@ -46,6 +46,13 @@ class Portfolio::IncomeCalendarTest < ActiveSupport::TestCase
     assert_empty upcoming(paid(*twice_a_month))
   end
 
+  # A monthly run can be drawn through its payments, with most of them off it.
+  test "a weekly payer has no entry" do
+    history = Portfolio::IncomeCalendar.history_start(@as_of)..@as_of
+
+    assert_empty upcoming(paid(*history.step(7)))
+  end
+
   test "one payment short of the minimum is not a cadence" do
     assert_empty upcoming(quarterly(3, last: Date.new(2026, 7, 15)))
     assert_equal 1, upcoming(quarterly(4, last: Date.new(2026, 7, 15))).size
@@ -65,12 +72,12 @@ class Portfolio::IncomeCalendarTest < ActiveSupport::TestCase
   # Ten days off is within the quarterly tolerance, so both dates could end
   # the run. The one on the step does.
   test "a special close to the last payment is told apart by the run's own dates" do
-    payments = quarterly(4, last: Date.new(2026, 7, 15)) + [ event(Date.new(2026, 7, 25), 500) ]
+    [ Date.new(2026, 7, 5), Date.new(2026, 7, 25) ].each do |special|
+      entry = upcoming(quarterly(4, last: Date.new(2026, 7, 15)) + [ event(special, 500) ]).sole
 
-    entry = upcoming(payments).sole
-
-    assert_equal Date.new(2026, 10, 15), entry.date
-    assert_equal BigDecimal(4), entry.amount
+      assert_equal Date.new(2026, 10, 15), entry.date
+      assert_equal BigDecimal(4), entry.amount
+    end
   end
 
   test "a second special in four payments is no longer a one-off" do

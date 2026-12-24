@@ -99,27 +99,36 @@ class Portfolio::IncomeCalendar
 
     # Drift settles a special paid within tolerance of the real payment.
     def run_of(payments)
-      CADENCES.flat_map { |cadence| payments.filter_map { |last| run_ending(last, cadence, payments) } }
+      CADENCES.flat_map { |cadence| runs_on(cadence, payments) }
         .min_by { |run| [ -run.payments.size, run.drift ] }
+    end
+
+    # Runs that end at neighbouring payments share most of their steps, so each
+    # payment's step back is looked up once.
+    def runs_on(cadence, payments)
+      previous = Hash.new do |found, payment|
+        found[payment] = payment_near(payment.date << cadence.months, cadence, payments)
+      end.compare_by_identity
+
+      payments.filter_map { |last| run_ending(last, cadence, payments, previous) }
     end
 
     # The run that ends at `last`, newest first, or nil when there is none, or
     # when its next payment came early or is so late that the payer has stopped.
-    def run_ending(last, cadence, payments)
+    def run_ending(last, cadence, payments, previous)
       on_run, drift = [ last ], 0
-      while (previous = payment_near(on_run.last.date << cadence.months, cadence, payments))
-        drift += days_apart(previous.date, on_run.last.date << cadence.months)
-        on_run << previous
+      while (payment = previous[on_run.last])
+        drift += days_apart(payment.date, on_run.last.date << cadence.months)
+        on_run << payment
       end
 
       run = Run.new(cadence: cadence, payments: on_run, drift: drift)
       run if run.latest_date >= @as_of && on_run.size >= cadence.min_payments && specials_allowed?(on_run, payments) && !paid_early?(run, payments)
     end
 
+    # Payments up to the run's last one are always nearer to that.
     def paid_early?(run, payments)
-      payments.any? do |payment|
-        payment.date > run.last.date && days_apart(payment.date, run.next_date) < days_apart(payment.date, run.last.date)
-      end
+      payments.any? { |payment| days_apart(payment.date, run.next_date) < days_apart(payment.date, run.last.date) }
     end
 
     def specials_allowed?(on_run, payments)
@@ -128,8 +137,11 @@ class Portfolio::IncomeCalendar
       specials.size * SPECIALS_PER <= on_run.size && (payments.last(SPECIALS_PER) & specials).size <= 1
     end
 
+    # `payments` are in date order, and `date` is a step back from one of them,
+    # so there is always one on or after it.
     def payment_near(date, cadence, payments)
-      nearest = payments.min_by { |payment| days_apart(payment.date, date) }
+      following = payments.bsearch_index { |payment| payment.date >= date }
+      nearest = payments[[ following - 1, 0 ].max..following].min_by { |payment| days_apart(payment.date, date) }
       nearest if days_apart(nearest.date, date) <= cadence.tolerance_days
     end
 
