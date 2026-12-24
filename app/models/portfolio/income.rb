@@ -91,8 +91,12 @@ class Portfolio::Income
   # { "security-uuid" => amount } for Portfolio::IncomeBySecurity, not Security
   # records, for the same reason.
   #
-  # Each bucket's `month` is an ISO 8601 date string ("2026-03-01"), not a
-  # Date. A Marshal-based store would hand a Date back, but one with a JSON
+  # `events` and `reinvested_by_security` are the inputs for the per-event
+  # rows and the cash-versus-reinvested split; see #events and
+  # #reinvested_by_security.
+  #
+  # Each bucket's `month`, and each event's `date`, is an ISO 8601 date
+  # string ("2026-03-01"), not a Date. A Marshal-based store would hand a Date back, but one with a JSON
   # serializer turns it into this string anyway, so a caller would read a Date
   # or a String depending on the store. As a string it reads the same from
   # every store; `Date.iso8601` turns it back into the month.
@@ -103,13 +107,55 @@ class Portfolio::Income
       fees: fees,
       average_value: average_value,
       fee_ratio: fee_ratio,
-      by_security: daily_returns.income_by_security
+      by_security: daily_returns.income_by_security,
+      events: events,
+      reinvested_by_security: reinvested_by_security
     }
+  end
+
+  # The period's income entries, oldest first, as plain values: the rows
+  # Portfolio::IncomeBySecurity lists under each security.
+  def events
+    @events ||= income_entries.select { |entry| entry[:kind] == "income" }.map do |entry|
+      entry.slice(:entry_id, :account_id, :security_id, :amount).merge(date: entry[:date].iso8601)
+    end
+  end
+
+  # How much of each security's income was reinvested:
+  # { "security-uuid" => BigDecimal }, only securities with some.
+  #
+  # Nothing on a Dividend entry marks it reinvested, and no provider links a
+  # Reinvestment trade to the dividend that paid for it, so the two are paired
+  # by security and account over the period: reinvested is the lesser of the
+  # Reinvestment amounts and the income, never below zero. Keyed by security,
+  # two payers on one day cannot swap amounts, and a reinvestment settling a
+  # few days after its dividend still pairs. One that falls in the next period
+  # counts there, capped by that period's income. An entry naming no security
+  # pairs with nothing.
+  def reinvested_by_security
+    @reinvested_by_security ||= begin
+      income, reinvested = Hash.new(BigDecimal(0)), Hash.new(BigDecimal(0))
+      income_entries.each do |entry|
+        security_id = Portfolio::IncomeBySecurity.canonical_id(entry[:security_id]) if entry[:security_id]
+        next unless security_id
+
+        (entry[:kind] == "income" ? income : reinvested)[[ security_id, entry[:account_id] ]] += entry[:amount]
+      end
+
+      reinvested.each_with_object({}) do |((security_id, account_id), amount), by_security|
+        paired = [ amount, income[[ security_id, account_id ]] ].min
+        by_security[security_id] = by_security.fetch(security_id, BigDecimal(0)) + paired if paired.positive?
+      end
+    end
   end
 
   private
     def rows
       daily_returns.rows
+    end
+
+    def income_entries
+      daily_returns.income_entries
     end
 
     # nil for a month in which no income row is non-zero, which is a month that

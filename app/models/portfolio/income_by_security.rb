@@ -1,22 +1,24 @@
 # Income by the security that paid it. A dividend names a security only when
 # the provider recorded one, so whatever cannot be named is kept as
 # `unattributed` (total - attributed) and the table adds up to `total`.
-# Built from plain values (Portfolio::DailyReturns#income_by_security and
-# Portfolio::Income#total), so it survives a cached Portfolio::Performance#income.
+# Built from plain values (Portfolio::Income#to_h's `by_security`, `total`,
+# `events` and `reinvested_by_security`), so it survives a cached
+# Portfolio::Performance#income.
 class Portfolio::IncomeBySecurity
-  Row = Data.define(:security, :amount)
+  Row = Data.define(:security, :amount, :events, :reinvested)
+  # One income entry. A reversal is a negative amount.
+  Event = Data.define(:entry_id, :date, :amount)
 
-  attr_reader :amounts, :total
+  attr_reader :amounts, :total, :reinvested_amounts
 
   # Keyed by the id as Security's uuid type casts it, as the row lookup reads it
   # back, so two spellings of one id are summed. An id that is not a uuid has
   # no key and stays in #unattributed.
-  def initialize(amounts:, total:)
-    @amounts = (amounts || {}).each_with_object({}) do |(id, amount), keyed|
-      key = self.class.canonical_id(id)
-      keyed[key] = keyed.fetch(key, BigDecimal(0)) + amount if key
-    end
+  def initialize(amounts:, total:, events: [], reinvested: {})
+    @amounts = canonical_sums(amounts)
     @total = total
+    @events = Array(events).map { |event| event.to_h.with_indifferent_access }
+    @reinvested_amounts = canonical_sums(reinvested)
   end
 
   def self.canonical_id(id)
@@ -27,7 +29,11 @@ class Portfolio::IncomeBySecurity
   # Security is not a row; it is part of #unattributed.
   def rows
     @rows ||= securities.filter_map { |security|
-      Row.new(security: security, amount: amounts.fetch(security.id.to_s))
+      Row.new(
+        security: security, amount: amounts.fetch(security.id.to_s),
+        events: events_by_security.fetch(security.id.to_s, []),
+        reinvested: reinvested_amounts.fetch(security.id.to_s, BigDecimal(0))
+      )
     }.sort_by { |row| [ -row.amount, row.security.ticker.to_s, row.security.id.to_s ] }
   end
 
@@ -51,7 +57,53 @@ class Portfolio::IncomeBySecurity
     rows.any? || !unattributed.zero?
   end
 
+  # The events no row claims: no security recorded, or one this install does
+  # not have. They sum to #unattributed.
+  def unattributed_events
+    @unattributed_events ||= begin
+      named = rows.map { |row| row.security.id.to_s }
+      events_by_security.reject { |id, _| named.include?(id) }.values.flatten.sort_by { |event| [ event.date, event.entry_id.to_s ] }
+    end
+  end
+
+  # Securities whose net income in the period is positive. The unattributed
+  # group is not a payer.
+  def payers
+    rows.count { |row| row.amount.positive? }
+  end
+
+  # Income that was reinvested, and so not received as cash. Includes a
+  # security this install does not have: its income is in #unattributed, and
+  # it was reinvested all the same.
+  def reinvested
+    reinvested_amounts.values.sum(BigDecimal(0))
+  end
+
+  def cash_received
+    total - reinvested
+  end
+
   private
+    def canonical_sums(amounts)
+      (amounts || {}).each_with_object({}) do |(id, amount), keyed|
+        key = self.class.canonical_id(id)
+        keyed[key] = keyed.fetch(key, BigDecimal(0)) + amount if key
+      end
+    end
+
+    # { canonical id or nil => [Event] }, oldest first within each.
+    def events_by_security
+      @events_by_security ||= @events
+        .map { |event| [ event[:security_id] && self.class.canonical_id(event[:security_id]), build_event(event) ] }
+        .group_by(&:first)
+        .transform_values { |pairs| pairs.map(&:last).sort_by { |event| [ event.date, event.entry_id.to_s ] } }
+    end
+
+    def build_event(event)
+      date = event[:date].is_a?(Date) ? event[:date] : Date.iso8601(event[:date].to_s)
+      Event.new(entry_id: event[:entry_id], date: date, amount: BigDecimal(event[:amount].to_s))
+    end
+
     def securities
       return [] if amounts.empty?
 
