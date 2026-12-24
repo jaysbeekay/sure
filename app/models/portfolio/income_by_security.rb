@@ -91,12 +91,13 @@ class Portfolio::IncomeBySecurity
       end
     end
 
-    # { canonical id or nil => [Event] }, oldest first within each.
+    # { canonical id or nil => [Event] }, in the order given: oldest first,
+    # as Portfolio::Income#events lists them.
     def events_by_security
       @events_by_security ||= @events
         .map { |event| [ event[:security_id] && self.class.canonical_id(event[:security_id]), build_event(event) ] }
         .group_by(&:first)
-        .transform_values { |pairs| pairs.map(&:last).sort_by { |event| [ event.date, event.entry_id.to_s ] } }
+        .transform_values { |pairs| pairs.map(&:last) }
     end
 
     def build_event(event)

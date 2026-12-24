@@ -21,8 +21,9 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
   end
 
   test "each income entry is an event under the security it names, and the events sum to its amount" do
-    first = income_trade account: @account, date: @mar, amount: 30, security: @aapl
+    # Recorded newest first, so the order below comes from the dates.
     second = income_transaction account: @account, date: @mar + 3, amount: 12.5, extra: { "security_id" => @aapl.id }
+    first = income_trade account: @account, date: @mar, amount: 30, security: @aapl
     third = income_trade account: @account, date: @mar + 1, amount: 7, security: @msft
     lay_flat_balances cash_by_date: { @mar => 30, @mar + 1 => 7, @mar + 3 => 12.5 }
 
@@ -53,6 +54,7 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
     income = income_for
 
     assert_equal [ dividend.id ], income.to_h[:events].map { |event| event[:entry_id] }
+    assert_equal "2026-03-02", income.to_h[:events].first[:date], "a string, as every cache store reads it back"
   end
 
   # Entry#split! leaves the parent in place, excluded, and the balance
@@ -80,8 +82,10 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
     income_trade account: @account, date: @mar, amount: 30, security: @aapl
     income_trade account: @account, date: @mar + 1, amount: 10, security: @msft
     reversal = income_trade account: @account, date: @mar + 2, amount: -10, security: @msft
+    income_trade account: @account, date: @mar + 1, amount: 5
+    income_trade account: @account, date: @mar + 2, amount: -7
     loose = income_transaction account: @account, date: @mar + 3, amount: 12.5
-    lay_flat_balances cash_by_date: { @mar => 30, @mar + 1 => 10, @mar + 2 => -10, @mar + 3 => 12.5 }
+    lay_flat_balances cash_by_date: { @mar => 30, @mar + 1 => 15, @mar + 2 => -17, @mar + 3 => 12.5 }
 
     by_security = income_by_security
     msft = by_security.rows.find { |row| row.security == @msft }
@@ -92,7 +96,8 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
     assert_equal BigDecimal(0), msft.amount, "precondition: the reversal nets MSFT to nothing"
     assert_equal [ loose.id ], by_security.unattributed_events.map(&:entry_id)
     assert_equal by_security.unattributed, by_security.unattributed_events.sum(BigDecimal(0), &:amount)
-    assert_equal 1, by_security.payers, "AAPL alone: MSFT netted to zero and the unattributed group is not a payer"
+    assert_equal BigDecimal(-2), row_for(by_security, security_under_test).amount, "precondition: a net clawback"
+    assert_equal 1, by_security.payers, "AAPL alone: MSFT nets to zero, the third security below it, and the unattributed group is not a payer"
     assert_equal by_security.total, all_events.sum(BigDecimal(0), &:amount)
   end
 
@@ -158,6 +163,26 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
 
     assert_equal BigDecimal(20), row_for(by_security, @msft).reinvested
     assert_equal BigDecimal(0), by_security.cash_received
+  end
+
+  # A plain purchase of the same security is not a reinvestment, whatever day
+  # it falls on.
+  test "a buy of a security that paid is not reinvested income" do
+    income_trade account: @account, date: @mar, amount: 20, security: security_under_test
+    buy_trade account: @account, date: @mar, qty: 1, price: 10
+    lay_flat_balances cash_by_date: { @mar => 20 }
+
+    assert_equal BigDecimal(0), income_by_security.reinvested
+  end
+
+  # The pairing reads ids as Security's uuid type casts them, as the rows do,
+  # so a provider's hyphen-less spelling pairs with the trade's.
+  test "a reinvestment pairs with a dividend that spells the security id without hyphens" do
+    income_transaction account: @account, date: @mar, amount: 20, extra: { "security_id" => @msft.id.delete("-") }
+    reinvestment_trade account: @account, date: @mar, security: @msft, qty: 1, price: 10
+    lay_flat_balances cash_by_date: { @mar => 20 }
+
+    assert_equal BigDecimal(10), row_for(income_by_security, @msft).reinvested
   end
 
   # Per account: a reinvestment of the same security in another account was
