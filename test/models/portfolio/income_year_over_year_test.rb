@@ -99,6 +99,21 @@ class Portfolio::IncomeYearOverYearTest < ActiveSupport::TestCase
     assert_equal :partial_year, change_for(@aapl).status
   end
 
+  # Holdings are unique by currency too, so one day can have two rows.
+  test "a position emptied in one currency and held in another is held" do
+    usd = hold @aapl, on: @previous_start, qty: 0
+    eur = usd.dup.tap { |row| row.update!(currency: "EUR", qty: 10) }
+    pay_both_years
+    assert_equal :compared, change_for(@aapl).status
+
+    usd.update!(qty: 10)
+    eur.update!(qty: 0)
+    assert_equal :compared, change_for(@aapl).status, "whichever currency is the emptied one"
+
+    usd.update!(qty: 0)
+    assert_equal :partial_year, change_for(@aapl).status, "emptied in both"
+  end
+
   # A linked account's holdings can start at the link while its trades go back
   # further.
   test "trades say what was held when no holdings row does" do

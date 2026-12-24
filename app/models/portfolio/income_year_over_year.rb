@@ -76,6 +76,8 @@ class Portfolio::IncomeYearOverYear
     # one query. The latest holdings row of the week to that day decides, an
     # emptied position's row being one of nothing. Without a row, the trades
     # to that day do, since a linked account's holdings can start at the link.
+    # A day can have a row in each of two currencies. The larger is read: no
+    # quantity is negative, so it is above zero exactly when their sum is.
     def opening_positions
       @opening_positions ||= begin
         pairs = paying_accounts.flat_map { |security_id, account_ids| account_ids.map { |account_id| { account_id: account_id, security_id: security_id } } }
