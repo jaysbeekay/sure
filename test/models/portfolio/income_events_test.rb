@@ -198,6 +198,20 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
     assert_equal BigDecimal(0), by_security.cash_received
   end
 
+  # The Trade stands in for a Transaction only on its own day: a labelled
+  # Transaction on another date is a purchase of its own.
+  test "a transaction labelled reinvestment on another day than the trade still counts" do
+    income_trade account: @account, date: @mar, amount: 100, security: @msft
+    reinvestment_trade account: @account, date: @mar, security: @msft, qty: 2, price: 10
+    @account.entries.create!(
+      name: "Reinvestment", date: @mar + 5, amount: 30, currency: "USD",
+      entryable: Transaction.new(kind: "standard", investment_activity_label: "Reinvestment", extra: { "security_id" => @msft.id })
+    )
+    lay_flat_balances cash_by_date: { @mar => 100, @mar + 5 => -30 }
+
+    assert_equal BigDecimal(50), row_for(income_by_security, @msft).reinvested
+  end
+
   # A plain purchase of the same security is not a reinvestment, whatever day
   # it falls on.
   test "a buy of a security that paid is not reinvested income" do
