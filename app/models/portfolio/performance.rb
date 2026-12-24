@@ -18,7 +18,7 @@
 class Portfolio::Performance
   # Bumped whenever the meaning of a cached figure changes, so warm caches stop
   # serving the old interpretation under the same name.
-  CACHE_VERSION = "v20".freeze
+  CACHE_VERSION = "v21".freeze
 
   # The balance rows are calendar daily, so the series includes weekends and
   # holidays as structural zeros. Annualising that by the trading-day convention
@@ -117,15 +117,18 @@ class Portfolio::Performance
   # standard deviation of those excess returns. Annualised by
   # sqrt(TRADING_PERIODS_PER_YEAR) from MIN_DAYS_FOR_ANNUALISATION; below it,
   # stated over the period by sqrt of the observation count. nil when no
-  # risk-free rate is set, when volatility is withheld, or when every return
-  # is the same.
+  # risk-free rate is set, when volatility is withheld, when any account's
+  # flows are unknown (#flows_known?: the series is then a change in value,
+  # deposits included, not a return on risk), or when every return is the
+  # same.
   def sharpe
     metrics[:sharpe]
   end
 
   # As #sharpe, over the downside deviation instead: the excess returns below
   # zero, squared and summed over every observation, divided by n - 1 as the
-  # sample deviation is. nil, too, when no return falls below the rate.
+  # sample deviation is. nil on #sharpe's terms, and when no return falls
+  # below the rate.
   def sortino
     metrics[:sortino]
   end
@@ -307,6 +310,8 @@ class Portfolio::Performance
       # Applied to the whole scope: see #time_weighted_supported? and
       # #money_weighted_supported?.
       withhold_time_weighted = rate_missing || !time_weighted_supported?
+      # The rule #money_weighted_supported? applies to each account.
+      flows_known = return_scopes.values.all? { |scope| scope.balance_days.zero? || scope.supports_money_weighted_return? }
       chained = withhold_time_weighted ? nil : chain(returns)
       money_weighted_result = rate_missing || !money_weighted_supported?(rows) ? nil : money_weighted(rows)
       money_weighted_rate = money_weighted_result&.fetch(:rate)
@@ -321,11 +326,10 @@ class Portfolio::Performance
         mwr_ambiguous: money_weighted_result.present? && money_weighted_result.fetch(:ambiguous),
         volatility: withhold_time_weighted ? nil : annualized_volatility(returns),
         max_drawdown: withhold_time_weighted ? nil : drawdown(returns),
-        **risk_adjusted(withhold_time_weighted ? [] : returns),
+        **risk_adjusted(withhold_time_weighted || !flows_known ? [] : returns),
         index_series: withhold_time_weighted ? [] : rebased_index(returns),
         drivers: drivers.to_h,
-        # The rule #money_weighted_supported? applies to each account.
-        flows_known: return_scopes.values.all? { |scope| scope.balance_days.zero? || scope.supports_money_weighted_return? },
+        flows_known: flows_known,
         rate_missing: rate_missing,
         suppressed_dates: rows.select(&:suppressed).map(&:date),
         day_count: rows.size
@@ -512,9 +516,14 @@ class Portfolio::Performance
       mean = excess.sum / n
       scale = Math.sqrt(period.days < MIN_DAYS_FOR_ANNUALISATION ? n : TRADING_PERIODS_PER_YEAR)
 
-      # Compared, not computed: equal values can leave a rounding residue in
-      # a computed variance, and dividing by it would print a huge ratio.
-      sd = excess.minmax.uniq.size == 1 ? 0.0 : Math.sqrt(excess.sum { |v| (v - mean)**2 } / (n - 1))
+      # Every return equal is no variation to measure, for either ratio:
+      # Sortino would otherwise print a large negative figure for a flat
+      # portfolio under a positive rate. Compared, not computed: equal values
+      # can leave a rounding residue in a computed variance, and dividing by
+      # it would print a huge ratio.
+      return none if excess.minmax.uniq.size == 1
+
+      sd = Math.sqrt(excess.sum { |v| (v - mean)**2 } / (n - 1))
       downside = Math.sqrt(excess.sum { |v| [ v, 0.0 ].min**2 } / (n - 1))
 
       {

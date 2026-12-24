@@ -176,6 +176,24 @@ class Assistant::Function::PortfolioToolsTest < ActiveSupport::TestCase
     assert_nil result[:sortino]
   end
 
+  # Same reason as the page: a value-change series is not a return on risk.
+  test "sharpe and sortino carry a reason when an account's flows are unknown" do
+    @family.update!(risk_free_rate_percent: 4)
+    known = call(Assistant::Function::GetPortfolioPerformance, { "period" => "last_30_days" })
+    assert_not_nil known[:sharpe], "precondition: a figure while every account's flows are known"
+    assert_nil known[:risk_adjusted_withheld_because]
+
+    valued = create_portfolio_account(family: @family, name: "Valued brokerage")
+    valued.update!(owner: @admin)
+    lay_balance account: valued, date: @day_one, opening: 500, closing: 500
+    lay_balance account: valued, date: @day_two, opening: 500, closing: 550, market_flow: 50
+
+    unknown = call(Assistant::Function::GetPortfolioPerformance, { "period" => "last_30_days" })
+    assert_nil unknown[:sharpe]
+    assert_nil unknown[:sortino]
+    assert_match(/valuation/i, unknown[:risk_adjusted_withheld_because].to_s)
+  end
+
   test "the performance description explains sharpe, sortino and risk_free_rate_set" do
     description = Assistant::Function::GetPortfolioPerformance.description
 

@@ -76,6 +76,7 @@ id:
       mwr_ambiguous_hint: "Dana yang disetor dan ditarik berubah arah lebih dari sekali, sehingga lebih dari satu tingkat imbal hasil dapat cocok dengan arus kas ini. Ini salah satunya."
       mwr_hint: "Tertimbang uang, selama periode ini. Mencerminkan kapan dana diinvestasikan, sehingga dana yang masuk di tengah periode dinyatakan atas seluruh periode — itulah sebabnya angka ini dapat berbeda dari angka periode kepemilikan pialang."
       rate_missing: "Nilai tukar tidak tersedia untuk sebagian periode ini, sehingga angka yang terdampak tidak ditampilkan alih-alih dikonversi dengan paritas."
+      risk_adjusted_flows_unknown: "Tidak ditampilkan selama ada akun tanpa catatan uang yang disetor atau ditarik. Imbal hasilnya mencakup uang tersebut, sehingga tidak mengukur imbal hasil terhadap risiko."
       risk_free_rate_link: "Tetapkan suku bunga bebas risiko"
       risk_free_rate_prompt: "Rasio Sharpe dan Sortino membandingkan imbal hasil Anda dengan yang bisa Anda peroleh tanpa risiko. Tetapkan suku bunga bebas risiko untuk melihatnya."
       risk_free_rate_prompt_member: "Rasio Sharpe dan Sortino membandingkan imbal hasil Anda dengan yang bisa Anda peroleh tanpa risiko. Rasio ini muncul setelah admin menetapkan suku bunga bebas risiko."

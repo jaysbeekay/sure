@@ -638,6 +638,28 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     assert_select "#portfolio-risk-free-rate-prompt", count: 0
   end
 
+  # With an account whose flows are unknown the ratios are withheld, and the
+  # cards say why rather than reading as an ordinary missing figure. Both
+  # sides from the same page.
+  test "the sharpe and sortino cards say why they are withheld when flows are unknown" do
+    @family.update!(risk_free_rate_percent: 4)
+    Portfolio::Performance.any_instance.stubs(:rate_missing?).returns(false)
+    Portfolio::Performance.any_instance.stubs(:suppressed_dates).returns([])
+    why = I18n.t("portfolios.performance.risk_adjusted_flows_unknown")
+    card_text = -> { css_select("#portfolio-performance .grid > div").select { |card| card.at_css("span").text.strip == I18n.t("portfolios.performance.sharpe") }.map(&:text).join }
+
+    Portfolio::Performance.any_instance.stubs(:flows_known?).returns(false)
+    get portfolio_path
+    assert_response :success
+    assert_includes card_text.call, why
+
+    Portfolio::Performance.any_instance.stubs(:flows_known?).returns(true)
+    get portfolio_path
+    assert_response :success
+    assert_includes card_text.call, I18n.t("portfolios.performance.sharpe_hint")
+    assert_not_includes card_text.call, why
+  end
+
   # Until the family sets a rate there is nothing to measure against: the two
   # cards are not shown, and a prompt says where to set one. Only an admin can
   # set it, so only an admin is linked to the setting.

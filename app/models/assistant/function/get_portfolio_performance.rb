@@ -25,6 +25,8 @@ class Assistant::Function::GetPortfolioPerformance < Assistant::Function
         annualised from a year of history and stated over the period below it.
         risk_free_rate_set is false when the family has set no risk-free rate;
         both are then null, and the user can set one in Preferences.
+        risk_adjusted_withheld_because says why both are null when a rate is
+        set but an account's flows are unknown.
 
         money_weighted_ambiguous is true when the deposits and withdrawals may fit
         more than one rate, so the money-weighted figures may be one of several
@@ -77,6 +79,7 @@ class Assistant::Function::GetPortfolioPerformance < Assistant::Function
       risk_free_rate: percent(performance.risk_free_rate),
       sharpe: performance.sharpe&.round(4)&.to_f,
       sortino: performance.sortino&.round(4)&.to_f,
+      risk_adjusted_withheld_because: risk_adjusted_withheld_because(performance),
       suppressed_days: Array(performance.suppressed_dates).size,
       return_scopes: return_scope_rows(period),
       drivers: drivers(performance.drivers)
@@ -112,6 +115,13 @@ class Assistant::Function::GetPortfolioPerformance < Assistant::Function
         "Valued by valuations, with no record of money paid in or out, so its time-weighted figure " \
           "is a value return and it has no money-weighted return; it withholds the portfolio's money-weighted figure."
       end
+    end
+
+    def risk_adjusted_withheld_because(performance)
+      return nil if performance.risk_free_rate.nil? || performance.flows_known?
+
+      "An account is valued by valuations, with no record of money paid in or out, so the daily " \
+        "returns include that money and do not measure return for risk."
     end
 
     def drivers(values)

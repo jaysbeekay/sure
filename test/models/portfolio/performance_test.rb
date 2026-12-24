@@ -126,6 +126,43 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
     assert_in_delta 1.95235, over.sortino.to_f, 0.0003
   end
 
+  # The series is calendar daily, so a one-year period has 365 observations
+  # even over twenty days of history: the 345 days before the account held
+  # anything are suppressed and count as zero returns, as volatility counts
+  # them (and the section's banner says so). The figure is annualised over
+  # that padded series, 0.8281 -- not twenty observations scaled by
+  # sqrt(365), 6.7884.
+  test "a year-long period over a short history annualises its padded calendar series" do
+    lay_risk_series
+
+    result = performance(start_date: risk_series_end - 364, end_date: risk_series_end, risk_free_rate: BigDecimal("0.04"))
+
+    assert_equal 365, result.daily_returns.returns.size
+    assert_equal 345, result.suppressed_dates.size
+    assert_in_delta 0.8281, result.sharpe.to_f, 0.0001
+    refute_in_delta 6.7884, result.sharpe.to_f, 0.01
+  end
+
+  # A valuation-tracked account's deposits move its value and chain as
+  # return, so the daily returns are a change in value, not a return on
+  # risk. Volatility of that series is still reported; a return-per-risk
+  # ratio over it is not.
+  test "sharpe and sortino are withheld when any account's flows are unknown" do
+    lay_risk_series
+    known = performance(end_date: risk_series_end, risk_free_rate: BigDecimal("0.04"))
+    assert known.flows_known?
+    assert_not_nil known.sharpe
+    assert_not_nil known.sortino
+
+    valued = build_valuation_tracked_account
+    unknown = performance(account_ids: [ @account.id, valued.id ], end_date: risk_series_end, risk_free_rate: BigDecimal("0.04"))
+
+    assert_not unknown.flows_known?
+    assert_not_nil unknown.volatility, "the series itself is still reported"
+    assert_nil unknown.sharpe
+    assert_nil unknown.sortino
+  end
+
   # A suppressed day stays in the series as a zero return, as volatility
   # counts it, so with a positive risk-free rate it is a downside day. Here
   # day one held nothing (suppressed), then 1,000 arrived and the twenty
@@ -192,21 +229,23 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
     assert_nil result.sortino
   end
 
-  # Each ratio is nil when its own deviation is zero, never 0 or Infinity.
-  # Every return equal leaves Sharpe nothing to divide by. Sortino divides by
-  # the returns below the rate, so it is nil when none falls short of it, and
-  # a flat series under a positive rate still has a figure: every day falls
-  # short by the same amount.
+  # Nil, never 0 or Infinity, when there is no variation to measure. Every
+  # return equal gives no Sharpe, and no Sortino either: a flat portfolio
+  # under a positive rate would otherwise print a large negative Sortino
+  # beside a missing Sharpe. Sortino is also nil when no return falls short
+  # of the rate.
   test "zero deviation gives nil sharpe and sortino" do
     day_three = @day_two + 1
+    trade_tracked!(@account)
     lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_000, start_non_cash: 1_000
     lay_balance account: @account, date: @day_two, opening: 1_000, closing: 1_000
     lay_balance account: @account, date: day_three, opening: 1_000, closing: 1_000
 
     flat = performance(end_date: day_three, risk_free_rate: BigDecimal("0.04"))
     assert_not_nil flat.volatility
+    assert flat.flows_known?, "precondition: nil for its deviation, not for unknown flows"
     assert_nil flat.sharpe
-    assert_in_delta(-Math.sqrt(2), flat.sortino.to_f, 0.000001, "mean -rf_d over sqrt(3 rf_d^2 / 2), times sqrt(3)")
+    assert_nil flat.sortino, "every day short of the rate by the same amount is no variation"
 
     flat_at_zero = performance(end_date: day_three, risk_free_rate: BigDecimal("0"))
     assert_nil flat_at_zero.sharpe
@@ -215,12 +254,17 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
     # Three days of +10% each: equal, but not zero, so a variance computed
     # from them leaves a rounding residue (about 3e-34) and a ratio near 1e16.
     steady = create_portfolio_account(family: @family)
+    trade_tracked!(steady)
     lay_balance account: steady, date: @day_one, opening: 1_000, closing: 1_100, market_flow: 100, start_non_cash: 1_000
     lay_balance account: steady, date: @day_two, opening: 1_100, closing: 1_210, market_flow: 110
     lay_balance account: steady, date: day_three, opening: 1_210, closing: 1_331, market_flow: 121
-    assert_nil performance(account_ids: [ steady.id ], end_date: day_three, risk_free_rate: BigDecimal("0.04")).sharpe
+    steady_result = performance(account_ids: [ steady.id ], end_date: day_three, risk_free_rate: BigDecimal("0.04"))
+    assert steady_result.flows_known?
+    assert_nil steady_result.sharpe
+    assert_nil steady_result.sortino
 
     other = create_portfolio_account(family: @family)
+    trade_tracked!(other)
     lay_balance account: other, date: @day_one, opening: 1_000, closing: 1_000, start_non_cash: 1_000
     lay_balance account: other, date: @day_two, opening: 1_000, closing: 1_100, market_flow: 100
     rising = performance(account_ids: [ other.id ], risk_free_rate: BigDecimal("0"))
@@ -1410,6 +1454,7 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
     # `cash_flow_on_first`, the first day opens empty and the opening value
     # arrives as a deposit at the start of it.
     def lay_risk_series(from: @day_one, cash_flow_on_first: nil)
+      trade_tracked!(@account)
       RISK_SERIES_CLOSES.each_cons(2).with_index do |(open, close), i|
         if i.zero? && cash_flow_on_first
           lay_balance account: @account, date: from, opening: 0, closing: close,
@@ -1423,5 +1468,13 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
 
     def risk_series_end
       @day_one + 19
+    end
+
+    # A trade long before every period these tests read, so the account's
+    # flows are known (ReturnScope#trade_tracked?) without a flow inside the
+    # series. Without one an account is valuation tracked, and Sharpe and
+    # Sortino are withheld for it.
+    def trade_tracked!(account)
+      buy_trade account: account, date: @day_one - 400, qty: 1, price: 1
     end
 end
