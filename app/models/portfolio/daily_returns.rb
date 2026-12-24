@@ -228,8 +228,8 @@ class Portfolio::DailyReturns
   # Each income entry the rows count, and each Reinvestment entry, one Hash per
   # entry: { entry_id:, account_id:, security_id:, date:, kind:, entryable_type:, amount: } in
   # the family currency. `kind` is "income" (amount signed as income: a
-  # reversal is negative) or "reinvestment" (the cash it spent, positive for a
-  # purchase). `security_id` is nil when the entry names none.
+  # reversal is negative) or "reinvestment" (the cash it spent; purchases
+  # only, so positive). `security_id` is nil when the entry names none.
   #
   # Reads the entries the rows do, so it shares their fragments rather than
   # copying them: the flow classifier, #entry_fx_joins, and the date,
@@ -1465,11 +1465,11 @@ class Portfolio::DailyReturns
           CASE WHEN flow_class = 'income' THEN 'income' ELSE 'reinvestment' END AS kind,
           CASE WHEN flow_class = 'income' THEN -amount ELSE amount END AS amount
         FROM classified
-        -- A Reinvestment Transaction only as cash going out. A split part
-        -- counts, a fee part included, since Entry#split! copies the label.
+        -- A Reinvestment, Trade or Transaction, only as cash going out. A
+        -- split part counts on its own sign, a fee part included, since
+        -- Entry#split! copies the label.
         WHERE flow_class = 'income'
-          OR (flow_class = 'internal' AND label = 'Reinvestment'
-            AND (entryable_type = 'Trade' OR amount > 0))
+          OR (flow_class = 'internal' AND label = 'Reinvestment' AND amount > 0)
         ORDER BY date, entry_id
       SQL
     end

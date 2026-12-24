@@ -221,6 +221,18 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
     assert_equal BigDecimal(60), row_for(income_by_security, @msft).reinvested
   end
 
+  # A Trade's amount is its entry's: positive for a purchase. A negative one
+  # (a sell kept on the label, or a provider row that keeps its sign) brought
+  # cash in and must not reduce what the real purchase reinvested.
+  test "a negative reinvestment trade beside a real one is ignored" do
+    income_trade account: @account, date: @mar, amount: 100, security: @msft
+    reinvestment_trade account: @account, date: @mar, security: @msft, qty: 5, price: 10
+    reinvestment_trade account: @account, date: @mar + 1, security: @msft, qty: -2, price: 10
+    lay_flat_balances cash_by_date: { @mar => 50, @mar + 1 => 20 }
+
+    assert_equal BigDecimal(50), row_for(income_by_security, @msft).reinvested
+  end
+
   # Entry#split! copies the label to every part, so a Reinvestment debit split
   # into the purchase and a fee leaves a "Reinvestment" fee. The parts count,
   # fee included: dropping them would drop the purchase with it, and the fee
@@ -232,6 +244,17 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
     lay_flat_balances cash_by_date: { @mar => 0 }
 
     assert_equal BigDecimal(100), row_for(income_by_security, @msft).reinvested
+  end
+
+  # Each part is read on its own sign, so a part that brought cash in is left
+  # out rather than netted against the other.
+  test "a split reinvestment debit with a negative part counts its outflow part" do
+    income_trade account: @account, date: @mar, amount: 200, security: @msft
+    debit = reinvestment_transaction account: @account, date: @mar, amount: 100, security: @msft
+    debit.split!([ { name: "Units", amount: 110 }, { name: "Rebate", amount: -10 } ])
+    lay_flat_balances cash_by_date: { @mar => 100 }
+
+    assert_equal BigDecimal(110), row_for(income_by_security, @msft).reinvested
   end
 
   # A plain purchase of the same security is not a reinvestment, whatever day
