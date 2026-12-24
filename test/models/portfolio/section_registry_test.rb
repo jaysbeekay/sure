@@ -42,7 +42,7 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
 
     assert_equal "portfolios/performance", section[:partial]
     assert_same perf, section[:locals][:performance]
-    assert_equal %i[twr annualized_twr mwr annualized_mwr volatility max_drawdown].sort,
+    assert_equal %i[twr annualized_twr mwr annualized_mwr volatility max_drawdown sharpe sortino].sort,
                  section[:locals][:returns].keys.sort
   end
 

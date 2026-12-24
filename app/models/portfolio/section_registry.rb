@@ -95,7 +95,9 @@ class Portfolio::SectionRegistry
           key: "performance",
           title: "portfolios.sections.performance",
           partial: "portfolios/performance",
-          locals: shared_locals.merge(performance: performance, returns: returns),
+          # Only an admin can set the risk-free rate, so only an admin's
+          # prompt links to the setting.
+          locals: shared_locals.merge(performance: performance, returns: returns, can_set_risk_free_rate: user&.admin? || false),
           visible: true,
           collapsible: true
         },
@@ -289,7 +291,9 @@ class Portfolio::SectionRegistry
         mwr: performance.money_weighted_return,
         annualized_mwr: performance.annualized_money_weighted_return,
         volatility: performance.volatility,
-        max_drawdown: performance.max_drawdown
+        max_drawdown: performance.max_drawdown,
+        sharpe: performance.sharpe,
+        sortino: performance.sortino
       }
     end
 
