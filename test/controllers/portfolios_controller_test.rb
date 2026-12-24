@@ -638,21 +638,31 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     assert_select "#portfolio-risk-free-rate-prompt", count: 0
   end
 
-  # Days with nothing held enter the series as zero returns, as they do for
-  # volatility, so a short history over a long period reads lower. Both
-  # ratio cards say so.
-  test "the sharpe and sortino hints say days with nothing held count as zero returns" do
-    @family.update!(risk_free_rate_percent: 4)
+  # Volatility counts a day with nothing held as a zero return and the two
+  # ratios leave it out, so both cards say so, and so does the banner that
+  # counts such days -- but only while the ratios are on the page.
+  test "the section says sharpe and sortino leave out days with nothing held" do
     Portfolio::Performance.any_instance.stubs(:rate_missing?).returns(false)
-    Portfolio::Performance.any_instance.stubs(:suppressed_dates).returns([])
+    Portfolio::Performance.any_instance.stubs(:suppressed_dates).returns([ Date.current ])
     Portfolio::Performance.any_instance.stubs(:valuation_tracked_in_scope?).returns(false)
+    Portfolio::Performance.any_instance.stubs(:sharpe).returns(nil)
+    Portfolio::Performance.any_instance.stubs(:sortino).returns(nil)
+    banner_note = I18n.t("portfolios.performance.suppressed_days_ratios")
+    @family.update!(risk_free_rate_percent: 4)
 
     get portfolio_path
-
     assert_response :success
+    assert_not_includes response.body, banner_note, "no ratio is shown"
+
+    Portfolio::Performance.any_instance.stubs(:sharpe).returns(BigDecimal("0.36"))
+    get portfolio_path
+    assert_includes response.body, banner_note
+
     hints = css_select("#portfolio-performance .grid > div").to_h { |card| [ card.at_css("span").text.strip, card.text ] }
     [ :sharpe, :sortino ].each do |key|
-      assert_includes hints.fetch(I18n.t("portfolios.performance.#{key}")), "Days with nothing held count as zero returns."
+      hint = hints.fetch(I18n.t("portfolios.performance.#{key}"))
+      assert_includes hint, "Days with nothing held are left out."
+      assert_not_includes hint, "zero return"
     end
   end
 

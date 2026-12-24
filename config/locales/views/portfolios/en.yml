@@ -205,12 +205,13 @@ en:
       risk_free_rate_prompt: Sharpe and Sortino ratios compare your return with what you could have earned without risk. Set a risk-free rate to see them.
       risk_free_rate_prompt_member: Sharpe and Sortino ratios compare your return with what you could have earned without risk. They appear once an admin sets a risk-free rate.
       sharpe: Sharpe ratio
-      sharpe_hint: Return above the risk-free rate per unit of volatility. Annualised from a year; over the period for shorter ones. Days with nothing held count as zero returns.
+      sharpe_hint: Return above the risk-free rate per unit of volatility. Days with nothing held are left out. Annualised from 365 days held; over the days held below that.
       sortino: Sortino ratio
-      sortino_hint: As Sharpe, but measured against falls below the risk-free rate only. Annualised from a year; over the period for shorter ones. Days with nothing held count as zero returns.
+      sortino_hint: As Sharpe, but measured against falls below the risk-free rate only. Days with nothing held are left out. Annualised from 365 days held; over the days held below that.
       suppressed_days:
         one: One day was counted as a zero return because it could not be measured.
         other: "%{count} days were counted as a zero return because they could not be measured."
+      suppressed_days_ratios: Sharpe and Sortino leave out any of these days on which nothing was held.
       twr: Time-weighted return
       twr_hint: What the investments did, with the effect of your contributions removed. Daily, net of fees, with each contribution counted from the start of its day.
       value_return: Value return

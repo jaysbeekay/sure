@@ -21,8 +21,10 @@ class Assistant::Function::GetPortfolioPerformance < Assistant::Function
 
         sharpe and sortino are risk-adjusted ratios, plain numbers rather than
         percentages: the return above the family's risk_free_rate per unit of
-        volatility (sortino counts only falls below that rate). They are
-        annualised from a year of history and stated over the period below it.
+        volatility (sortino counts only falls below that rate).
+        Days with nothing held are left out of both, though volatility counts
+        them as zero returns. They are annualised from 365 days held and
+        stated over the days held below that.
         risk_free_rate_set is false when the family has set no risk-free rate;
         both are then null, and the user can set one in Preferences.
         risk_adjusted_withheld_because says why both are null when a rate is

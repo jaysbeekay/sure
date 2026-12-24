@@ -194,12 +194,13 @@ de:
       risk_free_rate_prompt: Sharpe- und Sortino-Ratio vergleichen deine Rendite mit dem, was du ohne Risiko hättest verdienen können. Lege einen risikofreien Zinssatz fest, um sie zu sehen.
       risk_free_rate_prompt_member: Sharpe- und Sortino-Ratio vergleichen deine Rendite mit dem, was du ohne Risiko hättest verdienen können. Sie erscheinen, sobald ein Admin einen risikofreien Zinssatz festlegt.
       sharpe: Sharpe-Ratio
-      sharpe_hint: Rendite über dem risikofreien Zinssatz je Einheit Volatilität. Ab einem Jahr annualisiert, bei kürzeren Zeiträumen über den Zeitraum. Tage ohne Bestand zählen als Rendite null.
+      sharpe_hint: Rendite über dem risikofreien Zinssatz je Einheit Volatilität. Tage ohne Bestand werden ausgelassen. Ab 365 Tagen mit Bestand annualisiert, darunter über die Tage mit Bestand.
       sortino: Sortino-Ratio
-      sortino_hint: Wie Sharpe, aber nur an Rückgängen unter den risikofreien Zinssatz gemessen. Ab einem Jahr annualisiert, bei kürzeren Zeiträumen über den Zeitraum. Tage ohne Bestand zählen als Rendite null.
+      sortino_hint: Wie Sharpe, aber nur an Rückgängen unter den risikofreien Zinssatz gemessen. Tage ohne Bestand werden ausgelassen. Ab 365 Tagen mit Bestand annualisiert, darunter über die Tage mit Bestand.
       suppressed_days:
         one: Ein Tag wurde als Nullrendite gezählt, weil er nicht ermittelt werden konnte.
         other: "%{count} Tage wurden als Nullrendite gezählt, weil sie nicht ermittelt werden konnten."
+      suppressed_days_ratios: Sharpe- und Sortino-Ratio lassen davon die Tage ohne Bestand aus.
       twr: Zeitgewichtete Rendite
       twr_hint: Was die Anlagen erwirtschaftet haben, ohne den Effekt deiner Einzahlungen. Täglich, nach Gebühren, wobei jede Einzahlung ab dem Beginn ihres Tages zählt.
       value_return: Wertänderung

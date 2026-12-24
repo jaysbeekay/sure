@@ -18,7 +18,8 @@
       "Counted as a zero return" and not "left out": a suppressed day keeps its
       place in the series, so it is an omission for the chained TWR only.
       Volatility still counts it as an observation of zero and its flows still
-      enter the money-weighted series. %>
+      enter the money-weighted series. Sharpe and Sortino do leave out the days
+      with nothing held, so with those on the page a second line says so. %>
   <% if performance.rate_missing? || performance.suppressed_dates.any? %>
     <div class="px-4">
       <%= render DS::Alert.new(title: t("portfolios.performance.incomplete_title"), variant: :warning) do %>
@@ -28,6 +29,9 @@
           <% end %>
           <% if performance.suppressed_dates.any? %>
             <li><%= t("portfolios.performance.suppressed_days", count: performance.suppressed_dates.count) %></li>
+            <% if returns[:sharpe] %>
+              <li><%= t("portfolios.performance.suppressed_days_ratios") %></li>
+            <% end %>
           <% end %>
         </ul>
       <% end %>

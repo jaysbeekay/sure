@@ -209,6 +209,7 @@ class Assistant::Function::PortfolioToolsTest < ActiveSupport::TestCase
     assert_match(/sharpe/, description)
     assert_match(/sortino/, description)
     assert_match(/risk_free_rate_set/, description)
+    assert_match(/Days with nothing held are left out of both/, description)
   end
 
   # The page hedges a money-weighted figure whose flows may fit several rates;

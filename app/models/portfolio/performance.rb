@@ -114,10 +114,14 @@ class Portfolio::Performance
   end
 
   # Mean daily return in excess of the risk-free rate, over the sample
-  # standard deviation of those excess returns. Annualised by
-  # sqrt(TRADING_PERIODS_PER_YEAR) from MIN_DAYS_FOR_ANNUALISATION; below it,
-  # stated over the period by sqrt of the observation count. nil when no
-  # risk-free rate is set, when volatility is withheld, when an account in
+  # standard deviation of those excess returns, across the days something was
+  # held (Portfolio::DailyReturns::Row#held?). A day with nothing held is
+  # left out, unlike in #volatility: as a zero return it would be charged the
+  # risk-free rate with no capital to earn it, so idle time alone could turn a
+  # gain into a negative ratio. Annualised by sqrt(TRADING_PERIODS_PER_YEAR)
+  # from MIN_DAYS_FOR_ANNUALISATION held days; below it, stated over the days
+  # held by sqrt of their count. nil when no risk-free rate is set, when
+  # volatility is withheld, with fewer than two held days, when an account in
   # scope is valuation tracked (#valuation_tracked_in_scope?: the series is
   # then a change in value, deposits included, not a return on risk), or when
   # every return is the same.
@@ -126,7 +130,7 @@ class Portfolio::Performance
   end
 
   # As #sharpe, over the downside deviation instead: the excess returns below
-  # zero, squared and summed over every observation, divided by n - 1 as the
+  # zero, squared and summed over every held day, divided by n - 1 as the
   # sample deviation is. nil on #sharpe's terms, and when no return falls
   # below the rate.
   def sortino
@@ -335,7 +339,7 @@ class Portfolio::Performance
         mwr_ambiguous: money_weighted_result.present? && money_weighted_result.fetch(:ambiguous),
         volatility: withhold_time_weighted ? nil : annualized_volatility(returns),
         max_drawdown: withhold_time_weighted ? nil : drawdown(returns),
-        **risk_adjusted(withhold_time_weighted || valuation_tracked ? [] : returns),
+        **risk_adjusted(withhold_time_weighted || valuation_tracked ? [] : held_returns),
         index_series: withhold_time_weighted ? [] : rebased_index(returns),
         drivers: drivers.to_h,
         # The rule #money_weighted_supported? applies to each account.
@@ -515,8 +519,14 @@ class Portfolio::Performance
       BigDecimal((Math.sqrt(variance) * Math.sqrt(TRADING_PERIODS_PER_YEAR)).to_s)
     end
 
-    # Float throughout, as #annualized_volatility is. A suppressed day is in
-    # `returns` as a zero, so with a positive rate it is a day below it.
+    # The daily returns of the days something was held. A held day suppressed
+    # for an unvalued journal stays in as a zero, so with a positive rate it is
+    # a day below it.
+    def held_returns
+      daily_returns.rows.zip(daily_returns.returns).filter_map { |row, daily_return| daily_return if row.held? }
+    end
+
+    # Float throughout, as #annualized_volatility is.
     def risk_adjusted(returns)
       none = { sharpe: nil, sortino: nil }
       return none if risk_free_rate.nil? || returns.size < 2
@@ -525,7 +535,7 @@ class Portfolio::Performance
       excess = returns.map { |(_date, r)| r.to_f - daily_rate }
       n = excess.size
       mean = excess.sum / n
-      scale = Math.sqrt(period.days < MIN_DAYS_FOR_ANNUALISATION ? n : TRADING_PERIODS_PER_YEAR)
+      scale = Math.sqrt(n < MIN_DAYS_FOR_ANNUALISATION ? n : TRADING_PERIODS_PER_YEAR)
 
       # Every return equal is no variation to measure, for either ratio:
       # Sortino would otherwise print a large negative figure for a flat
