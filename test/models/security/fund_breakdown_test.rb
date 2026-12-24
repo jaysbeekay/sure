@@ -73,6 +73,18 @@ class Security::FundBreakdownTest < ActiveSupport::TestCase
     assert_nil @fund.fund_breakdown
   end
 
+  # A row with no weight says nothing about the split: it is not listed,
+  # not even as 0%.
+  test "a row with no weight beside weighted rows is left out" do
+    @fund.constituents.create!(ticker: "AAA", weight: 60)
+    @fund.constituents.create!(ticker: "NOWT", weight: nil)
+
+    breakdown = @fund.fund_breakdown
+
+    assert_equal [ "AAA" ], breakdown.rows.map(&:ticker)
+    assert_equal BigDecimal("0.4"), breakdown.unlisted
+  end
+
   test "a long list stops at the cap and carries the rest as one listed share" do
     limit = Security::FUND_BREAKDOWN_ROWS
     (limit + 2).times { |i| @fund.constituents.create!(ticker: "T#{i}", weight: 1) }
