@@ -67,6 +67,13 @@ es:
       mwr_ambiguous_hint: El dinero aportado y retirado cambia de sentido más de una vez, así que más de una tasa puede ajustarse a estos flujos. Esta es una de ellas.
       mwr_hint: Ponderada por dinero, sobre el periodo. Refleja cuándo se invirtió el dinero, así que el que llegó a mitad del periodo se expresa sobre el periodo completo; por eso puede diferir de la cifra por periodo de tenencia que da tu bróker.
       rate_missing: Faltaba un tipo de cambio en parte de este periodo, así que las cifras afectadas se omiten en lugar de convertirse a la par.
+      risk_free_rate_link: Establecer un tipo libre de riesgo
+      risk_free_rate_prompt: Los ratios de Sharpe y Sortino comparan tu rentabilidad con lo que podrías haber ganado sin riesgo. Establece un tipo libre de riesgo para verlos.
+      risk_free_rate_prompt_member: Los ratios de Sharpe y Sortino comparan tu rentabilidad con lo que podrías haber ganado sin riesgo. Aparecen cuando un administrador establece un tipo libre de riesgo.
+      sharpe: Ratio de Sharpe
+      sharpe_hint: Rentabilidad por encima del tipo libre de riesgo por unidad de volatilidad. Anualizado a partir de un año; sobre el periodo en los más cortos.
+      sortino: Ratio de Sortino
+      sortino_hint: Como Sharpe, pero medido solo frente a las caídas por debajo del tipo libre de riesgo. Anualizado a partir de un año; sobre el periodo en los más cortos.
       suppressed_days:
         one: Un día se contó como rentabilidad cero porque no se pudo medir.
         other: "%{count} días se contaron como rentabilidad cero porque no se pudieron medir."
