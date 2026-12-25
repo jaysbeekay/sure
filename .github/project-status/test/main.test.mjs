@@ -27,10 +27,14 @@ let github;
 // serves content the token cannot read: null content and an error at its path.
 // Each `unreadable` entry may set the error's `type` (FORBIDDEN by default).
 // `boardError` is an extra error served with every board page's data;
-// `boardNull` serves a null project node with no error.
-function fakeGitHub({ items, status = {}, options = OPTIONS, link = null, pulls = [], foreign = [], unreadable = [], pageSize = 2, afterBoardRead = () => {}, boardFailsAt = null, boardError = null, boardNull = false, boardFailure = "502" }) {
+// `boardShape` changes what a board page answers: `"noData"`, a 200 with no
+// data; `"nullNode"`, a null project node, both with no error; `"badRepo"`, an
+// item whose repository name is not text; `"stuckCursor"`, a next page whose
+// cursor is always the one just used.
+function fakeGitHub({ items, status = {}, options = OPTIONS, link = null, pulls = [], foreign = [], unreadable = [], pageSize = 2, afterBoardRead = () => {}, boardFailsAt = null, boardError = null, boardShape = null, boardFailure = "502" }) {
   const calls = [];
   const added = new Set();
+  let boardReads = 0;
   const ok = (data, headers = {}) => ({ ok: true, status: 200, json: async () => data, text: async () => JSON.stringify(data), headers: { get: (h) => headers[h] ?? null } });
   const numberOf = (itemId) => Object.keys(items).find((n) => `ITEM_${items[n].node_id}` === itemId);
   const card = (repo, number, name) => ({ content: { number: Number(number), repository: { nameWithOwner: repo } }, fieldValueByName: name ? { name } : null });
@@ -61,12 +65,20 @@ function fakeGitHub({ items, status = {}, options = OPTIONS, link = null, pulls 
           return { ok: false, status: 502, json: async () => ({}), text: async () => "Bad Gateway", headers: { get: () => null } };
         }
         if (end >= cards.length) afterBoardRead(status);
+        if (boardShape === "noData") return ok({});
+        if (boardShape === "nullNode") return ok({ data: { rateLimit: { cost: 1 }, node: null } });
+        if (boardShape === "badRepo") return ok({ data: { node: { items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ content: { number: 1, repository: { nameWithOwner: 5 } } }] } } } });
+        if (boardShape === "stuckCursor") {
+          boardReads += 1;
+          if (boardReads > 5) throw new TypeError("still paging");
+          return ok({ data: { node: { items: { pageInfo: { hasNextPage: true, endCursor: "0" }, nodes: [] } } } });
+        }
         const nodes = cards.slice(start, end);
         const errors = (boardError ? [boardError] : []).concat(nodes.flatMap((n, i) => (n.unreadable ? [{ type: n.unreadable, message: n.unreadable === "NOT_FOUND" ? "Could not resolve to a node" : "Resource not accessible by personal access token", path: ["node", "items", "nodes", i, "content"] }] : [])));
         return ok({
           data: {
             rateLimit: { cost: 1, remaining: 4999 },
-            node: boardNull ? null : { items: { pageInfo: { hasNextPage: end < cards.length, endCursor: String(end) }, nodes: nodes.map(({ unreadable: _, wholeNode, ...n }) => (wholeNode ? null : n)) } },
+            node: { items: { pageInfo: { hasNextPage: end < cards.length, endCursor: String(end) }, nodes: nodes.map(({ unreadable: _, wholeNode, ...n }) => (wholeNode ? null : n)) } },
           },
           ...(errors.length ? { errors } : {}),
         });
@@ -503,8 +515,19 @@ describe("main.mjs --sweep reads the board once", () => {
     }
   });
 
+  for (const [boardShape, reason] of [["noData", "the board came back empty"], ["nullNode", "the board came back empty"], ["stuckCursor", "the board gave the same page cursor twice"]]) {
+    test(`a board page with nothing to read on from (${boardShape}) also falls back`, async () => {
+      github = fakeGitHub({ pulls: [pull(793, { draft: true })], items: { 793: { node_id: "N_793" } }, status: { 793: "Triage" }, boardShape });
+      const { lines, exitCode } = await sweep();
+
+      assert.equal(exitCode, 1);
+      assert.deepEqual(github.status, { 793: "In progress" });
+      assert.ok(lines.join("\n").includes(`Board read failed, reading each card instead: GraphQL: ${reason}`), lines.join("\n"));
+    });
+  }
+
   test("a programming error in the board read is not taken for a failed read", async () => {
-    github = fakeGitHub({ pulls: [pull(792, { draft: true })], items: { 792: { node_id: "N_792" } }, status: { 792: "Triage" }, boardNull: true });
+    github = fakeGitHub({ pulls: [pull(792, { draft: true })], items: { 792: { node_id: "N_792" } }, status: { 792: "Triage" }, boardShape: "badRepo" });
     await assert.rejects(sweep(), TypeError);
     assert.equal(writes(), 0);
   });

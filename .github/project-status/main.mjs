@@ -140,13 +140,15 @@ async function setStatus(board, itemId, optionId) {
 // repositories' items, whose numbers mean something else here, and items the
 // token cannot read: GitHub returns those with null content and a FORBIDDEN or
 // NOT_FOUND error at that content's path, and they are skipped. Any other
-// error fails the read.
+// error fails the read, as does an answer with no board in it or a page cursor
+// that comes round again.
 async function boardStatuses(board) {
   const statuses = new Map();
   let cursor = null;
   let pages = 0;
   let cost = 0;
   const skipped = [];
+  const cursors = new Set();
   do {
     const { data: res } = await call(env.PROJECT_TOKEN, "POST", "/graphql", {
       query: `query($project: ID!, $cursor: String) {
@@ -174,6 +176,7 @@ async function boardStatuses(board) {
     if (fatal.length) throw new GitHubError(`GraphQL: ${fatal.map((e) => e.message).join("; ")}`);
     skipped.push(...errors.map((e) => e.message));
     const data = res.data;
+    if (!data?.node?.items) throw new GitHubError("GraphQL: the board came back empty");
     const { pageInfo, nodes } = data.node.items;
     for (const node of nodes) {
       if (node?.content?.repository?.nameWithOwner?.toLowerCase() !== repo.toLowerCase()) continue;
@@ -182,6 +185,8 @@ async function boardStatuses(board) {
     pages += 1;
     cost += data.rateLimit?.cost ?? 0;
     cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+    if (cursors.has(cursor)) throw new GitHubError("GraphQL: the board gave the same page cursor twice");
+    cursors.add(cursor);
   } while (cursor);
   const unread = skipped.length ? `; skipped ${skipped.length} unreadable item(s): ${[...new Set(skipped)].join("; ")}` : "";
   log(`Board read: ${statuses.size} cards from this repository in ${pages} page(s), ${cost} point(s)${unread}.`);

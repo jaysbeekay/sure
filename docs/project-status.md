@@ -50,7 +50,8 @@ GitHub (`node --test .github/project-status/test/*.test.mjs`).
 both paths see is written at most once. The sweep reads the board once, in pages of 100, and makes
 no further call for a card already at or past its status, or held; every other card is read
 afresh before it is written. If GitHub fails the board read, the sweep reads every card instead
-and the run fails, so the broken read shows.
+and the run fails, so the broken read shows. A card moved back by hand after that read stays where
+it was put until the next hourly sweep.
 
 ## Moving a card by hand (you, or a Claude session)
 
