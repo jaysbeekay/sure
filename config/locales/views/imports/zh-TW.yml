@@ -263,6 +263,7 @@ zh-TW:
       max_rows_exceeded: 您的匯入超過了 %{max} 列的上限。
       enqueue_failed: 無法將這次匯入排入佇列，未發布任何內容。請再試一次。
       already_claimed: 這次匯入已在處理中，請稍後再查看。
+      not_publishable: 這次匯入尚未準備好發布。請檢查其帳戶、資料列和對應設定，然後再試一次。
     revert:
       started: 正在背景還原匯入。
     cancel:

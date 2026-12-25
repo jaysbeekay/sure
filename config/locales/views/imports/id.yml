@@ -363,6 +363,7 @@ id:
       max_rows_exceeded: "Impor Anda melebihi batas maksimum %{max} baris."
       guest_new_categories_or_tags: "Tamu tidak dapat membuat kategori atau tag. Petakan ke yang sudah ada atau biarkan kosong."
       already_claimed: "Impor ini sudah sedang diproses. Periksa kembali sebentar lagi."
+      not_publishable: "Impor ini belum siap diterbitkan. Periksa akun, baris, dan pemetaannya, lalu coba lagi."
       enqueue_failed: "Impor tidak dapat dimasukkan ke antrean. Tidak ada yang diterbitkan — silakan coba lagi."
     revert:
       started: "Impor sedang dikembalikan di latar belakang."
