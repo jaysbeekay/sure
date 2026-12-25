@@ -193,6 +193,7 @@ class TransactionsController < ApplicationController
 
   def update
     rule_input = @entry.rule_input_snapshot
+    previous_label = @entry.transaction.investment_activity_label
 
     if @entry.update(permitted_entry_params)
       sync_needed = @entry.saved_changes_affect_balances?
@@ -211,6 +212,7 @@ class TransactionsController < ApplicationController
       @entry.lock_saved_attributes!
       @entry.mark_user_modified!
       @entry.transaction.lock_attr!(:tag_ids) if @entry.transaction.tags.any?
+      transaction.follow_activity_label!(previous_label) if transaction.investment_activity_label != previous_label
       @entry.sync_account_later if sync_needed
       @entry.apply_immediate_rules_later(changed_from: rule_input)
 

@@ -51,11 +51,6 @@ class Transaction < ApplicationRecord
     retrying_tagging_conflict { super(wanted) }
   end
 
-  # An import takes the kind and the Investment Contributions category from a
-  # Contribution label (Account::ProviderImportAdapter). Whoever changes the
-  # label, the row stops being a contribution, so both go with it.
-  before_save :drop_kind_from_contribution_label, if: :contribution_label_withdrawn?
-
   after_save :clear_merchant_unlinked_association, if: :merchant_id_previously_changed?
   after_save :supersede_automatic_category_claims, if: :saved_change_to_category_id?
 
@@ -126,6 +121,41 @@ class Transaction < ApplicationRecord
     enrichments.where(source: "bayes").drop_metadata_flag!("locked_by_bayes")
   end
 
+  # The kind an activity label gives a row, or nil when it gives none. Some
+  # providers (SnapTrade for Wealthsimple cash accounts) label every deposit on
+  # a bank account Contribution. There it is salary or another inflow, not
+  # money moving into an investment, so it keeps its own kind.
+  def self.kind_for_activity_label(label, account)
+    if INTERNAL_MOVEMENT_LABELS.include?(label)
+      "funds_movement"
+    elsif label == "Contribution" && (account.investment? || account.crypto?)
+      "investment_contribution"
+    end
+  end
+
+  # Gives the row the kind and category an import would take from its label,
+  # after a user or a rule changed that label from `previous_label`. Call it
+  # once the label is saved and its lock is set, so neither is locked as if the
+  # user had chosen them. Read again under the row lock: a kind or category the
+  # user set since this copy was loaded stays.
+  def follow_activity_label!(previous_label)
+    with_lock do
+      next unless kind_follows_activity_label?(previous_label)
+
+      was_contribution = investment_contribution?
+      self.kind = self.class.kind_for_activity_label(investment_activity_label, entry.account) || "standard"
+      if investment_contribution? && category_id.nil? && !locked?(:category_id)
+        self.category = entry.account.family.investment_contributions_category
+      end
+      save!
+
+      if was_contribution && !investment_contribution?
+        self.class.drop_automatic_contribution_categories!(self.class.where(id: id))
+        reload
+      end
+    end
+  end
+
   # Accessors for exchange_rate stored in extra jsonb field
   def exchange_rate
     extra&.dig("exchange_rate")
@@ -169,49 +199,23 @@ class Transaction < ApplicationRecord
 
   validate :exchange_rate_must_be_valid
 
-  # Whether an activity label stands against an import calling this row a
-  # contribution: another label, or none because the user cleared it.
-  def contribution_label_refused?
-    return locked?(:investment_activity_label) if investment_activity_label.blank?
-
-    investment_activity_label != CONTRIBUTION_LABEL
-  end
-
   private
 
-    # A user's own kind stays, and so does one saved with the new label. So
-    # does a transfer's, which its match decides, and a row relabelled Transfer,
-    # which may still be matched, until it is relabelled again.
-    def contribution_label_withdrawn?
-      persisted? && investment_contribution? && !kind_changed? && !locked?(:kind) &&
-        CONTRIBUTION_KIND_LABELS.include?(investment_activity_label_in_database) &&
-        CONTRIBUTION_KIND_LABELS.exclude?(investment_activity_label) &&
-        (entry.account.investment? || entry.account.crypto?) && !transfer_leg?
-    end
-
-    # Read from the database, since a match can be made after this copy was
-    # loaded. A split part has no transfer of its own, only its parent's.
-    def transfer_leg?
-      ids = [ id, entry.parent_entry&.entryable_id ].compact
-      Transfer.where(inflow_transaction_id: ids).or(Transfer.where(outflow_transaction_id: ids)).exists?
-    end
-
-    def drop_kind_from_contribution_label
-      self.kind = "standard"
+    # Only a kind the previous label gave, or the default. A transfer decides
+    # the kind of its legs, and of the parts of a split leg.
+    def kind_follows_activity_label?(previous_label)
+      account = entry.account
+      (account.investment? || account.crypto?) && !locked?(:kind) &&
+        [ "standard", self.class.kind_for_activity_label(previous_label, account) ].include?(kind) &&
+        [ self, entry.parent_entry&.entryable ].compact.none?(&:transfer)
     end
 
     # Checked and cleared in the database under the row lock rather than from
     # this record's copy, which may predate a category a categorizer or the
     # user set since it was loaded.
     def drop_stale_contribution_category
-      row = self.class.where(id: id)
-      dropped = if UNCATEGORIZED_EXCLUDED_KINDS.include?(kind)
-        self.class.drop_stale_contribution_categories!(row)
-      elsif saved_change_to_kind == %w[investment_contribution standard] &&
-          CONTRIBUTION_KIND_LABELS.include?(saved_change_to_investment_activity_label&.first)
-        self.class.drop_automatic_contribution_categories!(row)
-      end
-      return if dropped.to_i.zero?
+      return unless UNCATEGORIZED_EXCLUDED_KINDS.include?(kind)
+      return if self.class.drop_stale_contribution_categories!(self.class.where(id: id)).zero?
 
       # Mirror the cleared row, so a later save or lock_attr! on this copy
       # does not write the category or its lock back.
@@ -272,11 +276,6 @@ class Transaction < ApplicationRecord
     "Buy", "Sell", "Sweep In", "Sweep Out", "Dividend", "Reinvestment",
     "Interest", "Fee", "Transfer", "Contribution", "Withdrawal", "Exchange", "Other"
   ].freeze
-
-  CONTRIBUTION_LABEL = "Contribution".freeze
-
-  # The labels a row can keep the investment_contribution kind of its import with.
-  CONTRIBUTION_KIND_LABELS = [ CONTRIBUTION_LABEL, "Transfer" ].freeze
 
   # Internal movement labels that should be excluded from budget (auto cash management)
   INTERNAL_MOVEMENT_LABELS = [ "Transfer", "Sweep In", "Sweep Out", "Exchange" ].freeze

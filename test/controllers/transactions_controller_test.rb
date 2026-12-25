@@ -497,6 +497,14 @@ class TransactionsControllerTest < ActionDispatch::IntegrationTest
     assert_equal [ 500, 500 ], before.zip(figures.call).map { |was, now| was - now }
     assert_equal [ "Other", "standard", nil ],
                  entry.reload.transaction.then { |t| [ t.investment_activity_label, t.kind, t.category ] }
+
+    # Picked by mistake: choosing Contribution again puts everything back.
+    patch transaction_url(entry), params: { entry: { entryable_attributes: { id: entry.entryable_id, investment_activity_label: "Contribution" } } }
+
+    assert_equal before, figures.call
+    transaction = entry.reload.transaction
+    assert_equal @user.family.investment_contributions_category, transaction.category
+    assert_equal [ true, false, false ], %i[investment_activity_label kind category_id].map { |attr| transaction.locked?(attr) }
   end
 
   # The form passes its own change action on the currency select; the money

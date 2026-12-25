@@ -263,29 +263,22 @@ class Account::ProviderImportAdapter
       # round-ups (via relationships.transferAccount) and passes funds_movement, but a
       # repayment imported onto a linked Loan/CreditCard account must stay
       # loan_payment/cc_payment (a budgeted expense) rather than being reclassified, so
-      # the account-type branches below win over the provider hint. A row that
-      # carries another label than Contribution is not one, whatever the provider
-      # still calls it: a rule or the user relabelled it.
-      auto_kind = nil
-      auto_category = nil
-      if Transaction::INTERNAL_MOVEMENT_LABELS.include?(detected_label)
-        auto_kind = "funds_movement"
-      elsif detected_label == Transaction::CONTRIBUTION_LABEL && (account.investment? || account.crypto?) &&
-          !entry.transaction.contribution_label_refused?
-        # Some providers (SnapTrade for Wealthsimple cash accounts) label every
-        # deposit on a bank account CONTRIBUTION. There it is salary or another
-        # inflow, not money moving into an investment, so it keeps its own kind.
-        auto_kind = "investment_contribution"
-        auto_category = account.family.investment_contributions_category
-      elsif account.accountable_type == "Loan" && entry.amount.negative?
-        auto_kind = "loan_payment"
-      end
-      auto_kind ||= kind.presence
+      # the account-type branches below win over the provider hint.
+      #
+      # A label a rule or the user put on the row, or cleared, overrules the
+      # provider's label and hint: Transaction#follow_activity_label! already
+      # gave the row its kind, and nothing here takes it back.
+      own_label = entry.transaction.investment_activity_label
+      relabelled = detected_label.present? &&
+        (own_label.present? ? own_label != detected_label : entry.transaction.locked?(:investment_activity_label))
+      auto_kind = Transaction.kind_for_activity_label(detected_label, account) unless relabelled
+      auto_category = account.family.investment_contributions_category if auto_kind == "investment_contribution"
+      auto_kind ||= "loan_payment" if account.accountable_type == "Loan" && entry.amount.negative?
+      auto_kind ||= kind.presence unless relabelled
 
       # Set investment activity label, kind, and category if detected
       if entry.entryable.is_a?(Transaction)
-        if detected_label.present? && entry.transaction.investment_activity_label.blank? &&
-            entry.transaction.enrichable?(:investment_activity_label)
+        if detected_label.present? && own_label.blank? && !relabelled
           entry.transaction.assign_attributes(investment_activity_label: detected_label)
         end
 

@@ -29,12 +29,15 @@ class Rule::ActionExecutor::SetInvestmentActivityLabel < Rule::ActionExecutor
     end
 
     count_modified_resources(scope) do |txn|
-      txn.enrich_attribute(
+      previous_label = txn.investment_activity_label
+      modified = txn.enrich_attribute(
         :investment_activity_label,
         value,
         source: "rule",
         ignore_locks: ignore_attribute_locks
       )
+      txn.follow_activity_label!(previous_label) if modified
+      modified
     end
   end
 end
