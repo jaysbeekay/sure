@@ -201,24 +201,66 @@ class ContributionLimit::UsageTest < ActiveSupport::TestCase
     deposit @tfsa_a, 0
 
     assert_equal 600, usage.contributed
-    assert_equal [ unvalued.id ], usage.possibly_unvalued_entry_ids
+    assert_equal [ unvalued.id ], usage.possibly_uncounted_entry_ids
+  end
+
+  # The two rows differ only in their label. With a value signed like its
+  # quantity, the classifier reads a Contribution as a purchase.
+  test "shares arriving with a value count when labelled Transfer and are named when labelled Contribution" do
+    arrival = move_shares(@tfsa_a, qty: 10, amount: 1_500)
+    assert_equal 1_500, usage.contributed
+    assert_empty usage.possibly_uncounted_entry_ids
+
+    arrival.entryable.update!(investment_activity_label: "Contribution")
+    assert_equal 0, usage.contributed
+    assert_equal [ arrival.id ], usage.possibly_uncounted_entry_ids
+  end
+
+  test "an ordinary purchase and shares leaving are not named as uncounted" do
+    trade @tfsa_a, qty: 10, price: 150
+    move_shares(@tfsa_a, qty: -4, amount: -600).entryable.update!(investment_activity_label: "Contribution")
+    move_shares(@tfsa_a, qty: 4, amount: -600).entryable.update!(investment_activity_label: "Contribution")
+
+    assert_equal 600, usage.contributed
+    assert_empty usage.possibly_uncounted_entry_ids
+  end
+
+  # The sign decides the direction, not the label, so the figure reads high.
+  test "a withdrawal sent back counts as money in" do
+    record @tfsa_a, 300, label: "Withdrawal"
+    assert_equal 0, usage.contributed
+
+    record @tfsa_a, -300, label: "Withdrawal"
+    assert_equal 300, usage.contributed
+  end
+
+  # The kind records it as a deposit whatever the label says, as on the
+  # portfolio page, so the figure reads high.
+  test "a provider deposit still counts after its label is changed to Other" do
+    entry = deposit(@tfsa_a, 400)
+    entry.entryable.update!(kind: "investment_contribution")
+
+    assert_no_difference -> { usage.contributed } do
+      entry.entryable.update!(investment_activity_label: "Other")
+    end
+    assert_equal 400, usage.contributed
   end
 
   # A Questrade journal swaps one listing of a fund for another. Its two sides
   # share no reference, so it looks like shares arriving and others leaving.
-  test "a journal between two listings in one account is named as possibly unvalued" do
+  test "a journal between two listings in one account is named as possibly uncounted" do
     move_shares @tfsa_a, qty: -10, amount: 0
     arrival = move_shares(@tfsa_a, qty: 10, amount: 0, security: securities(:msft))
 
     assert_equal 0, usage.contributed
-    assert_equal [ arrival.id ], usage.possibly_unvalued_entry_ids
+    assert_equal [ arrival.id ], usage.possibly_uncounted_entry_ids
   end
 
   test "shares moved with no value between two accounts on the limit are not unvalued deposits" do
     move_shares @tfsa_a, qty: -10, amount: 0
     move_shares @tfsa_b, qty: 10, amount: 0
 
-    assert_empty usage.possibly_unvalued_entry_ids
+    assert_empty usage.possibly_uncounted_entry_ids
   end
 
   # Its cash is in another account, so a sale's proceeds leave the limit and the
@@ -243,7 +285,7 @@ class ContributionLimit::UsageTest < ActiveSupport::TestCase
     assert_equal 7_000, usage.remaining
     assert_equal 0, usage.used_ratio
     assert_empty usage.missing_currencies
-    assert_empty usage.possibly_unvalued_entry_ids
+    assert_empty usage.possibly_uncounted_entry_ids
   end
 
   test "near the limit from exactly 90 percent and over it only past 100 percent" do

@@ -36,15 +36,22 @@ class InvestmentStatement::Totals
   # target currency is stored. A query of its own, so readers of #call do not
   # pay for it.
   def unconverted_contribution_currencies
-    contribution_values("entries.currency", "fx.rate IS NULL")
+    distinct_values("entries.currency", "flow.flow_class = 'external_inflow' AND fx.rate IS NULL")
   end
 
-  # Entries that brought shares in with an amount of zero, which #call counts
-  # as contributions of nothing. Only possibly unvalued: a journal between two
-  # securities in one account is booked this way too, with nothing to link its
-  # two sides.
-  def possibly_unvalued_contribution_entry_ids
-    contribution_values("entries.id::text", "entries.amount = 0")
+  # Entries that may be contributions #call does not count, of two kinds:
+  #
+  # - Shares that arrived with an amount of zero. A journal between two
+  #   securities in one account is booked this way too, with nothing to link
+  #   its two sides.
+  # - A trade labelled Contribution whose amount is signed like its quantity,
+  #   which the classifier reads as a purchase. It is one when the cash of a
+  #   deposit already counted paid for it, and nothing on the row says so.
+  def possibly_uncounted_contribution_entry_ids
+    distinct_values("entries.id::text", <<~SQL.squish)
+      (flow.flow_class = 'external_inflow' AND entries.amount = 0)
+      OR (trades.investment_activity_label = 'Contribution' AND trades.qty > 0 AND entries.amount > 0)
+    SQL
   end
 
   private
@@ -60,10 +67,10 @@ class InvestmentStatement::Totals
       }
     end
 
-    # The distinct values of `column` among the contributions `condition` holds for.
-    def contribution_values(column, condition)
+    # The distinct values of `column` among the rows `condition` holds for.
+    def distinct_values(column, condition)
       ActiveRecord::Base.connection.select_value(query_sql(<<~SQL)).to_s.split(",")
-        STRING_AGG(DISTINCT #{column}, ',') FILTER (WHERE flow.flow_class = 'external_inflow' AND #{condition})
+        STRING_AGG(DISTINCT #{column}, ',') FILTER (WHERE #{condition})
       SQL
     end
 

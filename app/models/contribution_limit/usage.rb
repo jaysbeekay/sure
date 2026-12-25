@@ -52,12 +52,12 @@ class ContributionLimit::Usage
     @missing_currencies ||= totals.unconverted_contribution_currencies
   end
 
-  # Entries that moved shares in with no amount recorded. They add nothing to
-  # #contributed, so it may be too low. Only possibly: a journal between two
-  # listings of one fund in the same account brought nothing in, but nothing
-  # links its two sides.
-  def possibly_unvalued_entry_ids
-    @possibly_unvalued_entry_ids ||= totals.possibly_unvalued_contribution_entry_ids
+  # Entries that may be deposits but add nothing to #contributed, so it may be
+  # too low: shares that arrived with no amount recorded, and trades labelled
+  # Contribution that are booked like a purchase. Totals says why each can also
+  # be no deposit at all.
+  def possibly_uncounted_entry_ids
+    @possibly_uncounted_entry_ids ||= totals.possibly_uncounted_contribution_entry_ids
   end
 
   private
