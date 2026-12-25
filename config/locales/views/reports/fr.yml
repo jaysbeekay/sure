@@ -96,6 +96,7 @@ fr:
     investment_performance:
       accounts: Comptes d'investissement
       and_more: "+%{count} de plus"
+      chosen_lot: Lot choisi
       contributions: Contributions de la période
       gains_by_tax_treatment: Gains par traitement fiscal
       holding: Holding

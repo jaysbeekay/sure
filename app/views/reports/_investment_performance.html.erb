@@ -133,8 +133,13 @@
                   <span class="text-secondary"><%= t("reports.investment_performance.unrealized_gains") %></span>
                   <span class="text-primary whitespace-nowrap privacy-sensitive"><%= format_money(data[:unrealized_gain]) %></span>
                 </div>
-                <div class="flex justify-between">
-                  <span class="text-secondary"><%= t("reports.investment_performance.realized_gains") %></span>
+                <div class="flex justify-between gap-2">
+                  <div class="text-secondary">
+                    <%= t("reports.investment_performance.realized_gains") %>
+                    <% if data[:realized_gain_methods].any? %>
+                      <p class="text-xs" data-testid="realized-total-method"><%= realized_gain_methods_label(data[:realized_gain_methods]) %></p>
+                    <% end %>
+                  </div>
                   <span class="text-primary whitespace-nowrap privacy-sensitive"><%= format_money(data[:realized_gain]) %></span>
                 </div>
               </div>
@@ -188,8 +193,13 @@
                         <% gain = trade.realized_gain_loss %>
                         <%# Converted in the controller, at the trade's own date: gain.value is carried in the currency the position is held in, and labelling it family currency here was reporting a EUR figure as USD. %>
                         <% amount = data[:realized_gain_by_trade][trade.id] %>
-                        <div class="flex justify-between pl-2" data-testid="realized-gain-line">
-                          <span class="text-primary"><%= trade.security.ticker %></span>
+                        <div class="flex justify-between gap-2 pl-2" data-testid="realized-gain-line">
+                          <div>
+                            <span class="text-primary"><%= trade.security.ticker %></span>
+                            <% if amount %>
+                              <span class="text-secondary" data-testid="realized-gain-method"><%= realized_gain_methods_label(trade.realized_gain_methods) %></span>
+                            <% end %>
+                          </div>
                           <span class="whitespace-nowrap <%= amount ? "" : "text-secondary" %>" style="<%= amount ? "color: #{gain.color}" : "" %>">
                             <%= amount ? format_money(amount) : t("reports.investment_performance.no_data") %>
                           </span>

@@ -224,6 +224,7 @@ zh-CN:
       gains_by_tax_treatment: 按税务处理分类的收益
       unrealized_gains: 未实现收益
       realized_gains: 已实现收益
+      chosen_lot: 所选批次
       total_gains: 总收益
       taxable_realized_note: 这些收益可能需要纳税
       no_data: "-"

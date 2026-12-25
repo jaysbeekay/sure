@@ -315,6 +315,139 @@ class ReportsControllerTest < ActionDispatch::IntegrationTest
     assert_equal 1, queries.count { |sql| sql.include?(%("holding_lot_disposals")) }, "one preload, not one per sale"
   end
 
+  # A realised gain depends on how its cost was measured, so the figure names
+  # the method, average (the default) included.
+  test "each realised gain and its total name the account's cost basis method" do
+    exclude_fixture_investment_accounts
+
+    %w[average fifo hifo lifo].each do |method|
+      account, security = account_with_lots(method: method)
+      sell_from(account, security, -10)
+
+      get reports_path
+      assert_response :ok
+
+      assert_equal [ method_name(method) ], sale_methods(security), method
+      assert_equal [ method_name(method) ], total_methods, method
+      account.update!(exclude_from_reports: true)
+    end
+  end
+
+  # One total can add up accounts that measure cost differently. It names each
+  # method rather than claiming one.
+  test "a realised total over accounts with different methods names each of them" do
+    exclude_fixture_investment_accounts
+    average, average_security = account_with_lots(method: "average")
+    fifo, fifo_security = account_with_lots(method: "fifo")
+    sell_from(fifo, fifo_security, -10)
+    sell_from(average, average_security, -10)
+
+    get reports_path
+    assert_response :ok
+
+    assert_equal [ method_name("average") ], sale_methods(average_security)
+    assert_equal [ method_name("fifo") ], sale_methods(fifo_security)
+    assert_equal [ "#{method_name("average")} · #{method_name("fifo")}" ], total_methods
+  end
+
+  # A sale can name its own lot. What came from that lot was not measured by
+  # the account's method; what the lot could not cover was.
+  test "a sale that names its lot says so, and names the method only for the rest" do
+    exclude_fixture_investment_accounts
+    account, security, newest = account_with_lots(method: "fifo")
+    sell_from(account, security, -30, lot: newest)
+
+    get reports_path
+    assert_equal [ "Chosen lot" ], sale_methods(security)
+    assert_equal [ "Chosen lot" ], total_methods
+
+    sell_from(account, security, -30, lot: newest)
+
+    get reports_path
+    assert_equal [ "Chosen lot", "Chosen lot · #{method_name("fifo")}" ], sale_methods(security).sort
+    assert_equal [ "Chosen lot · #{method_name("fifo")}" ], total_methods
+  end
+
+  # With no figure there is nothing a method measured, on the line or in the
+  # total, and a method only such a sale used is not in the total's list.
+  test "a sale with no known gain names no method" do
+    exclude_fixture_investment_accounts
+    account, security = account_with_lots(method: "fifo")
+    sell_from(account, security, -110)
+
+    get reports_path
+    assert_response :ok
+    line = css_select("[data-testid='realized-gain-line']").map { |node| node.text.squish }
+    assert_equal [ "#{security.ticker} #{I18n.t("reports.investment_performance.no_data")}" ], line
+    assert_empty total_methods
+
+    average, average_security = account_with_lots(method: "average")
+    sell_from(average, average_security, -10)
+
+    get reports_path
+    assert_equal [ method_name("average") ], total_methods
+  end
+
+  # A gain that cannot be converted is left out of the total, so its method is
+  # not one the total was measured by.
+  test "a gain left out for want of a rate names no method" do
+    exclude_fixture_investment_accounts
+    ExchangeRate.stubs(:provider).returns(nil)
+    ExchangeRate.where(from_currency: "JPY", to_currency: "USD").delete_all
+    account, security = account_with_lots(method: "average", currency: "JPY")
+    sell_from(account, security, -10)
+
+    get reports_path
+    assert_response :ok
+
+    assert_select "[data-testid='realized-gain-line']", text: /#{security.ticker}/
+    assert_empty sale_methods(security)
+    assert_empty total_methods
+  end
+
+  # Reading a figure is not choosing a method, so the name does not wait for
+  # preview features.
+  test "the method is named with preview features off" do
+    exclude_fixture_investment_accounts
+    @user.update!(preferences: (@user.preferences || {}).except("preview_features_enabled"))
+    assert_not @user.reload.preview_features_enabled?
+    account, security = account_with_lots(method: "hifo")
+    sell_from(account, security, -10)
+
+    get reports_path
+
+    assert_equal [ method_name("hifo") ], sale_methods(security)
+  end
+
+  # Each sale is of its own security: four sales of one would repeat the same
+  # query, which the query cache answers and the capture leaves out.
+  test "naming the methods adds no query per sale" do
+    exclude_fixture_investment_accounts
+    # The page's own check for changed accounts runs a varying number of times.
+    page_queries = -> { capture_sql_queries { get reports_path }.grep_v(/max\("accounts"\."updated_at"\)/) }
+
+    %w[average fifo].each do |method|
+      account, first, newest = account_with_lots(method: method)
+      lots = { first => newest }
+      3.times do
+        security = Security.create!(ticker: "MTH#{SecureRandom.hex(3).upcase}", name: "Method Listed")
+        lots[security] = create_trade(security, account: account, qty: 40, date: newest.date, price: 20)
+      end
+      sell = ->(security) { sell_from(account, security, -1, lot: (lots[security] if method == "fifo")) }
+
+      sell.call(first)
+      one = page_queries.call
+      assert_equal 1, lots.keys.sum { |security| sale_methods(security).size }, method
+
+      lots.keys.without(first).each(&sell)
+      four = page_queries.call
+      assert_equal 4, lots.keys.sum { |security| sale_methods(security).size }, method
+
+      assert_equal one.size, four.size, "#{method}: #{(four - one).join("\n")}"
+      account.update!(exclude_from_reports: true)
+    end
+  end
+
   test "index renders successfully" do
     get reports_path
     assert_response :ok
@@ -2750,6 +2883,37 @@ class ReportsControllerTest < ActionDispatch::IntegrationTest
       )
       account.disable! if close
       [ account, security ]
+    end
+
+    # An open account holding 60 bought at 12, then 40 at 20. Returns the
+    # account, the security and the newest lot's entry.
+    def account_with_lots(method:, currency: "USD")
+      account = @family.accounts.create!(name: "Brokerage #{method}", balance: 10_000, currency: currency,
+                                         cost_basis_method: method, accountable: Investment.new)
+      security = Security.create!(ticker: "MTH#{SecureRandom.hex(3).upcase}", name: "Method Listed")
+      date = Date.current.beginning_of_month
+      create_trade(security, account: account, qty: 60, date: date - 20, price: 12, currency: currency)
+      newest = create_trade(security, account: account, qty: 40, date: date - 10, price: 20, currency: currency)
+      [ account, security, newest ]
+    end
+
+    def sell_from(account, security, qty, lot: nil)
+      sale = create_trade(security, account: account, qty: qty, date: Date.current.beginning_of_month, price: 25, currency: account.currency)
+      sale.trade.update!(lot_source_entry: lot) if lot
+      Holding::Materializer.new(account.reload, strategy: :forward).materialize_holdings
+    end
+
+    def method_name(method)
+      I18n.t("accounts.form.cost_basis_methods.#{method}")
+    end
+
+    def sale_methods(security)
+      css_select("[data-testid='realized-gain-line']").select { |line| line.text.include?(security.ticker) }
+        .flat_map { |line| css_select(line, "[data-testid='realized-gain-method']").map { |node| node.text.squish } }
+    end
+
+    def total_methods
+      css_select("[data-testid='realized-total-method']").map { |node| node.text.squish }
     end
 
     # n EUR-priced disposals in a USD account, each on its own date with its

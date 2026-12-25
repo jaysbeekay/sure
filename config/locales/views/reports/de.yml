@@ -186,6 +186,7 @@ de:
       gains_by_tax_treatment: Gewinne nach Steuerbehandlung
       unrealized_gains: Nicht realisierte Gewinne
       realized_gains: Realisierte Gewinne
+      chosen_lot: Gewählte Tranche
       total_gains: Gesamtgewinne
       taxable_realized_note: Diese Gewinne können steuerpflichtig sein
       no_data: "-"

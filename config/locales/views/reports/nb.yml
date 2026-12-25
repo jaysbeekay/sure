@@ -188,6 +188,7 @@ nb:
       gains_by_tax_treatment: Gevinster etter skattebehandling
       unrealized_gains: Urealiserte gevinster
       realized_gains: Realiserte gevinster
+      chosen_lot: Valgt parti
       total_gains: Totale gevinster
       taxable_realized_note: Disse gevinstene kan være skattepliktige
       no_data: '-'

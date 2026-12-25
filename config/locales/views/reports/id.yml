@@ -216,6 +216,7 @@ id:
       gains_by_tax_treatment: Keuntungan berdasarkan Perlakuan Pajak
       unrealized_gains: Keuntungan Belum Direalisasi
       realized_gains: Keuntungan Terealisasi
+      chosen_lot: Lot pilihan
       total_gains: Total Keuntungan
       taxable_realized_note: Keuntungan ini mungkin dikenakan pajak
       no_data: "-"
