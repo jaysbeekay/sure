@@ -119,12 +119,12 @@ class Trade < ApplicationRecord
   # before it (an earlier date, or the same date and entered no later: a
   # purchase stamped with the sale's own created_at replays first, see
   # Holding::PortfolioCache#trades), leaving out a lot sales dated before it had already
-  # emptied. Only a sale in an account that sells by fifo has any, since under
+  # emptied. Only a sale in an account that sells by lots has any, since under
   # average a sale relieves every lot pro rata. The choice the sale already
   # holds is always among them, so an edit keeps it, and is replayed only
   # while it names a lot that is still open; a new choice must be open by then.
   def lot_choices
-    return Entry.none unless disposal? && entry&.account&.cost_basis_fifo?
+    return Entry.none unless disposal? && entry&.account&.cost_basis_by_lots?
 
     acquisitions = entry.account.entries
       .where(entryable_type: "Trade", entryable_id: Trade.where(security_id: security_id).where("qty > 0").select(:id))
@@ -203,7 +203,7 @@ class Trade < ApplicationRecord
   # Set by callers that list many sales: what this sale took from each lot, as
   # HoldingLotDisposal.readable_by_sale gives it, or nil where there is no
   # readable record: the basis then comes from the holding snapshot, or under
-  # fifo is unknown. Clears the memo, so a sale measured before the preload
+  # a lot method is unknown. Clears the memo, so a sale measured before the preload
   # does not keep its old figure.
   def preloaded_lot_disposals=(value)
     @preloaded_lot_disposals = value
@@ -310,7 +310,7 @@ class Trade < ApplicationRecord
   end
 
   # What #realized_gain_loss reads, for a whole set of sales: each sale's
-  # basis snapshot, the lots each fifo sale consumed, and the proceeds-to-basis
+  # basis snapshot, the lots each lot-method sale consumed, and the proceeds-to-basis
   # rates. The count of queries is fixed only for sales priced from a lot
   # record or a snapshot that stores its cost basis; a sale whose snapshot
   # stores none replays its trades on its own (Holding#avg_cost_before), a few
@@ -507,10 +507,10 @@ class Trade < ApplicationRecord
       # difference is booked as a gain the user never made.
       return nil if internal_movement?
 
-      # Under fifo the snapshot is the open lots' mean after the sale, not the
-      # cost of the lots it consumed, so without a record covering the sale the
-      # gain is unknown rather than priced off the snapshot.
-      cost_basis = disposed_lots_cost || (snapshot_cost unless entry.account.cost_basis_fifo?)
+      # Under a lot method the snapshot is the open lots' mean after the sale,
+      # not the cost of the lots it consumed, so without a record covering the
+      # sale the gain is unknown rather than priced off the snapshot.
+      cost_basis = disposed_lots_cost || (snapshot_cost unless entry.account.cost_basis_by_lots?)
 
       return nil unless cost_basis.is_a?(Money)
 
