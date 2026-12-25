@@ -7,13 +7,13 @@
 # deposit. A withdrawal gives no room back, since that rule differs by account
 # type.
 #
-# A Trade Republic account settles its trades on a separate cash account, which
-# is read with it, as on the portfolio page: money counts when it reaches that
-# cash account, not again on each buy.
+# On an account whose cash is kept elsewhere (a Trade Republic portfolio,
+# Sharesight with its own settlement account), each buy brings its money in and
+# counts, so buying again with a sale's proceeds counts twice. For a cap that is
+# the safe way to be wrong.
 #
-# It reads every account on the limit, and those cash accounts, whoever is
-# asking, so a caller showing it to a user finds the limit through
-# ContributionLimit.visible_to.
+# It reads every account on the limit whoever is asking, so a caller showing
+# it to a user finds the limit through ContributionLimit.visible_to.
 class ContributionLimit::Usage
   NEAR_LIMIT_RATIO = "0.9".to_d
 
@@ -53,9 +53,11 @@ class ContributionLimit::Usage
   end
 
   # Entries that moved shares in with no amount recorded. They add nothing to
-  # #contributed, so more of the limit is used than it says.
-  def unvalued_entry_ids
-    @unvalued_entry_ids ||= totals.unvalued_contribution_entry_ids
+  # #contributed, so it may be too low. Only possibly: a journal between two
+  # listings of one fund in the same account brought nothing in, but nothing
+  # links its two sides.
+  def possibly_unvalued_entry_ids
+    @possibly_unvalued_entry_ids ||= totals.possibly_unvalued_contribution_entry_ids
   end
 
   private
@@ -67,19 +69,10 @@ class ContributionLimit::Usage
     def totals
       @totals ||= InvestmentStatement::Totals.new(
         limit.family,
-        account_ids: limit.family.accounts.historical.where(id: with_settlement_accounts(limit.accounts.historical.ids)).ids,
-        scope_account_ids: with_settlement_accounts(limit.account_ids),
-        settlement_account_ids: settlement_account_ids(limit.account_ids),
+        account_ids: limit.accounts.historical.ids,
+        scope_account_ids: limit.account_ids,
         date_range: limit.tax_year_range(as_of),
         currency: limit.currency
       )
-    end
-
-    def with_settlement_accounts(account_ids)
-      account_ids + settlement_account_ids(account_ids)
-    end
-
-    def settlement_account_ids(account_ids)
-      TradeRepublicAccount.settlement_account_ids_for(account_ids).pluck(:account_id)
     end
 end

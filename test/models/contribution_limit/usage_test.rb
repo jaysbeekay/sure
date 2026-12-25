@@ -201,38 +201,39 @@ class ContributionLimit::UsageTest < ActiveSupport::TestCase
     deposit @tfsa_a, 0
 
     assert_equal 600, usage.contributed
-    assert_equal [ unvalued.id ], usage.unvalued_entry_ids
+    assert_equal [ unvalued.id ], usage.possibly_unvalued_entry_ids
+  end
+
+  # A Questrade journal swaps one listing of a fund for another. Its two sides
+  # share no reference, so it looks like shares arriving and others leaving.
+  test "a journal between two listings in one account is named as possibly unvalued" do
+    move_shares @tfsa_a, qty: -10, amount: 0
+    arrival = move_shares(@tfsa_a, qty: 10, amount: 0, security: securities(:msft))
+
+    assert_equal 0, usage.contributed
+    assert_equal [ arrival.id ], usage.possibly_unvalued_entry_ids
   end
 
   test "shares moved with no value between two accounts on the limit are not unvalued deposits" do
     move_shares @tfsa_a, qty: -10, amount: 0
     move_shares @tfsa_b, qty: 10, amount: 0
 
-    assert_empty usage.unvalued_entry_ids
+    assert_empty usage.possibly_unvalued_entry_ids
   end
 
-  test "a broker's own cash account is read with the account whose trades it settles" do
+  # Its cash is in another account, so a sale's proceeds leave the limit and the
+  # next buy brings them back. The figure reads high rather than low.
+  test "every buy on a Trade Republic portfolio account counts" do
     portfolio, cash = connect_trade_republic
-    bank = @family.accounts.create!(name: "Bank", balance: 0, currency: "EUR", accountable: Depository.new)
     @limit.update!(currency: "EUR", accounts: [ portfolio ])
 
-    # Bought, sold and bought again with the same money, before any deposit.
-    assert_equal 3, Transfer.confirmed.count, "precondition: each settlement is linked"
-    assert_equal 0, usage.contributed
+    # 800 bought, sold and bought again.
+    assert_equal 1_600, usage.contributed
 
-    transfer from: bank, to: cash, amount: 2_000
-    assert_equal 2_000, usage.contributed
-
-    # A card payment sent back to the cash account.
-    record(cash, -70, currency: "EUR").entryable.update!(kind: "cc_payment")
-    assert_equal 2_000, usage.contributed
-
-    cash.update!(status: "pending_deletion")
-    assert_equal 0, usage.contributed
-
-    cash.update!(status: "active")
-    portfolio.update!(status: "pending_deletion")
-    assert_equal 0, usage.contributed
+    bank = @family.accounts.create!(name: "Bank", balance: 0, currency: "EUR", accountable: Depository.new)
+    assert_no_difference -> { usage.contributed } do
+      transfer from: bank, to: cash, amount: 2_000
+    end
   end
 
   test "a limit with no accounts has nothing contributed" do
@@ -242,7 +243,7 @@ class ContributionLimit::UsageTest < ActiveSupport::TestCase
     assert_equal 7_000, usage.remaining
     assert_equal 0, usage.used_ratio
     assert_empty usage.missing_currencies
-    assert_empty usage.unvalued_entry_ids
+    assert_empty usage.possibly_unvalued_entry_ids
   end
 
   test "near the limit from exactly 90 percent and over it only past 100 percent" do
@@ -301,10 +302,10 @@ class ContributionLimit::UsageTest < ActiveSupport::TestCase
     end
 
     # One side of a move of shares: in when qty is positive.
-    def move_shares(account, qty:, amount: -qty * 150, date: @as_of)
+    def move_shares(account, qty:, amount: -qty * 150, date: @as_of, security: securities(:aapl))
       account.entries.create!(
         name: "Share transfer", date: date, amount: amount, currency: "CAD",
-        entryable: Trade.new(security: securities(:aapl), qty: qty, price: 150, currency: "CAD", investment_activity_label: "Transfer")
+        entryable: Trade.new(security: security, qty: qty, price: 150, currency: "CAD", investment_activity_label: "Transfer")
       )
     end
 

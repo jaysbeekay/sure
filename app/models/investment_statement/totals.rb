@@ -39,9 +39,11 @@ class InvestmentStatement::Totals
     contribution_values("entries.currency", "fx.rate IS NULL")
   end
 
-  # Entries that brought shares in with an amount of zero, as a broker books a
-  # move in kind. #call counts them as contributions of nothing.
-  def unvalued_contribution_entry_ids
+  # Entries that brought shares in with an amount of zero, which #call counts
+  # as contributions of nothing. Only possibly unvalued: a journal between two
+  # securities in one account is booked this way too, with nothing to link its
+  # two sides.
+  def possibly_unvalued_contribution_entry_ids
     contribution_values("entries.id::text", "entries.amount = 0")
   end
 
