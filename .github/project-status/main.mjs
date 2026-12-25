@@ -24,23 +24,43 @@ function log(line) {
   summary.push(line);
 }
 
+// A failed request, or GitHub answering with an error: what the sweep's board
+// read may fall back from. Anything else is a fault in this script.
+class GitHubError extends Error {}
+
 // Only ever api.github.com: the tokens must not go anywhere else, whatever
 // URL a paging header or a future caller supplies.
+// A request, its body included, is given up after REQUEST_TIMEOUT_MS, so a
+// hung connection fails like any other instead of holding the job.
+const REQUEST_TIMEOUT_MS = 30_000;
+
 async function call(token, method, path, body) {
   const url = path.startsWith("http") ? path : `${API}${path}`;
   if (!url.startsWith(`${API}/`)) throw new Error(`Refusing to send a token to ${url}`);
-  const res = await fetch(url, {
-    method,
-    headers: {
-      authorization: `Bearer ${token}`,
-      accept: "application/vnd.github+json",
-      "x-github-api-version": "2022-11-28",
-      ...(body ? { "content-type": "application/json" } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (!res.ok) throw new Error(`${method} ${path} -> ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  return { data: await res.json(), link: res.headers.get("link") };
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(new Error(`timed out after ${REQUEST_TIMEOUT_MS / 1000}s`)), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28",
+        ...(body ? { "content-type": "application/json" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: abort.signal,
+    });
+    if (!res.ok) throw new GitHubError(`${method} ${path} -> ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    return { data: await res.json(), link: res.headers.get("link") };
+  } catch (error) {
+    // The connection failing, the body breaking off or not being JSON, or the
+    // timeout: all GitHub's side, so the board read can fall back from them.
+    if (error instanceof GitHubError) throw error;
+    throw new GitHubError(`${method} ${path}: ${error.message}`);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const read = async (path) => (await call(env.GITHUB_TOKEN, "GET", path)).data;
@@ -58,7 +78,7 @@ async function readAll(path) {
 
 async function gql(query, variables) {
   const { data } = await call(env.PROJECT_TOKEN, "POST", "/graphql", { query, variables });
-  if (data.errors?.length) throw new Error(`GraphQL: ${data.errors.map((e) => e.message).join("; ")}`);
+  if (data.errors?.length) throw new GitHubError(`GraphQL: ${data.errors.map((e) => e.message).join("; ")}`);
   return data.data;
 }
 
@@ -115,6 +135,64 @@ async function setStatus(board, itemId, optionId) {
   );
 }
 
+// The board's Status for each of this repository's issues and PRs on it, by
+// number (null for a card with no status). The board can hold other
+// repositories' items, whose numbers mean something else here, and items the
+// token cannot read: GitHub returns those with null content and a FORBIDDEN or
+// NOT_FOUND error at that content's path, and they are skipped. Any other
+// error fails the read, as does an answer with no board in it or a page cursor
+// that comes round again.
+async function boardStatuses(board) {
+  const statuses = new Map();
+  let cursor = null;
+  let pages = 0;
+  let cost = 0;
+  const skipped = [];
+  const cursors = new Set();
+  do {
+    const { data: res } = await call(env.PROJECT_TOKEN, "POST", "/graphql", {
+      query: `query($project: ID!, $cursor: String) {
+        rateLimit { cost }
+        node(id: $project) {
+          ... on ProjectV2 {
+            items(first: 100, after: $cursor) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                content {
+                  ... on Issue { number repository { nameWithOwner } }
+                  ... on PullRequest { number repository { nameWithOwner } }
+                }
+                fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+              }
+            }
+          }
+        }
+      }`,
+      variables: { project: board.id, cursor },
+    });
+    const unreadable = (e) => ["FORBIDDEN", "NOT_FOUND"].includes(e.type) && e.path?.[0] === "node" && e.path[1] === "items" && e.path[2] === "nodes" && e.path[4] === "content";
+    const errors = res.errors ?? [];
+    const fatal = errors.filter((e) => !unreadable(e));
+    if (fatal.length) throw new GitHubError(`GraphQL: ${fatal.map((e) => e.message).join("; ")}`);
+    skipped.push(...errors.map((e) => e.message));
+    const data = res.data;
+    if (!data?.node?.items) throw new GitHubError("GraphQL: the board came back empty");
+    const { pageInfo, nodes } = data.node.items;
+    for (const node of nodes) {
+      if (node?.content?.repository?.nameWithOwner?.toLowerCase() !== repo.toLowerCase()) continue;
+      statuses.set(node.content.number, node.fieldValueByName?.name ?? null);
+    }
+    pages += 1;
+    cost += data.rateLimit?.cost ?? 0;
+    cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+    if (cursors.has(cursor)) throw new GitHubError("GraphQL: the board gave the same page cursor twice");
+    cursors.add(cursor);
+  } while (cursor);
+  const unread = skipped.length ? `; skipped ${skipped.length} unreadable item(s): ${[...new Set(skipped)].join("; ")}` : "";
+  log(`Board read: ${statuses.size} cards from this repository in ${pages} page(s), ${cost} point(s)${unread}.`);
+  return statuses;
+}
+
 // Every open PR, read as if it had just been edited. It reaches the PRs no
 // pull_request run moves: pre-flights (their up/* heads lack this workflow),
 // PRs with a merge conflict (GitHub runs no pull_request workflow for them)
@@ -154,19 +232,41 @@ async function main() {
     ctx.comments = await readAll(`/repos/${repo}/issues/${event.issue.number}/comments`);
   }
 
-  const moves = process.argv.includes("--sweep") ? await sweepMoves(ctx) : decide(eventName, event, ctx);
+  const sweep = process.argv.includes("--sweep");
+  const moves = sweep ? await sweepMoves(ctx) : decide(eventName, event, ctx);
   if (!moves.length) {
     log("Nothing to move for this event.");
     return;
   }
 
   const board = await loadBoard();
+  // The sweep skips a card the board read shows needs no move. It never
+  // writes from this snapshot: a card it shows out of place, or not on the
+  // board, gets the same checks and fresh status read as an event's move.
+  // If GitHub fails the board read, every move takes that per-card path
+  // instead, and the run still fails so the broken read shows.
+  let snapshot = new Map();
   let failed = false;
+  if (sweep) {
+    try {
+      snapshot = await boardStatuses(board);
+    } catch (error) {
+      if (!(error instanceof GitHubError)) throw error;
+      failed = true;
+      log(`Board read failed, reading each card instead: ${error.message}`);
+    }
+  }
+  let inPlace = 0;
   for (const { number, status, force = false } of moves) {
     try {
       const option = board.field.options.find((o) => o.name.toLowerCase() === status.toLowerCase());
       if (!option) {
         throw new Error(`"${board.title}" has no Status option "${status}". Its options: ${board.field.options.map((o) => o.name).join(", ")}. Expected: ${STATUSES.join(", ")}.`);
+      }
+
+      if (snapshot.has(number) && !shouldMove(snapshot.get(number), option.name, { force })) {
+        inPlace += 1;
+        continue;
       }
 
       const item = await read(`/repos/${repo}/issues/${number}`);
@@ -193,6 +293,7 @@ async function main() {
       log(`#${number}: failed, ${error.message}`);
     }
   }
+  if (inPlace) log(`${inPlace} already at or past their status, or held, on the board read; not read again.`);
   if (failed) process.exitCode = 1;
 }
 

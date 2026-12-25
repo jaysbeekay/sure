@@ -47,7 +47,11 @@ GitHub (`node --test .github/project-status/test/*.test.mjs`).
 
 `pull_request_target` is not used: GitHub blocks it by default in public repositories from
 2026-12-02. The sweep makes the same decisions as a PR event, and moves are forward-only, so a PR
-both paths see is written at most once.
+both paths see is written at most once. The sweep reads the board once, in pages of 100, and makes
+no further call for a card already at or past its status, or held; every other card is read
+afresh before it is written. If GitHub fails the board read, the sweep reads every card instead
+and the run fails, so the broken read shows. A card moved back by hand after that read stays where
+it was put until the next hourly sweep.
 
 ## Moving a card by hand (you, or a Claude session)
 
