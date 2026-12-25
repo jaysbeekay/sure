@@ -5,8 +5,8 @@ class InvestmentStatement::Totals
   # settlement_account_ids are the accounts among account_ids that a broker
   # settles trades on but that the user may also run as a current account
   # (InvestmentStatement#totals_account_ids); see #recorded_flow_sql.
-  def initialize(family, account_ids:, date_range:, settlement_account_ids: [])
-    @family = family
+  def initialize(family, account_ids:, date_range:, currency: family.currency, settlement_account_ids: [])
+    @currency = currency
     @account_ids = account_ids
     @settlement_account_ids = Array(settlement_account_ids) & Array(account_ids)
     @date_range = date_range
@@ -28,6 +28,15 @@ class InvestmentStatement::Totals
     }
   end
 
+  # Currencies of the contributions #call leaves out because no rate into the
+  # target currency is stored. A query of its own, so readers of #call do not
+  # pay for it.
+  def unconverted_contribution_currencies
+    ActiveRecord::Base.connection.select_value(query_sql(<<~SQL)).to_s.split(",")
+      STRING_AGG(DISTINCT entries.currency, ',') FILTER (WHERE flow.flow_class = 'external_inflow' AND fx.rate IS NULL)
+    SQL
+  end
+
   private
     def empty_result
       {
@@ -45,8 +54,8 @@ class InvestmentStatement::Totals
     # fragments spliced in afterwards: #sql_case is already sanitized, and
     # running it through sanitize_sql_array again would read any `:word` in
     # a label literal as a bind (see Portfolio::FlowClassifier#scope_ids_sql).
-    def query_sql
-      aggregation_sql
+    def query_sql(columns = totals_columns_sql)
+      aggregation_sql(columns)
         .sub("__FLOW_JOINS__") { flow_classifier.sql_joins }
         .gsub("__FLOW_CLASS__") { "(#{flow_classifier.sql_case})" }
         .gsub("__RECORDED_FLOW__") { recorded_flow_sql }
@@ -173,16 +182,21 @@ class InvestmentStatement::Totals
       values.map { |value| ActiveRecord::Base.connection.quote(value) }.join(", ")
     end
 
-    def aggregation_sql
+    def totals_columns_sql
+      <<~SQL
+        COALESCE(SUM(CASE WHEN flow.flow_class = 'external_inflow' THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as contributions,
+        COALESCE(SUM(CASE WHEN flow.flow_class = 'external_outflow' THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as withdrawals,
+        COALESCE(SUM(CASE WHEN trades.qty > 0 AND NOT #{income_label_sql} THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as buys,
+        COALESCE(SUM(CASE WHEN trades.qty < 0 AND NOT #{income_label_sql} THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as sells,
+        COALESCE(-SUM(CASE WHEN #{label_sql} = 'Dividend' THEN entries.amount * fx.rate ELSE 0 END), 0) as dividends,
+        COALESCE(-SUM(CASE WHEN #{label_sql} = 'Interest' THEN entries.amount * fx.rate ELSE 0 END), 0) as interest,
+        COUNT(trades.id) as trades_count
+      SQL
+    end
+
+    def aggregation_sql(columns)
       ActiveRecord::Base.sanitize_sql_array([ <<~SQL, sql_params ])
-        SELECT
-          COALESCE(SUM(CASE WHEN flow.flow_class = 'external_inflow' THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as contributions,
-          COALESCE(SUM(CASE WHEN flow.flow_class = 'external_outflow' THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as withdrawals,
-          COALESCE(SUM(CASE WHEN trades.qty > 0 AND NOT #{income_label_sql} THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as buys,
-          COALESCE(SUM(CASE WHEN trades.qty < 0 AND NOT #{income_label_sql} THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as sells,
-          COALESCE(-SUM(CASE WHEN #{label_sql} = 'Dividend' THEN entries.amount * fx.rate ELSE 0 END), 0) as dividends,
-          COALESCE(-SUM(CASE WHEN #{label_sql} = 'Interest' THEN entries.amount * fx.rate ELSE 0 END), 0) as interest,
-          COUNT(trades.id) as trades_count
+        SELECT #{columns}
         FROM entries
         __FLOW_JOINS__
         CROSS JOIN LATERAL (
@@ -214,7 +228,7 @@ class InvestmentStatement::Totals
 
     def sql_params
       {
-        target_currency: @family.currency,
+        target_currency: @currency,
         account_ids: @account_ids,
         start_date: @date_range.begin,
         end_date: @date_range.end
