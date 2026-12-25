@@ -11,6 +11,10 @@ en:
         theme_system: System
         bottom_bar_title: Bottom bar
         bottom_bar_subtitle: Choose which pages the bottom bar shows on smaller screens. Hidden pages aren't in any menu on those screens until you show them again here. Home always stays, and the sidebar on larger screens keeps every page.
+        zen_mode_title: Zen mode
+        zen_mode_subtitle: Hide short-term movement
+        zen_mode_toggle_title: Hide daily changes
+        zen_mode_toggle_description: Leave out day change and sparklines on the portfolio page and in the account sidebar. Balances and period returns stay visible.
         modals_title: Modals
         modals_subtitle: Customize modal behavior
         disable_modal_click_outside_title: Keep modals open on outside click
