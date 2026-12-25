@@ -1192,6 +1192,119 @@ class HoldingLotDisposalTest < ActiveSupport::TestCase
     end
   end
 
+  # 10 shares from before the history, 10 bought at $20, 10 sold. Fifo and hifo
+  # leave the ten bought, at $20; lifo leaves the ten from before, whose cost
+  # nothing knows, and average has no priced share left either.
+  test "switching to a method that leaves only the opening lot clears the cost, as a fresh calculation does" do
+    travel_to TODAY do
+      [ %w[fifo lifo], %w[hifo lifo], %w[fifo average], %w[hifo average] ].each do |from, to|
+        opening_position(method: from, sold: 10)
+        materialize(:reverse)
+        assert_equal [ 20, "calculated" ], stored_cost_on(d(9)), from
+
+        @account.update!(cost_basis_method: to)
+        materialize(:reverse)
+        switched = stored_costs
+
+        opening_position(method: to, sold: 10)
+        materialize(:reverse)
+        assert_equal stored_costs, switched, "#{from} to #{to}"
+        assert_equal [ nil, nil ], stored_cost_on(d(9)), to
+      end
+    end
+  end
+
+  test "a sale edited to leave only the opening lot clears the cost without a switch" do
+    travel_to TODAY do
+      %w[lifo average].each do |method|
+        sale = opening_position(method: method, sold: 5)
+        materialize(:reverse)
+        assert_equal [ 20, "calculated" ], stored_cost_on(d(9)), method
+
+        sale.entryable.update!(qty: -10)
+        @account.holdings.find_by!(security: @security, date: d(10)).update!(qty: 10, amount: 300)
+        materialize(:reverse)
+
+        assert_equal [ nil, nil ], stored_cost_on(d(9)), method
+      end
+    end
+  end
+
+  test "an opening lot beside a bought one leaves the bought lot's cost standing" do
+    travel_to TODAY do
+      %w[average fifo hifo lifo].each do |method|
+        opening_position(method: method, sold: 5)
+        2.times { materialize(:reverse) }
+
+        assert_equal [ 20, "calculated" ], stored_cost_on(d(9)), method
+      end
+    end
+  end
+
+  test "a position sold out has no cost, and is not marked as one of unknown cost" do
+    travel_to TODAY do
+      %w[average lifo].each do |method|
+        opening_position(method: method, sold: 20)
+        rows = Holding::Materializer.new(@account.reload, strategy: :reverse).materialize_holdings
+          .select { |row| row.security_id == @security.id && row.date >= d(6) }
+
+        assert_equal [ [ 0, nil, false ] ], rows.map { |row| [ row.qty, row.cost_basis, row.cost_basis_unknown ] }.uniq, method
+      end
+    end
+  end
+
+  # The old figure is never shown after the switch: the cost is unknown for one
+  # sync, then the figure an earlier provider snapshot gave stands in for it.
+  test "a provider's earlier cost replaces the cleared one at the next sync" do
+    travel_to TODAY do
+      opening_position(method: "fifo", sold: 10, provider_day: 8, provider_cost: 18)
+      materialize(:reverse)
+      assert_equal [ 20, "calculated" ], stored_cost_on(d(9))
+
+      @account.update!(cost_basis_method: "lifo")
+      seen = Array.new(2) { materialize(:reverse) && stored_cost_on(d(9)) }
+
+      assert_equal [ [ nil, nil ], [ 18, "provider" ] ], seen
+    end
+  end
+
+  # --- A method changed under a running sync ----------------------------------
+
+  test "a run that started on the old method leaves no disposals after a switch" do
+    travel_to TODAY do
+      sale = worked_example(method: "fifo")
+      running = Holding::Materializer.new(Account.find(@account.id), strategy: :forward)
+      account_id = @account.id
+      # Saved after the run has calculated, before it stores what it found.
+      running.define_singleton_method(:persist_lots) do
+        Account.find(account_id).update!(cost_basis_method: "hifo")
+        super()
+      end
+      running.materialize_holdings
+
+      assert_empty HoldingLotDisposal.where(account: @account)
+      assert_nil gain(sale), "unknown, not fifo's 1,400"
+
+      materialize(:forward)
+      assert_equal 800, gain(sale)
+    end
+  end
+
+  test "a run keeps its disposals when only another field was saved under it" do
+    travel_to TODAY do
+      sale = worked_example(method: "fifo")
+      running = Holding::Materializer.new(Account.find(@account.id), strategy: :forward)
+      account_id = @account.id
+      running.define_singleton_method(:persist_lots) do
+        Account.find(account_id).update!(name: "Renamed")
+        super()
+      end
+      running.materialize_holdings
+
+      assert_equal 1400, gain(sale)
+    end
+  end
+
   test "switching average to hifo and back restates the sale's gain" do
     travel_to TODAY do
       setup_account(method: "average")
@@ -1358,6 +1471,36 @@ class HoldingLotDisposalTest < ActiveSupport::TestCase
       qty = 16 + pre_history
       @account.holdings.create!(security: @security, date: d(10), qty: qty, price: 30, amount: qty * 30, currency: "USD",
         account_provider: @account_provider)
+    end
+
+    # A linked account with 10 units from before its history, 10 bought at $20
+    # and `sold` sold at $25. Returns the sale.
+    def opening_position(method:, sold:, provider_day: 10, provider_cost: nil)
+      setup_account(method: method)
+      link_account
+      @security = priced_security("OPN#{SecureRandom.hex(3)}", 30)
+      trade(@security, 10, 20, 4)
+      sale = trade(@security, -sold, 25, 6)
+      @account.holdings.create!(security: @security, date: d(provider_day), qty: 20 - sold, price: 30, amount: 30 * (20 - sold),
+        currency: "USD", account_provider: @account_provider, cost_basis: provider_cost, cost_basis_source: ("provider" if provider_cost))
+      sale
+    end
+
+    # 100 at $10, 50 at $30, then 120 sold at $25: 1,400 under fifo, 800 under hifo.
+    def worked_example(method:)
+      setup_account(method: method)
+      @security = priced_security("RUN#{SecureRandom.hex(3)}", 30)
+      trade(@security, 100, 10, 2)
+      trade(@security, 50, 30, 3)
+      trade(@security, -120, 25, 5)
+    end
+
+    def stored_costs
+      @account.holdings.where(security: @security).order(:date).pluck(:date, :cost_basis, :cost_basis_source)
+    end
+
+    def stored_cost_on(date)
+      stored_costs.assoc(date).drop(1)
     end
 
     def materialize(strategy)
