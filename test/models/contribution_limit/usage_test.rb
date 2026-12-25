@@ -137,6 +137,12 @@ class ContributionLimit::UsageTest < ActiveSupport::TestCase
     assert_equal %w[KRW SEK], usage.missing_currencies
   end
 
+  test "names currencies in order whatever order the database returns" do
+    ActiveRecord::Base.connection.stubs(:select_value).returns("SEK,KRW")
+
+    assert_equal %w[KRW SEK], usage.missing_currencies
+  end
+
   test "does not name a currency that no deposit of the tax year used" do
     record @tfsa_a, 50, label: "Withdrawal", currency: "SEK"
     record @tfsa_a, -50, label: "Dividend", currency: "KRW"
@@ -216,9 +222,16 @@ class ContributionLimit::UsageTest < ActiveSupport::TestCase
     assert_equal [ arrival.id ], usage.possibly_uncounted_entry_ids
   end
 
-  test "an ordinary purchase and shares leaving are not named as uncounted" do
-    trade @tfsa_a, qty: 10, price: 150
+  # Its shares left the account, so it cannot be a deposit of shares.
+  test "a sale labelled Contribution is neither counted nor named" do
     move_shares(@tfsa_a, qty: -4, amount: -600).entryable.update!(investment_activity_label: "Contribution")
+
+    assert_equal 0, usage.contributed
+    assert_empty usage.possibly_uncounted_entry_ids
+  end
+
+  test "an ordinary purchase, and a Contribution trade that counts, are not named as uncounted" do
+    trade @tfsa_a, qty: 10, price: 150
     move_shares(@tfsa_a, qty: 4, amount: -600).entryable.update!(investment_activity_label: "Contribution")
 
     assert_equal 600, usage.contributed
@@ -236,12 +249,15 @@ class ContributionLimit::UsageTest < ActiveSupport::TestCase
 
   # The kind records it as a deposit whatever the label says, as on the
   # portfolio page, so the figure reads high.
-  test "a provider deposit still counts after its label is changed to Other" do
+  test "a provider deposit still counts after its label is changed to Other or cleared" do
     entry = deposit(@tfsa_a, 400)
     entry.entryable.update!(kind: "investment_contribution")
 
     assert_no_difference -> { usage.contributed } do
       entry.entryable.update!(investment_activity_label: "Other")
+    end
+    assert_no_difference -> { usage.contributed } do
+      entry.entryable.update!(investment_activity_label: nil)
     end
     assert_equal 400, usage.contributed
   end

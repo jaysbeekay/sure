@@ -44,9 +44,11 @@ class InvestmentStatement::Totals
   # - Shares that arrived with an amount of zero. A journal between two
   #   securities in one account is booked this way too, with nothing to link
   #   its two sides.
-  # - A trade labelled Contribution whose amount is signed like its quantity,
-  #   which the classifier reads as a purchase. It is one when the cash of a
-  #   deposit already counted paid for it, and nothing on the row says so.
+  # - A trade labelled Contribution with a positive quantity and a positive
+  #   amount, which the classifier reads as a purchase. It is one when the cash
+  #   of a deposit already counted paid for it, and nothing on the row says so.
+  #   With both negative it reads as a sale, and is not listed: its shares left
+  #   the account, so it is no deposit of shares.
   def possibly_uncounted_contribution_entry_ids
     distinct_values("entries.id::text", <<~SQL.squish)
       (flow.flow_class = 'external_inflow' AND entries.amount = 0)
@@ -67,9 +69,10 @@ class InvestmentStatement::Totals
       }
     end
 
-    # The distinct values of `column` among the rows `condition` holds for.
+    # The distinct values of `column` among the rows `condition` holds for,
+    # sorted here because the aggregate promises no order.
     def distinct_values(column, condition)
-      ActiveRecord::Base.connection.select_value(query_sql(<<~SQL)).to_s.split(",")
+      ActiveRecord::Base.connection.select_value(query_sql(<<~SQL)).to_s.split(",").sort
         STRING_AGG(DISTINCT #{column}, ',') FILTER (WHERE #{condition})
       SQL
     end
