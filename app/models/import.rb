@@ -7,6 +7,8 @@ class Import < ApplicationRecord
   AlreadyClaimedError = Class.new(RuntimeError)
   # Something the import needs is missing or invalid, its rows for one: the
   # caller should send the user back to the step that fixes it.
+  # Not SureImport::NotPublishableError, a separate class with the same name that
+  # SureImport#publish_later raises: rescuing one does not catch the other.
   NotPublishableError = Class.new(RuntimeError)
   EnqueueFailedError = Class.new(StandardError)
   # ArgumentError so a blank date found while reconciling a row still takes the
