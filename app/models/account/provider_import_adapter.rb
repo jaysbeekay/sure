@@ -290,10 +290,12 @@ class Account::ProviderImportAdapter
         # both legs. Deriving it from the transfer also repairs legs an earlier
         # sync already overwrote. An unconfirmed auto-match gets its kinds only
         # in Transfer#confirm!, so until then the leg keeps its own kind.
-        if auto_kind.present?
+        # A relabelled row has no kind of its own here, but its transfer's holds.
+        if auto_kind.present? || relabelled
           transfer = matched_transfer_for(entry)
           transfer = nil if transfer&.pending?
-          entry.transaction.assign_attributes(kind: transfer ? transfer.kind_for_leg(entry.transaction) : auto_kind)
+          leg_kind = transfer ? transfer.kind_for_leg(entry.transaction) : auto_kind
+          entry.transaction.assign_attributes(kind: leg_kind) if leg_kind
         end
 
         # Only while the leg is a contribution: a matched transfer can make it

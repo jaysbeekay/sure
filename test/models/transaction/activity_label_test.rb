@@ -179,6 +179,19 @@ class Transaction::ActivityLabelTest < ActiveSupport::TestCase
     assert_equal [ "Other", "standard", nil ], state(@transaction)
   end
 
+  # Older syncs could overwrite a matched leg's kind.
+  test "the next sync repairs a confirmed transfer leg's kind on a relabelled row, and not a pending one's" do
+    apply_rule("Other")
+    transfer = match(@transaction.reload, status: "pending")
+    @transaction.update_columns(kind: "one_time")
+    import(@broker)
+    assert_equal "one_time", @transaction.reload.kind
+
+    transfer.update_columns(status: "confirmed")
+    import(@broker)
+    assert_equal [ "Other", "funds_movement" ], state(@transaction).first(2)
+  end
+
   test "a label a rule set to what the provider says leaves the row to the sync" do
     apply_rule("Other")
     apply_rule("Contribution")
