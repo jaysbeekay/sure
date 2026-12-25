@@ -5,9 +5,13 @@ class InvestmentStatement::Totals
   # settlement_account_ids are the accounts among account_ids that a broker
   # settles trades on but that the user may also run as a current account
   # (InvestmentStatement#totals_account_ids); see #recorded_flow_sql.
-  def initialize(family, account_ids:, date_range:, currency: family.currency, settlement_account_ids: [])
+  #
+  # scope_account_ids are the accounts a transfer stays internal between, when
+  # that is more accounts than the ones summed.
+  def initialize(family, account_ids:, date_range:, currency: family.currency, settlement_account_ids: [], scope_account_ids: account_ids)
     @currency = currency
     @account_ids = account_ids
+    @scope_account_ids = scope_account_ids
     @settlement_account_ids = Array(settlement_account_ids) & Array(account_ids)
     @date_range = date_range
   end
@@ -32,9 +36,13 @@ class InvestmentStatement::Totals
   # target currency is stored. A query of its own, so readers of #call do not
   # pay for it.
   def unconverted_contribution_currencies
-    ActiveRecord::Base.connection.select_value(query_sql(<<~SQL)).to_s.split(",")
-      STRING_AGG(DISTINCT entries.currency, ',') FILTER (WHERE flow.flow_class = 'external_inflow' AND fx.rate IS NULL)
-    SQL
+    contribution_values("entries.currency", "fx.rate IS NULL")
+  end
+
+  # Entries that brought shares in with an amount of zero, as a broker books a
+  # move in kind. #call counts them as contributions of nothing.
+  def unvalued_contribution_entry_ids
+    contribution_values("entries.id::text", "entries.amount = 0")
   end
 
   private
@@ -48,6 +56,13 @@ class InvestmentStatement::Totals
         interest: 0,
         trades_count: 0
       }
+    end
+
+    # The distinct values of `column` among the contributions `condition` holds for.
+    def contribution_values(column, condition)
+      ActiveRecord::Base.connection.select_value(query_sql(<<~SQL)).to_s.split(",")
+        STRING_AGG(DISTINCT #{column}, ',') FILTER (WHERE flow.flow_class = 'external_inflow' AND #{condition})
+      SQL
     end
 
     # The bound values are sanitized on their own and the classifier's
@@ -121,7 +136,7 @@ class InvestmentStatement::Totals
     end
 
     def flow_classifier
-      @flow_classifier ||= Portfolio::FlowClassifier.new(scope_account_ids: @account_ids)
+      @flow_classifier ||= Portfolio::FlowClassifier.new(scope_account_ids: @scope_account_ids)
     end
 
     # The rows that record a movement of money in or out: a Trade or a

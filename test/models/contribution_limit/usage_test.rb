@@ -156,6 +156,85 @@ class ContributionLimit::UsageTest < ActiveSupport::TestCase
     assert_equal 4_000, usage.contributed
   end
 
+  # Deleting A resets the kind of B's leg, which leaves it an unlabelled row.
+  test "a transfer out of an account being deleted stays internal, before and after it goes" do
+    deposit @tfsa_b, 500
+    transfer from: @tfsa_a, to: @tfsa_b, amount: 1_000
+
+    @tfsa_a.update!(status: "pending_deletion")
+    assert_equal 500, usage.contributed
+
+    @tfsa_a.destroy!
+    assert_equal 500, usage.contributed
+  end
+
+  # With the other leg gone, the label is all that says what the row was.
+  test "a labelled leg counts once the account it came from is deleted" do
+    out_leg = record(@tfsa_a, 1_000, label: "Withdrawal")
+    in_leg = record(@tfsa_b, -1_000, label: "Contribution")
+    Transfer.create!(outflow_transaction: out_leg.entryable, inflow_transaction: in_leg.entryable, status: "confirmed")
+    assert_equal 0, usage.contributed
+
+    @tfsa_a.update!(status: "pending_deletion")
+    assert_equal 0, usage.contributed
+
+    @tfsa_a.destroy!
+    assert_equal 1_000, usage.contributed
+  end
+
+  test "shares moved between two accounts on the limit count only when the two sides post on different days" do
+    move_shares @tfsa_a, qty: -10
+    arrival = move_shares(@tfsa_b, qty: 10)
+    assert_equal 0, usage.contributed
+
+    arrival.update!(date: @as_of + 1.day)
+    assert_equal 1_500, usage.contributed
+  end
+
+  test "names the entries of shares moved in with no value" do
+    unvalued = move_shares(@tfsa_a, qty: 10, amount: 0)
+    move_shares @tfsa_a, qty: 4
+    move_shares @tfsa_a, qty: -3, amount: 0
+    move_shares @tfsa_b, qty: 7, amount: 0, date: Date.new(2025, 12, 31)
+    move_shares @taxable, qty: 8, amount: 0
+    trade(@tfsa_a, qty: 2, price: 0)
+    deposit @tfsa_a, 0
+
+    assert_equal 600, usage.contributed
+    assert_equal [ unvalued.id ], usage.unvalued_entry_ids
+  end
+
+  test "shares moved with no value between two accounts on the limit are not unvalued deposits" do
+    move_shares @tfsa_a, qty: -10, amount: 0
+    move_shares @tfsa_b, qty: 10, amount: 0
+
+    assert_empty usage.unvalued_entry_ids
+  end
+
+  test "a broker's own cash account is read with the account whose trades it settles" do
+    portfolio, cash = connect_trade_republic
+    bank = @family.accounts.create!(name: "Bank", balance: 0, currency: "EUR", accountable: Depository.new)
+    @limit.update!(currency: "EUR", accounts: [ portfolio ])
+
+    # Bought, sold and bought again with the same money, before any deposit.
+    assert_equal 3, Transfer.confirmed.count, "precondition: each settlement is linked"
+    assert_equal 0, usage.contributed
+
+    transfer from: bank, to: cash, amount: 2_000
+    assert_equal 2_000, usage.contributed
+
+    # A card payment sent back to the cash account.
+    record(cash, -70, currency: "EUR").entryable.update!(kind: "cc_payment")
+    assert_equal 2_000, usage.contributed
+
+    cash.update!(status: "pending_deletion")
+    assert_equal 0, usage.contributed
+
+    cash.update!(status: "active")
+    portfolio.update!(status: "pending_deletion")
+    assert_equal 0, usage.contributed
+  end
+
   test "a limit with no accounts has nothing contributed" do
     @limit.accounts.clear
 
@@ -163,6 +242,7 @@ class ContributionLimit::UsageTest < ActiveSupport::TestCase
     assert_equal 7_000, usage.remaining
     assert_equal 0, usage.used_ratio
     assert_empty usage.missing_currencies
+    assert_empty usage.unvalued_entry_ids
   end
 
   test "near the limit from exactly 90 percent and over it only past 100 percent" do
@@ -218,6 +298,37 @@ class ContributionLimit::UsageTest < ActiveSupport::TestCase
 
     def trade(account, qty:, price:)
       create_trade(securities(:aapl), account: account, qty: qty, price: price, date: @as_of, currency: "CAD").entryable
+    end
+
+    # One side of a move of shares: in when qty is positive.
+    def move_shares(account, qty:, amount: -qty * 150, date: @as_of)
+      account.entries.create!(
+        name: "Share transfer", date: date, amount: amount, currency: "CAD",
+        entryable: Trade.new(security: securities(:aapl), qty: qty, price: 150, currency: "CAD", investment_activity_label: "Transfer")
+      )
+    end
+
+    # A Trade Republic connection that bought, sold and bought again, as its
+    # sync books it. Returns the securities account and its cash account.
+    def connect_trade_republic
+      item = TradeRepublicItem.create!(family: @family, name: "Trade Republic", currency: "EUR", phone_number: "+49170000000")
+      orders = [ [ "2.0", -800 ], [ "-2.0", 800 ], [ "2.0", -800 ] ].map.with_index do |(quantity, amount), n|
+        {
+          id: "evt_#{n}", timestamp: "#{@as_of + n}T09:30:00Z", category: "orderExecution", title: "World fund",
+          detail: { isin: "IE00B5BMR087", name: "World fund", quantity: quantity, amount: amount.abs.to_s, signed_amount: amount, currency: "EUR" }
+        }
+      end
+
+      { "portfolio" => orders, "cash" => [] }.map do |kind, events|
+        provider_account = item.trade_republic_accounts.create!(
+          name: kind, kind: kind, trade_republic_account_id: "#{kind}:TEST", currency: "EUR", raw_timeline_payload: events
+        )
+        provider_account.ensure_account_provider!(Account.create_from_trade_republic_account(provider_account))
+        provider_account
+      end.map do |provider_account|
+        TradeRepublicAccount::ActivitiesProcessor.new(provider_account.reload).process
+        provider_account.current_account
+      end
     end
 
     def transfer(from:, to:, amount:)
