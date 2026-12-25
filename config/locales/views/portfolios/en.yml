@@ -144,6 +144,21 @@ en:
       positions_caption: Positions in %{ticker} by account
       toggle_positions: Show positions in %{ticker}
     income:
+      calendar:
+        around: Around %{date}
+        basis:
+          annual: From %{payments} yearly payments
+          half_yearly: From %{payments} half-yearly payments
+          monthly: From %{payments} monthly payments
+          quarterly: From %{payments} quarterly payments
+        columns:
+          expected: Expected
+          last_payment: Last payment
+        description: Worked out from the dates each holding has paid on. No company or provider has announced these payments.
+        inferred: Inferred
+        not_recorded: Not recorded yet
+        title: Expected payments
+        withheld: "Not shown for %{securities}: a past payment has no exchange rate, so the dates can't be worked out."
       cash_received: Received as cash
       chart_label: Dividends and interest
       fee_ratio: "%{ratio} of average value"

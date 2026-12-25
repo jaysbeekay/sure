@@ -85,6 +85,26 @@ class PortfoliosTest < ApplicationSystemTestCase
     assert_selector "[data-portfolio-income-narrow]"
   end
 
+  test "an expected payment's date and amount are both in view on a phone" do
+    payer = Security.create!(ticker: "TSTINC", name: "Test Income Fund")
+    account = accounts(:investment)
+    Holding.create!(account: account, security: payer, date: Date.current, qty: 10, price: 10, amount: 100, currency: "USD")
+    4.times do |quarters|
+      account.entries.create!(
+        name: "Dividend", date: (Date.current - 20) << (3 * quarters), amount: -12, currency: "USD",
+        entryable: Trade.new(security: payer, qty: 0, price: 0, currency: "USD", investment_activity_label: "Dividend")
+      )
+    end
+    page.current_window.resize_to(390, 844)
+    visit portfolio_path
+
+    expected = I18n.t("portfolios.income.calendar.around", date: I18n.l((Date.current - 20) >> 3, format: :long))
+    assert_selector "tr[data-portfolio-income-expected='TSTINC'] th", text: expected
+    region = find("#portfolio-income-calendar [role='region']")
+    assert page.evaluate_script("arguments[0].scrollWidth <= arguments[0].clientWidth", region),
+           "the last payment is past the edge of the table"
+  end
+
   test "a holdings column header sorts the table and flips on a second click" do
     # Name and ticker order disagree ("Aardvark" before "Apple", ZZZ
     # after AAPL), so a name sort that compared tickers would fail.

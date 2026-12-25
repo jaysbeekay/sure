@@ -311,6 +311,21 @@ class Portfolio::IncomeEventsTest < ActiveSupport::TestCase
                  "a v19 entry, written without events, must not be read"
   end
 
+  # A v22 entry has no unconverted_security_ids, so a payment it left out
+  # would not withhold its security's calendar entry.
+  test "an income entry cached before unconverted securities existed is not served" do
+    income_trade account: @account, date: @mar, amount: 30, security: @aapl, currency: "EUR"
+    lay_flat_balances cash_by_date: {}
+    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
+
+    performance = Portfolio::Performance.new(family: @family, account_ids: [ @account.id ], period: period)
+    previous_key = performance.cache_key.sub("_#{Portfolio::Performance::CACHE_VERSION}_", "_v22_")
+    Rails.cache.write("#{previous_key}_income", Portfolio::Income.new(performance.daily_returns).to_h.except(:unconverted_security_ids))
+
+    assert_equal [ @aapl.id ], performance.income[:unconverted_security_ids]
+    assert_empty performance.income[:events]
+  end
+
   test "events and the reinvested split survive the cache round trip" do
     dividend = income_trade account: @account, date: @mar, amount: 20, security: @msft
     reinvestment_trade account: @account, date: @mar, security: @msft, qty: 1, price: 10

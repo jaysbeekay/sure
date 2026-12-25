@@ -243,19 +243,14 @@ class Portfolio::DailyReturns
   # active-until and split-parent predicates. An unconvertible entry drops out
   # of both, and #rate_missing? reports it.
   def income_entries
-    return [] if account_ids.empty?
+    @income_entries ||= classified_income_entries.select { |entry| entry[:amount] }
+  end
 
-    @income_entries ||= ActiveRecord::Base.connection.select_all(bind_and_splice(income_entries_query)).to_a.map do |raw|
-      {
-        entry_id: raw["entry_id"],
-        account_id: raw["account_id"],
-        security_id: raw["security_id"],
-        date: Date.parse(raw["date"].to_s),
-        kind: raw["kind"],
-        entryable_type: raw["entryable_type"],
-        amount: decimal(raw["amount"])
-      }
-    end
+  # The securities named by income that dropped out of #income_entries for want
+  # of a rate, as stored. #rate_missing? is about the whole scope, so it cannot
+  # say whose income is incomplete.
+  def unconverted_income_security_ids
+    classified_income_entries.reject { |entry| entry[:amount] }.filter_map { |entry| entry[:security_id] }.uniq
   end
 
   # The rate an entry carries itself (extra["exchange_rate"] on its Trade or
@@ -1427,6 +1422,25 @@ class Portfolio::DailyReturns
       self.class.journal_sql(entry: "entries", trade: "trades")
     end
 
+    # The entries behind #income_entries, and the income no rate converts, whose
+    # amount is nil. (The query keeps a reinvestment only on a positive amount,
+    # so one without a rate is not here.)
+    def classified_income_entries
+      return [] if account_ids.empty?
+
+      @classified_income_entries ||= ActiveRecord::Base.connection.select_all(bind_and_splice(income_entries_query)).to_a.map do |raw|
+        {
+          entry_id: raw["entry_id"],
+          account_id: raw["account_id"],
+          security_id: raw["security_id"],
+          date: Date.parse(raw["date"].to_s),
+          kind: raw["kind"],
+          entryable_type: raw["entryable_type"],
+          amount: (decimal(raw["amount"]) if raw["amount"])
+        }
+      end
+    end
+
     def income_entries_query
       <<~SQL
         WITH account_windows AS (
@@ -1464,8 +1478,9 @@ class Portfolio::DailyReturns
             AND entries.date BETWEEN :start_date AND LEAST(DATE :end_date, DATE :today)
             AND (flow_windows.active_until_date IS NULL OR entries.date <= flow_windows.active_until_date)
             AND #{not_split_parent_sql}
-            AND entry_fx.rate IS NOT NULL
-            AND fx.rate IS NOT NULL
+            -- Nothing is nothing in any currency: a stock dividend's entry
+            -- needs no rate.
+            AND (entries.amount <> 0 OR (entry_fx.rate IS NOT NULL AND fx.rate IS NOT NULL))
         )
         SELECT
           entry_id, account_id, security_id, date, entryable_type,

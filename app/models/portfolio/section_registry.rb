@@ -179,6 +179,7 @@ class Portfolio::SectionRegistry
           locals: shared_locals.merge(income: income, trailing: trailing_income, bars: income_bars,
                                       securities: income_by_security, yields: income_yields,
                                       changes: income_changes, per_share: income_per_share,
+                                      calendar: income_calendar,
                                       rate_missing: income_rate_missing?),
           visible: true,
           collapsible: true
@@ -655,6 +656,18 @@ class Portfolio::SectionRegistry
       @trailing_performance ||= performance_over_year_to(as_of)
     end
 
+    # The payments the calendar infers from. Its own window: a yearly payer
+    # needs more history than the period or the comparison years hold.
+    def income_history
+      @income_history ||= statement.performance(
+        period: Period.custom(start_date: Portfolio::IncomeCalendar.history_start(as_of), end_date: as_of)
+      )
+    end
+
+    def income_history_rows
+      @income_history_rows ||= Portfolio::IncomeBySecurity.from_income(income_history.income).rows
+    end
+
     def performance_over_year_to(date)
       statement.performance(period: Period.custom(start_date: date.prev_year + 1.day, end_date: date))
     end
@@ -681,8 +694,26 @@ class Portfolio::SectionRegistry
       end
     end
 
+    # For the payments listed under each security and the calendar's last ones.
     def income_per_share
-      @income_per_share ||= Portfolio::IncomePerShare.new(income_by_security.rows).to_h
+      @income_per_share ||= Portfolio::IncomePerShare.new(income_by_security.rows + income_history_rows).to_h
+    end
+
+    # The next expected payment of each security held now, and the held
+    # securities withheld because a payment in their history has no exchange
+    # rate: it could be the latest one, or the one that breaks the cadence.
+    def income_calendar
+      @income_calendar ||= begin
+        unconverted = Array(income_history.income[:unconverted_security_ids]).map { |id| Portfolio::IncomeBySecurity.canonical_id(id) }
+        withheld, listed = holdings_rows.partition { |row| unconverted.include?(row.security.id.to_s) }
+        calendar = Portfolio::IncomeCalendar.new(
+          rows: income_history_rows,
+          positions: listed.flat_map { |row| row.positions.map { |holding| [ holding.account_id, row.security.id ] } },
+          as_of: as_of
+        )
+
+        { upcoming: calendar.upcoming, withheld: withheld.map(&:security) }
+      end
     end
 
     # Yield-on-cost for each security in the table: the trailing twelve months'

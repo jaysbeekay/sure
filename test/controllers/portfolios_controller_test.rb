@@ -1342,10 +1342,14 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
   #             counts -- value and unrealised unconvertible counts, day change
   #             coverage, unpriced journal accounts -- each once per page
   #
+  # The income calendar's three years of history are read by one
+  # Portfolio::Performance of their own, once per page and not per payer (see
+  # "the income section's query count does not grow with payers or payments").
+  #
   # No rise is per holding, and the comparison's is bounded rather than
   # merely small: the two tests above prove both, and those assertions -- not
   # this constant -- are the ones that matter.
-  PORTFOLIO_QUERY_CEILING = 140
+  PORTFOLIO_QUERY_CEILING = 143
 
   test "the grouping param is whitelisted before it reaches the picker links" do
     get portfolio_path(sort: "name", dir: "asc", by: "kind")
@@ -1556,7 +1560,7 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
                   fees: BigDecimal(0), average_value: BigDecimal(0), fee_ratio: nil },
         trailing: { total: BigDecimal(40) }, bars: [ { label: "Mar 2026", short_label: "Mar", income: 40.0, expense: 0.0 } ],
         securities: securities_table, yields: { aapl.id.to_s => BigDecimal("0.05"), msft.id.to_s => nil },
-        changes: {}, per_share: {}, rate_missing: false
+        changes: {}, per_share: {}, calendar: { upcoming: [], withheld: [] }, rate_missing: false
       }
     )
     page = Nokogiri::HTML.fragment(html)
@@ -1621,6 +1625,63 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
       assert_select "tr[data-portfolio-income-security=TSTINC] td", text: "—", minimum: 1
       assert_select "tr[data-portfolio-income-security=TSTINC] td", text: /%/, count: 0
       assert_select "#portfolio-income-securities-detail-0 p", text: /#{Regexp.escape(I18n.t("portfolios.income.payments.not_compared.partial_year"))}/
+    end
+  end
+
+  # Shown under a period that paid nothing too: the calendar is about what
+  # comes next.
+  test "the income section lists the next expected payment, marked as inferred" do
+    travel_to Date.new(2026, 9, 15) do
+      income_history(days_ago: { 40 => 36.4, 132 => 30, 222 => 30, 314 => 30 })
+
+      get portfolio_path(period: "last_30_days")
+
+      assert_select "#portfolio-income p", text: I18n.t("portfolios.income.no_income", period: Period.last_30_days.label)
+      assert_select "#portfolio-income-calendar" do
+        assert_select "h3", text: I18n.t("portfolios.income.calendar.title")
+        assert_select "span", text: I18n.t("portfolios.income.calendar.inferred")
+        assert_select "tr[data-portfolio-income-expected=TSTINC]" do
+          assert_select "td p", text: I18n.t("portfolios.income.calendar.around", date: I18n.l(Date.new(2026, 11, 6), format: :long))
+          assert_select "p", text: I18n.t("portfolios.income.calendar.basis.quarterly", payments: 4)
+          assert_select "td.privacy-sensitive p", text: money(36.4)
+          assert_select "td.privacy-sensitive p", text: I18n.t("portfolios.income.payments.per_share", amount: "$0.91")
+        end
+      end
+    end
+  end
+
+  test "a payment expected by now is said to be missing, not still to come" do
+    travel_to Date.new(2026, 9, 15) do
+      income_history(days_ago: { 100 => 30, 192 => 30, 282 => 30, 374 => 30 })
+
+      get portfolio_path(period: "last_30_days")
+
+      assert_select "tr[data-portfolio-income-expected=TSTINC] p", text: I18n.t("portfolios.income.calendar.not_recorded")
+    end
+  end
+
+  test "the income section has no calendar when nothing pays on a cadence" do
+    travel_to Date.new(2026, 9, 15) do
+      income_history(days_ago: { 10 => 12, 100 => 10, 130 => 9, 400 => 20 })
+
+      get portfolio_path(period: "last_30_days")
+
+      assert_select "#portfolio-income-securities"
+      assert_select "#portfolio-income-calendar", count: 0
+    end
+  end
+
+  test "the income section names a security the calendar withholds, and why" do
+    travel_to Date.new(2026, 9, 15) do
+      income_history(days_ago: { 40 => 30, 132 => 30, 222 => 30, 314 => 30 })
+      eur = create_portfolio_account(family: @family, currency: "EUR")
+      eur.update!(owner: @user)
+      income_trade account: eur, date: Date.current - 40, amount: 5, security: @payer
+
+      get portfolio_path(period: "last_30_days")
+
+      assert_select "#portfolio-income-calendar p", text: I18n.t("portfolios.income.calendar.withheld", securities: "TSTINC")
+      assert_select "tr[data-portfolio-income-expected]", count: 0
     end
   end
 

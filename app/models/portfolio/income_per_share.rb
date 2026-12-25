@@ -25,7 +25,8 @@ class Portfolio::IncomePerShare
   HOLDINGS_GAP_DAYS = 7
 
   # `rows` are Portfolio::IncomeBySecurity rows, whose events come from
-  # accounts already scoped to the family.
+  # accounts already scoped to the family. Rows of two overlapping periods can
+  # be given together: an event in both is counted once.
   def initialize(rows)
     @rows = rows
   end
@@ -46,7 +47,7 @@ class Portfolio::IncomePerShare
       @days ||= @rows
         .flat_map { |row| row.events.select { |event| event.amount.positive? }.map { |event| [ row.security.id, event ] } }
         .group_by { |security_id, event| [ event.account_id, security_id, event.date ] }
-        .map { |key, payments| [ key, payments.map(&:last) ] }
+        .map { |key, payments| [ key, payments.map(&:last).uniq(&:entry_id) ] }
     end
 
     # { position in #days => shares }, in one query however many there are. A

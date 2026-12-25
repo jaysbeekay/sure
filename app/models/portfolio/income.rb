@@ -93,7 +93,8 @@ class Portfolio::Income
   #
   # `events` and `reinvested_by_security` are the inputs for the per-event
   # rows and the cash-versus-reinvested split; see #events and
-  # #reinvested_by_security.
+  # #reinvested_by_security. `unconverted_security_ids` names the securities
+  # with income these leave out, for a reader that infers from every payment.
   #
   # Each bucket's `month`, and each event's `date`, is an ISO 8601 date
   # string ("2026-03-01"), not a Date. A Marshal-based store would hand a Date back, but one with a JSON
@@ -109,7 +110,8 @@ class Portfolio::Income
       fee_ratio: fee_ratio,
       by_security: daily_returns.income_by_security,
       events: events,
-      reinvested_by_security: reinvested_by_security
+      reinvested_by_security: reinvested_by_security,
+      unconverted_security_ids: daily_returns.unconverted_income_security_ids
     }
   end
 

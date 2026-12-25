@@ -91,6 +91,14 @@ class Portfolio::IncomePerShareTest < ActiveSupport::TestCase
     assert_equal [ BigDecimal("0.3"), false ], [ figures[alone.id].amount, figures[alone.id].joint ]
   end
 
+  test "a payment given twice is counted once" do
+    hold_daily @aapl, qty: 40
+    entry = income_trade account: @account, date: @paid_on, amount: 20, security: @aapl
+
+    assert_equal BigDecimal("0.5"), per_shares(times: 2)[entry.id].amount
+    assert_equal false, per_shares(times: 2)[entry.id].joint
+  end
+
   test "a position emptied before the window has no per-share figure" do
     hold_daily @aapl, qty: 0
     entry = income_trade account: @account, date: @paid_on, amount: 20, security: @aapl
@@ -145,13 +153,13 @@ class Portfolio::IncomePerShareTest < ActiveSupport::TestCase
       per_shares[entry.id]&.amount
     end
 
-    def per_shares(accounts: [ @account ])
+    def per_shares(accounts: [ @account ], times: 1)
       performance = Portfolio::Performance.new(
         family: @family, account_ids: accounts.map(&:id),
         period: Period.custom(start_date: @paid_on - 5, end_date: @paid_on + 5)
       )
       rows = Portfolio::IncomeBySecurity.from_income(performance.income).rows
 
-      Portfolio::IncomePerShare.new(rows).to_h
+      Portfolio::IncomePerShare.new(rows * times).to_h
     end
 end
