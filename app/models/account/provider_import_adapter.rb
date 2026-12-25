@@ -265,12 +265,13 @@ class Account::ProviderImportAdapter
       # loan_payment/cc_payment (a budgeted expense) rather than being reclassified, so
       # the account-type branches below win over the provider hint.
       #
-      # A label a rule or the user put on the row, or cleared, overrules the
-      # provider's label and hint: Transaction#follow_activity_label! already
-      # gave the row its kind, and nothing here takes it back.
+      # A label a rule set, or the user set or cleared, overrules the provider's
+      # label and hint: the row keeps the kind it has
+      # (Transaction#follow_activity_label!).
       own_label = entry.transaction.investment_activity_label
-      relabelled = detected_label.present? &&
-        (own_label.present? ? own_label != detected_label : entry.transaction.locked?(:investment_activity_label))
+      relabelled = detected_label.present? && own_label.presence != detected_label &&
+        (entry.transaction.locked?(:investment_activity_label) ||
+          entry.transaction.data_enrichments.exists?(attribute_name: "investment_activity_label", source: "rule"))
       auto_kind = Transaction.kind_for_activity_label(detected_label, account) unless relabelled
       auto_category = account.family.investment_contributions_category if auto_kind == "investment_contribution"
       auto_kind ||= "loan_payment" if account.accountable_type == "Loan" && entry.amount.negative?

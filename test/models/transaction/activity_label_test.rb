@@ -1,7 +1,7 @@
 require "test_helper"
 
-# How the kind and category an import takes from an activity label follow the
-# label once a user or a rule changes it.
+# How the kind and category an import takes from a Contribution label follow
+# that label when a user or a rule takes it off or a user puts it back.
 class Transaction::ActivityLabelTest < ActiveSupport::TestCase
   setup do
     @family = families(:dylan_family)
@@ -10,41 +10,80 @@ class Transaction::ActivityLabelTest < ActiveSupport::TestCase
     @transaction = import(@broker).transaction
   end
 
-  test "a changed label gives the kind and category an import would" do
+  test "taking the Contribution label off, and putting it back, takes the kind and category with it" do
     assert_equal [ "Contribution", "investment_contribution", @category ], state(@transaction)
 
     [ [ "Other", "standard", nil ],
       [ "Contribution", "investment_contribution", @category ],
-      [ "Transfer", "funds_movement", nil ],
-      [ "Contribution", "investment_contribution", @category ],
       [ nil, "standard", nil ],
+      [ "Contribution", "investment_contribution", @category ],
       [ "Sweep In", "funds_movement", nil ],
+      [ "Contribution", "investment_contribution", @category ],
       [ "Dividend", "standard", nil ] ].each do |expected|
       relabel(@transaction, expected.first)
 
       assert_equal expected, state(@transaction)
     end
+
+    %w[Sweep\ Out Exchange].each_with_index do |label, n|
+      transaction = import(@broker, external_id: "sweep_#{n}").transaction
+      relabel(transaction, label)
+      assert_equal [ label, "funds_movement", nil ], state(transaction)
+    end
+  end
+
+  test "a contribution relabelled Transfer keeps its kind until it is relabelled again" do
+    relabel(@transaction, "Transfer")
+    assert_equal [ "Transfer", "investment_contribution", @category ], state(@transaction)
+
+    relabel(@transaction, "Other")
+    assert_equal [ "Other", "standard", nil ], state(@transaction)
+  end
+
+  test "no other label changes a kind" do
+    sweep = import(@broker, external_id: "sweep", investment_activity_label: "Sweep In").transaction
+    buy = import(@broker, external_id: "buy", investment_activity_label: "Buy").transaction
+
+    relabel(sweep, "Dividend")
+    relabel(buy, "Transfer")
+    relabel(buy, "Exchange")
+
+    assert_equal %w[funds_movement standard], [ sweep, buy ].map { |transaction| transaction.reload.kind }
+  end
+
+  test "a manual row keeps its kind and category whichever way its label changes" do
+    manual = record(kind: "standard", label: "Other")
+    relabel(manual, "Contribution")
+    assert_equal [ "Contribution", "standard", nil ], state(manual)
+
+    kept = record(kind: "investment_contribution", label: "Contribution")
+    relabel(kept, "Other")
+    assert_equal "investment_contribution", kept.reload.kind
   end
 
   test "applies on a crypto account too, and not on a bank account" do
     crypto = import(accounts(:crypto)).transaction
-    bank = record(account: accounts(:depository), kind: "standard", label: "Contribution")
+    bank = import(accounts(:depository)).transaction
+    bank.update!(kind: "investment_contribution")
 
-    [ crypto, bank ].each { |transaction| relabel(transaction, "Transfer") }
+    [ crypto, bank ].each { |transaction| relabel(transaction, "Other") }
+    assert_equal %w[standard investment_contribution], [ crypto, bank ].map { |transaction| transaction.reload.kind }
 
-    assert_equal "funds_movement", crypto.reload.kind
+    bank.update!(kind: "standard")
+    relabel(bank, "Contribution")
     assert_equal "standard", bank.reload.kind
   end
 
   test "a kind that did not come from the label stays" do
-    hinted = record(kind: "funds_movement", label: nil)
-    bought = record(kind: "investment_contribution", label: "Buy")
-    one_time = record(kind: "one_time", label: "Contribution")
+    bought = import(@broker, external_id: "bought", investment_activity_label: "Buy", kind: "investment_contribution").transaction
+    one_time = import(@broker, external_id: "one_time").transaction
+    one_time.update!(kind: "one_time")
 
-    [ hinted, bought, one_time ].each { |transaction| relabel(transaction, "Other") }
+    relabel(bought, "Other")
+    relabel(one_time, "Other")
+    relabel(one_time, "Contribution")
 
-    assert_equal %w[funds_movement investment_contribution one_time],
-                 [ hinted, bought, one_time ].map { |transaction| transaction.reload.kind }
+    assert_equal %w[investment_contribution one_time], [ bought, one_time ].map { |transaction| transaction.reload.kind }
   end
 
   test "a kind the user locked stays" do
@@ -73,7 +112,7 @@ class Transaction::ActivityLabelTest < ActiveSupport::TestCase
     by_rule.reload.enrich_attribute(:category_id, @category.id, source: "rule")
     other = import(@broker, external_id: "other").transaction
     other.update!(category: categories(:income))
-    kept_blank = record(kind: "standard", label: "Other")
+    kept_blank = import(@broker, external_id: "kept_blank", investment_activity_label: "Other").transaction
     kept_blank.lock_attr!(:category_id)
 
     [ locked, by_rule, other ].each { |transaction| relabel(transaction, "Other") }
@@ -84,9 +123,9 @@ class Transaction::ActivityLabelTest < ActiveSupport::TestCase
   end
 
   test "a row that becomes a contribution, or never was one, keeps the category it has" do
-    becomes = record(kind: "standard", label: "Other")
+    becomes = import(@broker, external_id: "becomes", investment_activity_label: "Other").transaction
     becomes.update!(category: categories(:income))
-    never = record(kind: "standard", label: "Buy")
+    never = import(@broker, external_id: "never", investment_activity_label: "Buy").transaction
     never.update!(category: @category)
 
     relabel(becomes, "Contribution")
@@ -102,7 +141,7 @@ class Transaction::ActivityLabelTest < ActiveSupport::TestCase
     relabel(@transaction, "Other")
     assert_equal [ "Other", "investment_contribution", @category ], state(@transaction)
 
-    outflow = record(kind: "investment_contribution", label: "Contribution", amount: 100)
+    outflow = import(@broker, external_id: "outflow", amount: 100).transaction
     inflow = record(account: accounts(:depository), kind: "standard", label: nil, amount: -100)
     Transfer.create!(outflow_transaction: outflow, inflow_transaction: inflow, status: "confirmed")
     relabel(outflow, "Other")
@@ -138,12 +177,82 @@ class Transaction::ActivityLabelTest < ActiveSupport::TestCase
     assert_equal [ "Other", "standard", nil ], state(@transaction)
     import(@broker, kind: "funds_movement")
     assert_equal [ "Other", "standard", nil ], state(@transaction)
+  end
 
-    transfer = import(@broker, external_id: "transfer", investment_activity_label: "Transfer").transaction
-    assert_equal "funds_movement", transfer.kind
-    apply_rule("Dividend", transfer)
-    import(@broker, external_id: "transfer", investment_activity_label: "Transfer")
-    assert_equal [ "Dividend", "standard", nil ], state(transfer)
+  test "a label a rule set to what the provider says leaves the row to the sync" do
+    apply_rule("Other")
+    apply_rule("Contribution")
+    assert_equal [ "Contribution", "standard", nil ], state(@transaction)
+
+    import(@broker)
+
+    assert_equal [ "Contribution", "investment_contribution", @category ], state(@transaction)
+  end
+
+  # What a rule set on another field, or something else set on the label, is
+  # not a label of the family's own.
+  test "a provider correcting its own label still updates the kind" do
+    @transaction.enrich_attribute(:merchant_id, merchants(:netflix).id, source: "rule")
+    @transaction.send(:log_enrichment, attribute_name: "investment_activity_label", attribute_value: "Contribution", source: "plaid")
+    import(@broker, investment_activity_label: "Transfer")
+    assert_equal "funds_movement", @transaction.reload.kind
+
+    other = import(@broker, external_id: "corrected", investment_activity_label: "Other").transaction
+    import(@broker, external_id: "corrected")
+    assert_equal [ "investment_contribution", @category ], state(other).drop(1)
+  end
+
+  # Rules run in the order of their actions, and the transfer action skips a
+  # row whose kind already says transfer.
+  test "a rule that sets a label and a transfer still makes the transfer, in either order" do
+    %w[Transfer Contribution].each do |label|
+      [ [ :label, :transfer ], [ :transfer, :label ] ].each do |order|
+        row = import(@broker, external_id: "#{label}_#{order.first}", investment_activity_label: "Other").transaction
+        order.each { |step| step == :label ? apply_rule(label, row) : make_transfer(row) }
+
+        assert_equal [ label, "funds_movement" ], state(row).first(2)
+        assert row.transfer&.confirmed?, "#{label}, #{order.first} first"
+      end
+    end
+  end
+
+  # As before, a synced contribution is skipped by the transfer action while
+  # its kind stands. Labelled Other first, it no longer is.
+  test "a synced contribution with a label and a transfer action" do
+    apply_rule("Transfer")
+    make_transfer(@transaction)
+    assert_equal [ "Transfer", "investment_contribution" ], state(@transaction).first(2)
+    assert_nil @transaction.transfer
+
+    relabelled = import(@broker, external_id: "relabelled").transaction
+    apply_rule("Other", relabelled)
+    make_transfer(relabelled)
+    assert relabelled.reload.transfer&.confirmed?
+
+    transfer_first = import(@broker, external_id: "transfer_first").transaction
+    make_transfer(transfer_first)
+    apply_rule("Other", transfer_first)
+    assert_equal [ "Other", "standard", nil ], state(transfer_first)
+  end
+
+  # Both changes land or neither does.
+  test "a rule interrupted between the label and the kind changes nothing" do
+    Transaction.any_instance.stubs(:follow_activity_label!).raises(ActiveRecord::Deadlocked)
+
+    assert_raises(ActiveRecord::Deadlocked) { apply_rule("Other") }
+    assert_equal [ "Contribution", "investment_contribution", @category ], state(@transaction)
+  end
+
+  test "a rule reads the row again before it changes the label, and passes over a deleted one" do
+    executor = Rule::ActionExecutor::SetInvestmentActivityLabel.new(@family.rules.build(resource_type: "transaction"))
+    deleted = import(@broker, external_id: "deleted")
+    rows = Transaction.where(id: [ @transaction.id, deleted.transaction.id ]).load
+    Transaction.find(@transaction.id).update!(investment_activity_label: "Buy")
+    deleted.destroy!
+
+    executor.execute(rows, value: "Sweep In", ignore_attribute_locks: true)
+
+    assert_equal [ "Sweep In", "investment_contribution", @category ], state(@transaction), "it was Buy by then, not Contribution"
   end
 
   test "the next sync still classifies a row whose label was left alone" do
@@ -200,6 +309,12 @@ class Transaction::ActivityLabelTest < ActiveSupport::TestCase
     def apply_rule(label, transaction = @transaction)
       rule = @family.rules.build(resource_type: "transaction", effective_date: 1.day.ago.to_date)
       Rule::Action.new(rule: rule, action_type: "set_investment_activity_label", value: label)
+                  .apply(Transaction.where(id: transaction.id))
+    end
+
+    def make_transfer(transaction)
+      rule = @family.rules.build(resource_type: "transaction", effective_date: 1.day.ago.to_date)
+      Rule::Action.new(rule: rule, action_type: "set_as_transfer_or_payment", value: accounts(:depository).id)
                   .apply(Transaction.where(id: transaction.id))
     end
 

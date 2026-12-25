@@ -29,15 +29,25 @@ class Rule::ActionExecutor::SetInvestmentActivityLabel < Rule::ActionExecutor
     end
 
     count_modified_resources(scope) do |txn|
-      previous_label = txn.investment_activity_label
-      modified = txn.enrich_attribute(
-        :investment_activity_label,
-        value,
-        source: "rule",
-        ignore_locks: ignore_attribute_locks
-      )
-      txn.follow_activity_label!(previous_label) if modified
-      modified
+      next false if txn.investment_activity_label == value
+
+      # Under one row lock, so a sync or an interruption between the two saves
+      # cannot leave the old kind behind the new label.
+      txn.with_lock do
+        previous_label = txn.investment_activity_label
+        modified = txn.enrich_attribute(
+          :investment_activity_label,
+          value,
+          source: "rule",
+          ignore_locks: ignore_attribute_locks
+        )
+        # A rule that labels a row Contribution leaves its kind alone, since a
+        # transfer action after it skips a row whose kind already says transfer.
+        txn.follow_activity_label!(previous_label) if modified && value != "Contribution"
+        modified
+      end
+    rescue ActiveRecord::RecordNotFound
+      false # deleted since the run loaded it
     end
   end
 end

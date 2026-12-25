@@ -133,25 +133,22 @@ class Transaction < ApplicationRecord
     end
   end
 
-  # Gives the row the kind and category an import would take from its label,
-  # after a user or a rule changed that label from `previous_label`. Call it
-  # once the label is saved and its lock is set, so neither is locked as if the
-  # user had chosen them. Read again under the row lock: a kind or category the
-  # user set since this copy was loaded stays.
+  # Keeps the kind and category an import took from a Contribution label in step
+  # with it, after a user or a rule changed the label from `previous_label`.
+  # Call it once the label is saved and its lock is set, so neither is locked as
+  # if the user had chosen them. Read again under the row lock: a kind or
+  # category the user set since this copy was loaded stays.
   def follow_activity_label!(previous_label)
     with_lock do
       next unless kind_follows_activity_label?(previous_label)
 
-      was_contribution = investment_contribution?
-      self.kind = self.class.kind_for_activity_label(investment_activity_label, entry.account) || "standard"
-      if investment_contribution? && category_id.nil? && !locked?(:category_id)
-        self.category = entry.account.family.investment_contributions_category
-      end
-      save!
-
-      if was_contribution && !investment_contribution?
+      account = entry.account
+      update!(kind: self.class.kind_for_activity_label(investment_activity_label, account) || "standard")
+      if !investment_contribution?
         self.class.drop_automatic_contribution_categories!(self.class.where(id: id))
         reload
+      elsif category_id.nil? && !locked?(:category_id)
+        update!(category: account.family.investment_contributions_category)
       end
     end
   end
@@ -201,13 +198,21 @@ class Transaction < ApplicationRecord
 
   private
 
-    # Only a kind the previous label gave, or the default. A transfer decides
-    # the kind of its legs, and of the parts of a split leg.
+    # Only a synced row's (a split part's parent carries the sync id): a manual
+    # one never took its kind from a label. A transfer decides the kind of its
+    # legs, and of the parts of a split leg. Relabelled Transfer, a contribution
+    # may still be matched, so it keeps its kind until it is relabelled again.
     def kind_follows_activity_label?(previous_label)
       account = entry.account
-      (account.investment? || account.crypto?) && !locked?(:kind) &&
-        [ "standard", self.class.kind_for_activity_label(previous_label, account) ].include?(kind) &&
-        [ self, entry.parent_entry&.entryable ].compact.none?(&:transfer)
+      parent = entry.parent_entry
+      return false unless (account.investment? || account.crypto?) && (parent || entry).linked?
+      return false if locked?(:kind) || transfer || parent&.entryable&.transfer
+
+      if investment_activity_label == "Contribution"
+        [ "standard", self.class.kind_for_activity_label(previous_label, account) ].include?(kind)
+      else
+        investment_contribution? && previous_label.in?(%w[Contribution Transfer]) && investment_activity_label != "Transfer"
+      end
     end
 
     # Checked and cleared in the database under the row lock rather than from
