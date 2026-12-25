@@ -194,8 +194,8 @@ class Assistant::Function::UpdateTransaction < Assistant::Function
       end
 
       # Provider imports reclassify the kind (a transfer flag becomes
-      # funds_movement) and refill a blank activity label whatever their locks,
-      # unless the entry is user-modified, as the web form marks it.
+      # funds_movement) whatever its lock, unless the entry is user-modified,
+      # as the web form marks it.
       entry.mark_user_modified! if kind_changed || label_changed
 
       entry.sync_account_later

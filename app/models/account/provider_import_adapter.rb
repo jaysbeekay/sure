@@ -263,12 +263,15 @@ class Account::ProviderImportAdapter
       # round-ups (via relationships.transferAccount) and passes funds_movement, but a
       # repayment imported onto a linked Loan/CreditCard account must stay
       # loan_payment/cc_payment (a budgeted expense) rather than being reclassified, so
-      # the account-type branches below win over the provider hint.
+      # the account-type branches below win over the provider hint. A row that
+      # carries another label than Contribution is not one, whatever the provider
+      # still calls it: a rule or the user relabelled it.
       auto_kind = nil
       auto_category = nil
       if Transaction::INTERNAL_MOVEMENT_LABELS.include?(detected_label)
         auto_kind = "funds_movement"
-      elsif detected_label == "Contribution" && (account.investment? || account.crypto?)
+      elsif detected_label == Transaction::CONTRIBUTION_LABEL && (account.investment? || account.crypto?) &&
+          !entry.transaction.contribution_label_refused?
         # Some providers (SnapTrade for Wealthsimple cash accounts) label every
         # deposit on a bank account CONTRIBUTION. There it is salary or another
         # inflow, not money moving into an investment, so it keeps its own kind.
@@ -281,7 +284,8 @@ class Account::ProviderImportAdapter
 
       # Set investment activity label, kind, and category if detected
       if entry.entryable.is_a?(Transaction)
-        if detected_label.present? && entry.transaction.investment_activity_label.blank?
+        if detected_label.present? && entry.transaction.investment_activity_label.blank? &&
+            entry.transaction.enrichable?(:investment_activity_label)
           entry.transaction.assign_attributes(investment_activity_label: detected_label)
         end
 
