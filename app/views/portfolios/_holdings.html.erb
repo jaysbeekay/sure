@@ -1,4 +1,4 @@
-<%# locals: (statement:, period:, as_of:, rows:, sort:, dir:, by:) %>
+<%# locals: (statement:, period:, as_of:, rows:, sort:, dir:, by:, zen:) %>
 
 <%#
   One row per security across every account, sorted by the statement. Every
@@ -61,8 +61,8 @@
           [ header.call(t("portfolios.holdings.columns.value"), "value"), render("shared/holding_value", amount: row.amount, unvalued_positions: row.unvalued_positions), true ],
           [ header.call(t("portfolios.holdings.columns.weight"), "weight"), (row.weight ? number_to_percentage(row.weight, precision: 1) : t("shared.holding_value.unavailable")), false ],
           [ header.call(t("portfolios.holdings.columns.unrealized"), "return"), render("portfolios/holding_unrealized", row: row), false ],
-          [ header.call(t("portfolios.holdings.columns.day_change"), "day_change"), render("portfolios/holding_day_change", row: row), false ]
-        ] %>
+          ([ header.call(t("portfolios.holdings.columns.day_change"), "day_change"), render("portfolios/holding_day_change", row: row), false ] unless zen)
+        ].compact %>
   <% end %>
 
   <% table.with_column(t("portfolios.holdings.columns.accounts"), numeric: true, hide_below: :sm, class: "text-secondary") { |row| row.accounts_count.to_s } %>
@@ -94,7 +94,9 @@
     <%= render "portfolios/holding_unrealized", row: row %>
   <% end %>
 
-  <% table.with_column(header.call(t("portfolios.holdings.columns.day_change"), "day_change"), numeric: true, hide_below: :sm, aria_sort: holdings_aria_sort("day_change", **sorting)) do |row| %>
-    <%= render "portfolios/holding_day_change", row: row %>
+  <% unless zen %>
+    <% table.with_column(header.call(t("portfolios.holdings.columns.day_change"), "day_change"), numeric: true, hide_below: :sm, aria_sort: holdings_aria_sort("day_change", **sorting)) do |row| %>
+      <%= render "portfolios/holding_day_change", row: row %>
+    <% end %>
   <% end %>
 <% end %>
