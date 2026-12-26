@@ -145,6 +145,7 @@ class Assistant::Function::UpdateTransaction < Assistant::Function
     return error("no_changes", "Provide at least one field to update.") if no_changes?(entry_attrs, params)
 
     rule_input = entry.rule_input_snapshot
+    previous_label = transaction.investment_activity_label
     ineligible = nil
 
     Entry.transaction do
@@ -194,9 +195,10 @@ class Assistant::Function::UpdateTransaction < Assistant::Function
       end
 
       # Provider imports reclassify the kind (a transfer flag becomes
-      # funds_movement) and refill a blank activity label whatever their locks,
-      # unless the entry is user-modified, as the web form marks it.
+      # funds_movement) whatever its lock, unless the entry is user-modified,
+      # as the web form marks it.
       entry.mark_user_modified! if kind_changed || label_changed
+      entry.entryable.follow_activity_label!(previous_label) if label_changed
 
       entry.sync_account_later
     end

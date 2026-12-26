@@ -292,6 +292,20 @@ class Assistant::Function::UpdateTransactionTest < ActiveSupport::TestCase
     assert_nil transaction.reload.investment_activity_label
   end
 
+  test "relabelling a synced contribution gives up its kind and category through the next import" do
+    import = { external_id: "broker_deposit_1", amount: -500, currency: "USD", date: Date.current,
+               name: "Tax refund", source: "plaid", investment_activity_label: "Contribution" }
+    adapter = Account::ProviderImportAdapter.new(accounts(:investment))
+    transaction = adapter.import_transaction(**import).transaction
+    assert_equal "investment_contribution", transaction.kind
+
+    @function.call("id" => transaction.id, "investment_activity_label" => "Other")
+    adapter.import_transaction(**import)
+
+    assert_equal [ "Other", "standard", nil ],
+                 transaction.reload.then { |t| [ t.investment_activity_label, t.kind, t.category ] }
+  end
+
   test "locks the investment activity label when tags are set in the same call" do
     transaction = investment_transaction
 

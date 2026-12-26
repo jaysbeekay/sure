@@ -67,9 +67,15 @@ class Transaction < ApplicationRecord
   # rule of the user's set (and still holds) is theirs too: rules don't lock
   # what they set, and a rule run after the kind change would set it again.
   scope :with_stale_contribution_category, -> {
+    with_automatic_contribution_category.where(kind: UNCATEGORIZED_EXCLUDED_KINDS)
+  }
+
+  # Transactions of any kind whose Investment Contributions category neither
+  # the user nor a rule of theirs claims.
+  scope :with_automatic_contribution_category, -> {
     without_user_category_lock
       .joins(:category)
-      .where(kind: UNCATEGORIZED_EXCLUDED_KINDS, categories: { name: Category.all_investment_contributions_names })
+      .where(categories: { name: Category.all_investment_contributions_names })
       .where.not(category_from_sql("rule"))
   }
 
@@ -91,7 +97,12 @@ class Transaction < ApplicationRecord
   # categorizer's lock and claim go with the category it set, leaving the leg
   # as if never categorized. Returns how many it cleared.
   def self.drop_stale_contribution_categories!(scope = all)
-    reassign_category!(scope.with_stale_contribution_category, nil) do |ids|
+    drop_automatic_contribution_categories!(scope.with_stale_contribution_category)
+  end
+
+  # The same for rows of any kind in `scope`.
+  def self.drop_automatic_contribution_categories!(scope)
+    reassign_category!(scope.with_automatic_contribution_category, nil) do |ids|
       where(id: ids).update_all("locked_attributes = locked_attributes - 'category_id'")
       drop_automatic_category_claims!(ids)
     end
@@ -108,6 +119,38 @@ class Transaction < ApplicationRecord
                                 .where("data_enrichments.metadata->>'superseded' IS DISTINCT FROM 'true'")
     enrichments.where(source: "ai").delete_all
     enrichments.where(source: "bayes").drop_metadata_flag!("locked_by_bayes")
+  end
+
+  # The kind an activity label gives a row, or nil when it gives none. Some
+  # providers (SnapTrade for Wealthsimple cash accounts) label every deposit on
+  # a bank account Contribution. There it is salary or another inflow, not
+  # money moving into an investment, so it keeps its own kind.
+  def self.kind_for_activity_label(label, account)
+    if INTERNAL_MOVEMENT_LABELS.include?(label)
+      "funds_movement"
+    elsif label == "Contribution" && (account.investment? || account.crypto?)
+      "investment_contribution"
+    end
+  end
+
+  # Keeps the kind and category an import took from a Contribution label in step
+  # with it, after a user or a rule changed the label from `previous_label`.
+  # Call it once the label is saved and its lock is set, so neither is locked as
+  # if the user had chosen them. Read again under the row lock: a kind or
+  # category the user set since this copy was loaded stays.
+  def follow_activity_label!(previous_label)
+    with_lock do
+      next unless kind_follows_activity_label?(previous_label)
+
+      account = entry.account
+      update!(kind: self.class.kind_for_activity_label(investment_activity_label, account) || "standard")
+      if !investment_contribution?
+        self.class.drop_automatic_contribution_categories!(self.class.where(id: id))
+        reload
+      elsif category_id.nil? && !locked?(:category_id)
+        update!(category: account.family.investment_contributions_category)
+      end
+    end
   end
 
   # Accessors for exchange_rate stored in extra jsonb field
@@ -154,6 +197,23 @@ class Transaction < ApplicationRecord
   validate :exchange_rate_must_be_valid
 
   private
+
+    # Only a synced row's (a split part's parent carries the sync id): a manual
+    # one never took its kind from a label. A transfer decides the kind of its
+    # legs, and of the parts of a split leg. Relabelled Transfer, a contribution
+    # may still be matched, so it keeps its kind until it is relabelled again.
+    def kind_follows_activity_label?(previous_label)
+      account = entry.account
+      parent = entry.parent_entry
+      return false unless (account.investment? || account.crypto?) && (parent || entry).linked?
+      return false if locked?(:kind) || transfer || parent&.entryable&.transfer
+
+      if investment_activity_label == "Contribution"
+        [ "standard", self.class.kind_for_activity_label(previous_label, account) ].include?(kind)
+      else
+        investment_contribution? && previous_label.in?(%w[Contribution Transfer]) && investment_activity_label != "Transfer"
+      end
+    end
 
     # Checked and cleared in the database under the row lock rather than from
     # this record's copy, which may predate a category a categorizer or the

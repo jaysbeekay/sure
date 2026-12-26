@@ -473,6 +473,40 @@ class TransactionsControllerTest < ActionDispatch::IntegrationTest
     assert_select "button[data-label='Sweep In']", text: "Автоперевод (зачисление)"
   end
 
+  # The drawer's Activity Type field and the list's quick-edit badge both send
+  # this request. A later sync must not undo it.
+  test "relabelling a synced deposit takes it out of contributions and expenses for good" do
+    account = @user.family.accounts.create!(name: "Brokerage", owner: @user, balance: 1000, currency: "USD", accountable: Investment.new)
+    deposit = { external_id: "deposit_1", amount: -500, currency: "USD", date: Date.current,
+                name: "Tax refund", source: "snaptrade", investment_activity_label: "Contribution" }
+    entry = Account::ProviderImportAdapter.new(account).import_transaction(**deposit)
+    period = Period.custom(start_date: Date.current, end_date: Date.current)
+    figures = -> do
+      family = Family.find(@user.family_id)
+      [ InvestmentStatement.new(family, user: @user, account_ids: [ account.id ]).totals(period: period).contributions.amount,
+        IncomeStatement.new(family, user: @user).expense_totals(period: period).total ]
+    end
+    before = figures.call
+
+    patch transaction_url(entry), params: { entry: { entryable_attributes: { id: entry.entryable_id, investment_activity_label: "Other" } } }
+
+    assert_equal [ 500, 500 ], before.zip(figures.call).map { |was, now| was - now }
+
+    Account::ProviderImportAdapter.new(account).import_transaction(**deposit)
+
+    assert_equal [ 500, 500 ], before.zip(figures.call).map { |was, now| was - now }
+    assert_equal [ "Other", "standard", nil ],
+                 entry.reload.transaction.then { |t| [ t.investment_activity_label, t.kind, t.category ] }
+
+    # Picked by mistake: choosing Contribution again puts everything back.
+    patch transaction_url(entry), params: { entry: { entryable_attributes: { id: entry.entryable_id, investment_activity_label: "Contribution" } } }
+
+    assert_equal before, figures.call
+    transaction = entry.reload.transaction
+    assert_equal @user.family.investment_contributions_category, transaction.category
+    assert_equal [ true, false, false ], %i[investment_activity_label kind category_id].map { |attr| transaction.locked?(attr) }
+  end
+
   # The form passes its own change action on the currency select; the money
   # field must keep its handleCurrencyChange alongside it, or switching the
   # currency never refreshes the amount's step and precision.
