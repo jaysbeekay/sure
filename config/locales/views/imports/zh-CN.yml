@@ -362,6 +362,7 @@ zh-CN:
       started: 您的导入已在后台开始。
       enqueue_failed: 无法将导入加入队列。尚未发布任何内容，请重试。
       already_claimed: 此导入已在处理中，请稍后再查看。
+      not_publishable: 此导入尚未准备好发布。请检查其账户、行和映射，然后重试。
       max_rows_exceeded: 您的导入超过了最大行数 %{max}。
       guest_new_categories_or_tags: 访客无法创建分类或标签。请将其映射到现有项或留空。
     revert:

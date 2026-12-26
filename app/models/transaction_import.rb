@@ -148,7 +148,7 @@ class TransactionImport < Import
   def apply_template!(import_template)
     return super unless sure_export_csv?(raw_file_str, col_sep)
 
-    update!(template_attributes(import_template).merge(SURE_EXPORT_SETTINGS.stringify_keys, sure_export_labels.stringify_keys))
+    replace_settings!(template_attributes(import_template).merge(SURE_EXPORT_SETTINGS.stringify_keys, sure_export_labels.stringify_keys))
   end
 
   private

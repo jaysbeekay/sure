@@ -55,6 +55,11 @@ class ImportsController < ApplicationController
     # Another publish or a reread got the row lock first; its job is the one
     # that will publish, so this request must not enqueue a second one.
     redirect_to import_path(@import), alert: t(".already_claimed")
+  rescue Import::NotPublishableError
+    # The page this came from is out of date: its rows were dropped when another
+    # tab changed the file or template. For a CSV the import page leads on to the
+    # open step with that step's own message, which replaces this one.
+    redirect_to import_path(@import), alert: t(".not_publishable")
   rescue Import::MaxRowCountExceededError
     redirect_back_or_to import_path(@import), alert: t(".max_rows_exceeded", max: @import.max_row_count)
   rescue Import::InvalidRowDataError => error

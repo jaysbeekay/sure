@@ -5,6 +5,11 @@ class Import < ApplicationRecord
   # refresh rather than queue another job. Subclasses RuntimeError so existing
   # callers that treat an unpublishable import as a runtime failure still do.
   AlreadyClaimedError = Class.new(RuntimeError)
+  # Something the import needs is missing or invalid, its rows for one: the
+  # caller should send the user back to the step that fixes it.
+  # Not SureImport::NotPublishableError, a separate class with the same name that
+  # SureImport#publish_later raises: rescuing one does not catch the other.
+  NotPublishableError = Class.new(RuntimeError)
   EnqueueFailedError = Class.new(StandardError)
   # ArgumentError so a blank date found while reconciling a row still takes the
   # existing "offer it for review" rescue instead of being dropped.
@@ -302,7 +307,7 @@ class Import < ApplicationRecord
       # controller's check and this claim; importing means another job owns it.
       raise AlreadyClaimedError, "Import is already claimed" if importing? || reverting? || complete?
       raise InvalidRowDataError, self.class.blank_date_error_message if blank_dates?
-      raise "Import is not publishable" unless publishable?
+      raise NotPublishableError, "Import is not publishable" unless publishable?
 
       previous_status = status
       update! status: :importing, reread_token: token, claim: "publish"
@@ -660,7 +665,22 @@ class Import < ApplicationRecord
   end
 
   def apply_template!(import_template)
-    update!(template_attributes(import_template))
+    replace_settings!(template_attributes(import_template))
+  end
+
+  # Drops the rows once the file or the settings they were read from change: a
+  # row takes its sign and date format from the import, so an old one would be
+  # published with the new settings. Without rows the import cannot be published
+  # until the configuration step reads the file again.
+  #
+  # Runs under the row lock #publish_later claims with, and leaves rows a job is
+  # reading or has published. Types without a CSV to read keep theirs too, since
+  # that step could not bring them back. The lock reloads the import, so call
+  # this before assigning to it.
+  def discard_stale_rows!
+    with_lock do
+      rows.destroy_all if requires_csv_workflow? && (pending? || failed?)
+    end
   end
 
   def template_attributes(import_template)
@@ -718,6 +738,13 @@ class Import < ApplicationRecord
   end
 
   private
+    def replace_settings!(settings)
+      transaction do
+        discard_stale_rows!
+        update!(settings)
+      end
+    end
+
     # Only give the claim back if this attempt still owns it. A reread or a
     # later publish that took over in the meantime keeps its own claim.
     def release_publish_claim!(previous_status, token)
