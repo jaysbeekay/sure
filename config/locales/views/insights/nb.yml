@@ -38,6 +38,7 @@ nb:
       bill_not_covered: "Regninger"
       loan_payment_change: "Terminbeløp"
       bank_fees: "Gebyrer"
+      spending_pace: "Forbrukstempo"
       fixed_commitments_ratio: "Faste utgifter"
     meta:
       next_n_days:
@@ -60,6 +61,7 @@ nb:
         other: ingen aktivitet på %{count} dager
       vs_previous_three_months: "mot de tre foregående månedene"
       of_income: "av inntekten"
+      over_budget: "over budsjettet"
       short_on: "mangler %{date}"
       fee_charges:
         one: "%{count} gebyr"
@@ -100,6 +102,9 @@ nb:
         up: "Terminbeløpet på %{account} øker"
         down: "Terminbeløpet på %{account} synker"
       bank_fees: "Gebyrer på %{account}"
+      spending_pace:
+        approaching: "Forbruket ditt ligger foran budsjettempoet"
+        over: "Du er over budsjettet denne måneden"
       fixed_commitments_ratio:
         up: "Faste utgifter tar en større del av inntekten din"
         over_half: "Faste utgifter tar nå halvparten av inntekten din eller mer"
@@ -126,6 +131,9 @@ nb:
       loan_payment_change:
         up: "Terminbeløpet på %{account} endres fra %{previous_payment} til %{new_payment} %{effective_on}, %{change_pct} % mer, ifølge lånets nedbetalingsplan og de registrerte rentene."
         down: "Terminbeløpet på %{account} endres fra %{previous_payment} til %{new_payment} %{effective_on}, %{change_pct} % mindre, ifølge lånets nedbetalingsplan og de registrerte rentene."
+      spending_pace:
+        approaching: "Du har brukt %{spent_pct} % av budsjettet på %{budgeted}, og %{elapsed_pct} % av måneden har gått. I dette tempoet bruker du rundt %{projected_spend}."
+        over: "Du har brukt %{spent} mot et budsjett på %{budgeted}, altså %{over_by} over."
       bank_fees:
         recurring: "%{account} hadde %{amount} i gebyrer de siste %{days} dagene."
         new: "%{account} hadde %{amount} i gebyrer de siste %{days} dagene, etter ingen i de %{days} dagene før."
