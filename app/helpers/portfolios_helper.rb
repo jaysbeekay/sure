@@ -118,6 +118,34 @@ module PortfoliosHelper
     plan.rows.map { |row| "#{asset_class_name(row.bucket)}: #{rebalance_action(row)} #{format_money(row.amount)}" }.join("\n")
   end
 
+  # What stops the panel, each named once: Portfolio::RebalancePlan::Trades
+  # repeats its plan's errors as its own.
+  def rebalance_errors(plan, trades)
+    plan.errors.full_messages + trades.errors.full_messages_for(:minimum)
+  end
+
+  # Why the trades fall short of the plan: what could not be traded, then the
+  # cash that is left, which the plan may also mean to keep.
+  def rebalance_trade_notes(trades)
+    notes = trades.skipped.map do |skip|
+      t("portfolios.rebalance_plan.trades.#{skip.reason}", name: skip.security&.ticker || asset_class_name(skip.bucket), amount: format_money(skip.amount))
+    end
+    notes << t("portfolios.rebalance_plan.trades.left_as_cash", amount: format_money(trades.residual)) if trades.residual.amount.positive?
+    notes
+  end
+
+  def rebalance_trades_csv(trades)
+    CSV.generate do |csv|
+      csv << CsvSanitizer.sanitize_row(%i[action security name shares price amount currency].map { |column| t("portfolios.rebalance_plan.trades.columns.#{column}") })
+      trades.rows.each do |row|
+        csv << CsvSanitizer.sanitize_row([
+          t("portfolios.rebalance_plan.actions.#{row.side}"), row.security.ticker, row.security.name,
+          row.quantity.to_s("F"), row.price.amount.round(8).to_s("F"), row.amount.amount.to_s("F"), row.amount.currency.iso_code
+        ])
+      end
+    end
+  end
+
   # Why a valid plan has no rows. With nothing classified held there is no mix
   # to be at its targets, only cash to split by them.
   def rebalance_nothing_to_do(plan)

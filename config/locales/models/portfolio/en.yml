@@ -4,6 +4,8 @@ en:
     attributes:
       portfolio/rebalance_plan:
         cash: New cash
+      portfolio/rebalance_plan/trades:
+        minimum: Smallest trade
     errors:
       models:
         portfolio/allocation_targets:

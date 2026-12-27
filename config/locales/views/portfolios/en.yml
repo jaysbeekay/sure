@@ -189,6 +189,7 @@ en:
       copied: Copied
       copy: Copy as text
       explainer: Amounts by asset class that move your whole portfolio towards its targets. Holdings that are not classified are left alone, and taxes and fees are not counted.
+      minimum: Smallest trade
       no_cash: There is no cash to invest. Enter an amount of new cash to see where it should go.
       on_target: Your portfolio is already at its targets, so there is nothing to buy or sell.
       strategies:
@@ -196,7 +197,25 @@ en:
         hybrid: Buy and sell
       strategy: How to reach the targets
       title: Rebalance plan
+      trades:
+        all_too_small: No trade is large enough to make.
+        columns:
+          action: Action
+          amount: Amount
+          currency: Currency
+          name: Name
+          price: Price
+          security: Security
+          shares: Shares
+        download: Download CSV
+        explainer: Each class amount is split over what you already hold in it, by value, at the price your holdings were last valued at.
+        left_as_cash: "%{amount} is left as cash."
+        none: There is nothing to trade.
+        nothing_held: "%{name}: %{amount} to buy, but you hold nothing with a price in this class."
+        title: Trades
+        too_small: "%{name}: %{amount} is too small to trade."
       update: Update plan
+      whole_shares: Whole shares only
     sections:
       accounts: Accounts
       comparison: Account comparison
