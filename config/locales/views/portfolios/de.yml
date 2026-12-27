@@ -186,6 +186,7 @@ de:
       copied: Kopiert
       copy: Als Text kopieren
       explainer: Beträge je Anlageklasse, die dein gesamtes Portfolio seinen Zielen näher bringen. Nicht klassifizierte Bestände bleiben unberührt, Steuern und Gebühren sind nicht eingerechnet.
+      minimum: Kleinster Handel
       no_cash: Es ist kein Geld zum Anlegen da. Gib einen Betrag ein, um zu sehen, wohin er fließen sollte.
       on_target: Dein Portfolio ist bereits auf seinen Zielen, es gibt also nichts zu kaufen oder zu verkaufen.
       strategies:
@@ -193,7 +194,25 @@ de:
         hybrid: Kaufen und verkaufen
       strategy: Weg zu den Zielen
       title: Umschichtungsplan
+      trades:
+        all_too_small: Kein Handel ist groß genug.
+        columns:
+          action: Aktion
+          amount: Betrag
+          currency: Währung
+          name: Name
+          price: Kurs
+          security: Wertpapier
+          shares: Anteile
+        download: CSV herunterladen
+        explainer: Jeder Betrag wird nach Wert auf das verteilt, was du in der Klasse schon hältst, zu dem Kurs, mit dem deine Bestände zuletzt bewertet wurden.
+        left_as_cash: "%{amount} bleiben als Guthaben übrig."
+        none: Es gibt nichts zu handeln.
+        nothing_held: "%{name}: %{amount} zu kaufen, aber du hältst in dieser Klasse nichts, für das ein Kurs bekannt ist."
+        title: Handel
+        too_small: "%{name}: %{amount} ist zu wenig für einen Handel."
       update: Plan aktualisieren
+      whole_shares: Nur ganze Anteile
     sections:
       accounts: Konten
       comparison: Kontenvergleich

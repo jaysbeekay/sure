@@ -294,6 +294,28 @@ class PortfoliosTest < ApplicationSystemTestCase
     assert_current_path portfolio_path
   end
 
+  test "asking for parts of a share changes the trades and keeps the rest" do
+    @user.family.accounts.destroy_all
+    account = @user.family.accounts.create!(name: "Broker", balance: 400, currency: "USD", accountable: Investment.new, owner: @user)
+    security = Security.create!(ticker: "PART", name: "Part fund", exchange_operating_mic: "XNAS", offline: true, asset_class: "equity")
+    account.holdings.create!(security: security, date: Date.current, qty: 10, price: 40, amount: 400, currency: "USD")
+    Portfolio::AllocationTargets.new(weights: { equity: 100 }).save_for(@user)
+    visit portfolio_path
+    click_link I18n.t("portfolios.targets.plan")
+
+    within "#portfolio-rebalance-plan" do
+      fill_in "cash", with: "100"
+      click_button I18n.t("portfolios.rebalance_plan.update")
+      assert_selector "#portfolio-rebalance-trades-table", text: "Buy 2 $80.00", normalize_ws: true
+
+      find("label", text: I18n.t("portfolios.rebalance_plan.whole_shares")).click
+      click_button I18n.t("portfolios.rebalance_plan.update")
+      assert_selector "#portfolio-rebalance-trades-table", text: "Buy 2.5 $100.00", normalize_ws: true
+      assert_field "cash", with: "100.00"
+      assert_selector "a[href*='whole_shares=0']", text: I18n.t("portfolios.rebalance_plan.trades.download")
+    end
+  end
+
   # A finished sync refreshes the page with a morph.
   test "a page refresh keeps the open plan and the cash it was made with" do
     Portfolio::AllocationTargets.new(weights: { equity: 60, fixed_income: 40 }).save_for(@user)

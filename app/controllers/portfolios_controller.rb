@@ -85,7 +85,20 @@ class PortfoliosController < ApplicationController
       cash: params[:cash].presence || 0
     )
 
-    render status: @plan.valid? ? :ok : :unprocessable_entity
+    @trades = Portfolio::RebalancePlan::Trades.new(
+      @plan,
+      whole_shares: params[:whole_shares] != "0",
+      minimum: params[:minimum].presence || 0
+    )
+
+    respond_to do |format|
+      format.html { render status: @trades.valid? ? :ok : :unprocessable_entity }
+      format.csv do
+        next head(:unprocessable_entity) unless @trades.valid?
+
+        send_data helpers.rebalance_trades_csv(@trades), filename: "rebalance_trades_#{Date.current.strftime("%Y%m%d")}.csv", type: "text/csv"
+      end
+    end
   end
 
   private

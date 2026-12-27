@@ -7,6 +7,8 @@ de:
         weights: Gewichtung
       portfolio/rebalance_plan:
         cash: Neues Geld
+      portfolio/rebalance_plan/trades:
+        minimum: Kleinster Handel
     errors:
       models:
         portfolio/allocation_targets:

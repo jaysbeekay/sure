@@ -5,9 +5,10 @@
       <p class="text-xs text-secondary"><%= t(".explainer") %></p>
     </div>
 
-    <% if @plan.errors.any? %>
+    <% errors = rebalance_errors(@plan, @trades) %>
+    <% if errors.any? %>
       <div class="px-4">
-        <%= render DS::Alert.new(message: @plan.errors.full_messages.to_sentence, variant: :error, live: :assertive) %>
+        <%= render DS::Alert.new(message: errors.to_sentence, variant: :error, live: :assertive) %>
       </div>
     <% end %>
 
@@ -17,7 +18,7 @@
       <%= hidden_field_tag :strategy, @plan.strategy, id: nil %>
 
       <div class="flex flex-wrap items-center gap-3">
-        <div class="grow max-w-xs">
+        <div class="grow basis-48 max-w-xs">
           <%= form.money_field :cash,
                 label: t(".cash"),
                 value: (@plan.cash unless @plan.errors.include?(:cash)),
@@ -26,6 +27,20 @@
                 min: 0,
                 default_currency: @plan.drift.statement.family.currency,
                 hide_currency: true %>
+        </div>
+        <div class="grow basis-48 max-w-xs">
+          <%= form.money_field :minimum,
+                label: t(".minimum"),
+                value: (@trades.minimum unless @trades.errors.include?(:minimum)),
+                blank_zero: true,
+                placeholder: "0",
+                min: 0,
+                default_currency: @plan.drift.statement.family.currency,
+                hide_currency: true %>
+        </div>
+        <div class="flex items-center gap-2">
+          <%= render DS::Toggle.new(id: "rebalance_whole_shares", name: "whole_shares", checked: @trades.whole_shares) %>
+          <%= label_tag "rebalance_whole_shares", t(".whole_shares"), class: "text-sm text-primary" %>
         </div>
         <%# First of the submit buttons, so Enter in the amount presses it. %>
         <%= render DS::Button.new(text: t(".update"), variant: :secondary, type: :submit) %>
@@ -49,6 +64,49 @@
       <div class="px-4">
         <%= render DS::Button.new(text: t(".copy"), variant: :secondary, icon: "copy", data: { action: "clipboard#copy" }) %>
       </div>
+
+      <% if @trades.valid? %>
+        <div id="portfolio-rebalance-trades" class="space-y-4">
+          <div class="px-4 space-y-1">
+            <h3 class="text-sm font-medium text-primary"><%= t(".trades.title") %></h3>
+            <p class="text-xs text-secondary"><%= t(".trades.explainer") %></p>
+          </div>
+
+          <% if @trades.rows.any? %>
+            <%= render DS::Table.new(rows: @trades.rows, inset: true, id: "portfolio-rebalance-trades-table", label: t(".trades.title")) do |table| %>
+              <% table.with_column(t(".trades.columns.security"), row_header: true) do |row| %>
+                <p><%= row.security.ticker %></p>
+                <% if row.security.name.present? && row.security.name != row.security.ticker %>
+                  <p class="text-xs text-secondary font-normal wrap-anywhere"><%= row.security.name %></p>
+                <% end %>
+              <% end %>
+              <% table.with_column(t(".columns.action"), class: "privacy-sensitive") { |row| "#{t(".actions.#{row.side}")} #{format_quantity(row.quantity, exact: true)}" } %>
+              <% table.with_column(t(".columns.amount"), numeric: true, class: "privacy-sensitive") { |row| format_money(row.amount) } %>
+            <% end %>
+          <% else %>
+            <p class="px-4 text-sm text-secondary"><%= t(".trades.#{@trades.skipped.any? && @trades.skipped.all? { |skip| skip.reason == :too_small } ? "all_too_small" : "none"}") %></p>
+          <% end %>
+
+          <% notes = rebalance_trade_notes(@trades) %>
+          <% if notes.any? %>
+            <ul id="portfolio-rebalance-notes" class="px-4 space-y-1 text-xs text-secondary privacy-sensitive">
+              <% notes.each do |note| %>
+                <li><%= note %></li>
+              <% end %>
+            </ul>
+          <% end %>
+
+          <% if @trades.rows.any? %>
+            <div class="px-4">
+              <%= render DS::Link.new(
+                    text: t(".trades.download"), variant: :secondary, icon: "download",
+                    href: rebalance_plan_portfolio_path(format: :csv, **params.permit(:cash, :strategy, :whole_shares, :minimum)),
+                    data: { turbo: false }
+                  ) %>
+            </div>
+          <% end %>
+        </div>
+      <% end %>
     <% elsif @plan.errors.none? %>
       <p class="px-4 text-sm text-secondary"><%= rebalance_nothing_to_do(@plan) %></p>
     <% end %>
