@@ -9,6 +9,16 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     @statement = InvestmentStatement.new(@family, user: nil)
   end
 
+  # Stored in percent, passed as the fraction the engine reads. Unset stays
+  # unset: no rate is not a zero rate.
+  test "performance reads the family's risk-free rate as a fraction" do
+    assert_nil @statement.performance.risk_free_rate
+
+    @family.update!(risk_free_rate_percent: BigDecimal("4.35"))
+
+    assert_equal BigDecimal("0.0435"), InvestmentStatement.new(@family).performance.risk_free_rate
+  end
+
   test "portfolio_value and cash_balance with a single-currency family" do
     create_investment_account(balance: 1000, cash_balance: 100)
 
@@ -2050,16 +2060,6 @@ class InvestmentStatementTest < ActiveSupport::TestCase
       assert_equal expected.start_date, @statement.performance.period.start_date
       assert_equal expected.start_date, @statement.return_scopes.fetch(account.id).period.start_date
     end
-  end
-
-  # Stored in percent, passed as the fraction the engine reads. Unset stays
-  # unset: no rate is not a zero rate.
-  test "performance reads the family's risk-free rate as a fraction" do
-    assert_nil @statement.performance.risk_free_rate
-
-    @family.update!(risk_free_rate_percent: BigDecimal("4.35"))
-
-    assert_equal BigDecimal("0.0435"), InvestmentStatement.new(@family).performance.risk_free_rate
   end
 
   # Documented as keyed by account id; callers look scopes up by id.

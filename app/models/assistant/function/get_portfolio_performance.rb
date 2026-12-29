@@ -129,10 +129,10 @@ class Assistant::Function::GetPortfolioPerformance < Assistant::Function
     def drivers(values)
       return nil if values.blank?
 
-      # Every driver is an amount except suppressed_days, a count of days left
-      # out of the series, which is passed through as a number.
+      # Every driver is an amount except the two counts of days, which are passed
+      # through as numbers.
+      counts = %i[suppressed_days unvalued_journal_days]
       values = values.to_h
-      values.except(:suppressed_days).transform_values { |amount| money(amount) }
-        .merge(values.slice(:suppressed_days))
+      values.except(*counts).transform_values { |amount| money(amount) }.merge(values.slice(*counts))
     end
 end

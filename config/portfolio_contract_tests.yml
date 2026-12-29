@@ -280,10 +280,11 @@ P41:
       - a disposal below cost is a loss, reported as a magnitude with a negative net
       - a disposal after an account's cut-off date does not count
       - the query count does not grow with disposals whose stored cost basis has buys behind it
-  - file: test/controllers/portfolios_controller_test.rb
-    class: PortfoliosControllerTest
+  - file: test/controllers/portfolios_realized_gains_test.rb
+    class: PortfoliosRealizedGainsTest
     tests:
-      - the realised gains section renders its total, summary and exclusion alert
+      - the section prints the net, the number of sales and a bar pair for each month
+      - a period whose every sale is unmeasurable names them and prints no total
   - file: test/controllers/reports_controller_test.rb
     class: ReportsControllerTest
     tests:

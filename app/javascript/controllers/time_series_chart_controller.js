@@ -8,14 +8,6 @@ const parseLocalDate = d3.timeParse("%Y-%m-%d");
 export default class extends Controller {
   static values = {
     data: Object,
-    // Optional. When given, the chart draws one line per entry instead of the
-    // single trendline, and `data` is ignored. Each entry is
-    // { label, values: [{ date, value }] }.
-    //
-    // D6: this controller is extended rather than the loan payoff chart being
-    // generalised. Every existing caller passes `data` only, takes the branch
-    // below that this does not touch, and is unaffected.
-    series: Array,
     // Optional. A second line drawn dashed beside the trendline, on the same
     // scales, and added to its tooltip with its difference from the
     // trendline: { label, difference_label, values: [{ date, value,
@@ -23,6 +15,11 @@ export default class extends Controller {
     // account chart's Total value view passes it; every other caller
     // takes the single-line path unchanged.
     comparison: Object,
+    // Optional. Several lines of equal standing in place of the trendline, one
+    // per entry, on shared scales: { color, values: [{ date, value }] }. A null
+    // value breaks the line. `data` and `comparison` are then ignored, and there is no tooltip or range
+    // selection: the caller's legend names the lines.
+    series: Array,
     strokeWidth: { type: Number, default: 2 },
     useLabels: { type: Boolean, default: true },
     useTooltip: { type: Boolean, default: true },
@@ -35,33 +32,16 @@ export default class extends Controller {
     resetParams: { type: Array, default: [] },
   };
 
-  // Distinguishable without relying on hue alone being readable: the portfolio
-  // line is drawn first and darkest, so "the whole thing" reads as the baseline
-  // the others are compared against.
-  //
-  // The baseline is `currentColor` and not a gray, because the mount carries
-  // `text-primary` and that token is the one the design system flips: gray-900
-  // on light, white on dark. The literal `var(--color-gray-900)` has no dark
-  // override, and in dark mode `--color-container` IS gray-900, so the line
-  // every other line is read against was painted the background it sat on.
-  static SERIES_COLORS = [
-    "currentColor",
-    "var(--color-blue-500)",
-    "var(--color-green-600)",
-    "var(--color-yellow-600)",
-    "var(--color-destructive)",
-    "var(--color-gray-400)",
-  ];
-
   _d3SvgMemo = null;
   _d3GroupMemo = null;
+  _d3XScaleMemo = null;
   _d3YScaleMemo = null;
   _d3Tooltip = null;
   _d3InitialContainerWidth = 0;
   _d3InitialContainerHeight = 0;
   _normalDataPoints = [];
-  _multiSeries = [];
   _settledResize = null;
+  _seriesLines = [];
   _comparisonPoints = [];
   _comparisonByTime = new Map();
   _yExtent = [0, 0];
@@ -139,24 +119,22 @@ export default class extends Controller {
   }
 
   _normalizeDataPoints() {
-    this._multiSeries = (this.seriesValue || [])
-      .map((s) => ({
-        label: s.label,
-        points: (s.values || []).map((d) => ({
-          date: parseLocalDate(d.date),
-          date_formatted: d.date_formatted,
-          value: d.value,
-        })),
-      }))
-      .filter((s) => s.points.length >= 2);
+    this._seriesLines = this.seriesValue.map((line) => ({
+      color: line.color,
+      points: line.values.map((d) => ({
+        date: parseLocalDate(d.date),
+        value: d.value,
+      })),
+    }));
 
-    // The scales read _normalDataPoints, so in multi-series mode it carries
-    // every line's points. That is what makes one x domain and one y domain
-    // cover all of them -- and it means the "fewer than two points" empty
-    // state below keeps working without knowing which mode it is in.
-    if (this._multiSeries.length > 0) {
-      this._normalDataPoints = this._multiSeries.flatMap((s) => s.points);
-      this._yExtent = d3.extent(this._normalDataPoints, this._getDatumValue);
+    // The scales and the date labels read _normalDataPoints, so it holds every
+    // line's points.
+    if (this._seriesLines.length > 0) {
+      this._normalDataPoints = this._seriesLines.flatMap((line) => line.points);
+      this._yExtent = d3.extent(
+        this._normalDataPoints.filter((d) => d.value !== null),
+        this._getDatumValue,
+      );
       return;
     }
 
@@ -192,6 +170,7 @@ export default class extends Controller {
   }
 
   _draw() {
+    this._d3XScaleMemo = null;
     this._d3YScaleMemo = null;
 
     // Guard against unmeasurable dimensions (e.g., when the container is
@@ -205,35 +184,11 @@ export default class extends Controller {
 
     if (this._normalDataPoints.length < 2) {
       this._drawEmpty();
-    } else if (this._multiSeries.length > 0) {
-      this._drawMultiSeries();
+    } else if (this._seriesLines.length > 0) {
+      this._drawSeriesLines();
     } else {
       this._drawChart();
     }
-  }
-
-  // One plain line per series, sharing the x and y scales built from all of
-  // them. Deliberately none of the single-series machinery: no gradient split
-  // (it colours one line by its own direction, which says nothing when there
-  // are six), no trendline fill, and no hover tooltip -- comparing shapes is
-  // what this chart is for, and a tooltip that can only report one series at a
-  // time invites reading it as the answer.
-  _drawMultiSeries() {
-    const colors = this.constructor.SERIES_COLORS;
-
-    this._multiSeries.forEach((series, index) => {
-      this._d3Group
-        .append("path")
-        .datum(series.points)
-        .attr("fill", "none")
-        .attr("stroke", colors[index % colors.length])
-        .attr("stroke-width", this.strokeWidthValue)
-        .attr("stroke-linejoin", "round")
-        .attr("stroke-linecap", "round")
-        .attr("d", this._d3Line);
-    });
-
-    if (this.useLabelsValue) this._drawXAxisLabels();
   }
 
   _drawEmpty() {
@@ -299,6 +254,24 @@ export default class extends Controller {
     if (this.useTooltipValue || this.selectableValue) {
       this._drawInteractionOverlay();
     }
+  }
+
+  // Drawn last to first, so the first line is on top where two cross.
+  _drawSeriesLines() {
+    for (const line of [...this._seriesLines].reverse()) {
+      this._d3Group
+        .append("path")
+        .datum(line.points)
+        .attr("data-chart-series", "")
+        .attr("fill", "none")
+        .attr("stroke", line.color)
+        .attr("stroke-width", this.strokeWidthValue)
+        .attr("stroke-linejoin", "round")
+        .attr("stroke-linecap", "round")
+        .attr("d", this._d3Line.defined((d) => d.value !== null));
+    }
+
+    if (this.useLabelsValue) this._drawXAxisLabels();
   }
 
   _drawTrendline() {
@@ -481,12 +454,7 @@ export default class extends Controller {
       .call(
         d3
           .axisBottom(this._d3XScale)
-          // d3.extent, not first-and-last. In multi-series mode
-          // _normalDataPoints is every line's points concatenated, so it is not
-          // globally ordered and the last element can be an earlier date than
-          // the true maximum -- the axis would then end on a label the x-scale
-          // does not end on. The scale itself already uses extent.
-          .tickValues(d3.extent(this._normalDataPoints, (d) => d.date))
+          .tickValues(this._d3XScale.domain())
           .tickSize(0)
           .tickFormat(d3.timeFormat("%b %d, %Y")),
       )
@@ -1163,20 +1131,6 @@ export default class extends Controller {
   };
 
   _extractNumericValue = (numeric) => {
-    // Missing is NaN, not zero. `Number(null)` is 0, so a null value would plot
-    // on the axis as a real zero and compare as one -- a gap in a series
-    // reading as a crash to nothing.
-    //
-    // NaN is not free either, and this is narrower than it looks: `d3.min`,
-    // `d3.max` and `d3.extent` ignore NaN, so the y-domain is honest, but
-    // `d3.line()` and `d3.area()` write it straight into the path
-    // (`line()([[0,1],[1,NaN],[2,3]])` is "M0,1L1,NaNL2,3"), which is an
-    // invalid path rather than a gap. Nothing this PR renders emits null, so no
-    // series reaches that yet; the PR that first does adds
-    // `.defined((d) => !Number.isNaN(this._getDatumValue(d)))` to both
-    // generators.
-    if (numeric === null || numeric === undefined) return Number.NaN;
-
     if (typeof numeric === "object" && "amount" in numeric) {
       return Number(numeric.amount);
     }
@@ -1184,13 +1138,6 @@ export default class extends Controller {
   };
 
   _extractFormattedValue = (numeric) => {
-    // Guarded first, for the same reason its numeric twin is: `typeof null` is
-    // "object", so `"formatted" in null` is a TypeError rather than a false,
-    // and the tooltip would throw on the null the numeric branch is built to
-    // survive. Unreachable today -- no producer emits one -- and the two
-    // helpers reading the same datum must not disagree about what it can hold.
-    if (numeric === null || numeric === undefined) return "";
-
     if (typeof numeric === "object" && "formatted" in numeric) {
       return numeric.formatted;
     }
@@ -1264,14 +1211,16 @@ export default class extends Controller {
       .y((d) => this._d3YScale(this._getDatumValue(d)));
   }
 
+  // Both scales are built once per draw: the line generator reads them for
+  // every point.
   get _d3XScale() {
-    return d3
+    this._d3XScaleMemo ??= d3
       .scaleTime()
       .rangeRound([0, this._d3ContainerWidth])
       .domain(d3.extent(this._normalDataPoints, (d) => d.date));
+    return this._d3XScaleMemo;
   }
 
-  // Built once per draw: the line generator reads it for every point.
   get _d3YScale() {
     this._d3YScaleMemo ??= this._buildYScale();
     return this._d3YScaleMemo;

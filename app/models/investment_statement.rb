@@ -192,8 +192,8 @@ class InvestmentStatement
   end
 
   # Allocation of the portfolio grouped by a classification column of the
-  # security, by :account, :currency or :kind (cash, crypto, standard), or by
-  # :security (the #allocation roll-up).
+  # security, by :account, :currency or :kind (cash, crypto, standard), by the
+  # family's own :tag, or by :security (the #allocation roll-up).
   # Every grouping measures the same portfolio: the holdings plus each
   # account's cash -- its balance less its holdings, positive only
   # (`positive_account_cash`) -- placed where the grouping says cash belongs.
@@ -808,6 +808,39 @@ class InvestmentStatement
     )
   end
 
+  # The accounts worth comparing with the whole portfolio over the period: the
+  # largest `limit` by their value on its last day, in the family currency.
+  #
+  # From the historical scope, as #performance is, less any account whose
+  # history stops before that day. Such an account counts in the portfolio's
+  # return, but its line would end before the one it is compared with.
+  #
+  # Less, too, any account a line cannot be drawn for: fewer than two days of
+  # balances in the period, which support no return, or nothing held on any.
+  #
+  # An account whose currency has no stored rate cannot be ranked and comes
+  # after every one that can: zero is a value, not knowing is not. Name and then
+  # id settle a tie, so the same accounts come back every time.
+  #
+  # A fixed number of queries, whatever the number of accounts, and none that
+  # asks a provider for a rate: this runs in a page view.
+  def comparison_accounts(period:, limit: 5)
+    closing_date = [ period.end_date, Date.current ].min
+    cutoffs = historical_scope.active_until_dates
+    open = historical_scope.accounts.reject { |account| cutoffs[account.id]&.before?(closing_date) }
+    drawable = balances_in_own_currency(open).where(date: period.date_range).group(:account_id)
+      .having("COUNT(*) >= 2 AND BOOL_OR(balances.start_balance > 0 OR balances.end_balance > 0)").pluck(:account_id)
+    candidates = open.select { |account| drawable.include?(account.id) }
+    return candidates.first(limit) if candidates.size < 2
+
+    values = closing_values(candidates, closing_date)
+
+    candidates.sort_by { |account|
+      value = values[account.id]
+      [ value ? 0 : 1, -(value || 0), account.name, account.id ]
+    }.first(limit)
+  end
+
   # Investment accounts
   def investment_accounts
     @investment_accounts ||= account_scope ? all_investment_accounts.where(id: account_scope) : all_investment_accounts
@@ -976,6 +1009,22 @@ class InvestmentStatement
                     .reject { |c| c == family.currency }
         ExchangeRate.rates_for(foreign, to: family.currency, date: Date.current)
       end
+    end
+
+    # Each account's last balance on or before the date, in the family currency
+    # at a stored rate: { account_id => amount }, nil without one.
+    def closing_values(accounts, date)
+      connection = Balance.connection
+      rate = ExchangeRate.rate_sql(from: "balances.currency", to: connection.quote(family.currency), on: "DATE #{connection.quote(date)}")
+
+      balances_in_own_currency(accounts).where(date: ..date).order(:account_id, date: :desc)
+        .pluck(Arel.sql("DISTINCT ON (balances.account_id) balances.account_id"), Arel.sql("balances.end_balance * (#{rate})"))
+        .to_h
+    end
+
+    # Rows left in another currency by a currency change do not count.
+    def balances_in_own_currency(accounts)
+      Balance.joins(:account).where(account_id: accounts.map(&:id)).where("balances.currency = accounts.currency")
     end
 
     # Unwrap Money first because this codebase's Money (lib/money.rb) ignores
@@ -1367,68 +1416,47 @@ class InvestmentStatement
       @ambiguous_constituent_tickers ||= Set.new
     end
 
-    # Grouping by the household's own scheme rather than by a taxonomy everyone
-    # shares. Scoped to `family.tags`, which is what keeps one family's scheme off
-    # another's chart -- the security row itself is shared.
+    # Value by the family's own tags. A security can carry several, so a holding
+    # is split equally between its tags: counting it once per tag would make the
+    # segments sum to more than the portfolio. The last tag by name takes the
+    # remainder, so the parts sum to the holding exactly.
     #
-    # Unlike a taxonomy, a security may carry SEVERAL tags, and that has to be
-    # resolved rather than waved through. Counting the holding once per tag makes
-    # the segments sum to more than the portfolio, and this section renders as a
-    # donut: segments that overrun the total draw a chart that is simply wrong,
-    # and `allocation_by` is covered by an invariant test asserting every grouping
-    # adds up to the same total: holdings plus each account's positive cash.
-    #
-    # So a multi-tagged holding is SPLIT evenly across its tags. "Half in pension,
-    # half in tech bet" is an answer a reader can act on; a donut summing to 140%
-    # is not.
-    #
-    # Account cash is carried the same way the classification groupings carry it,
-    # under UNCLASSIFIED -- cash is not tagged, and leaving it out would drop it
-    # from this grouping alone.
+    # An untagged holding and account cash, which has no tag, are UNCLASSIFIED.
     def allocation_by_tag
-      family_tags = family.tags.index_by(&:id)
       grouped = Hash.new(0)
       names = { UNCLASSIFIED => UNCLASSIFIED }
-
-      # One query for every security in scope rather than one per holding.
-      # `holding.security.taggings` lazy-loads, so the obvious loop is an N+1 --
-      # measured at 19 queries against 5 for `sector` on 13 holdings.
-      tag_ids_by_security = Tagging
-        .where(taggable_type: "Security", taggable_id: current_holdings.map(&:security_id).uniq)
-        .where(tag_id: family_tags.keys)
-        .pluck(:taggable_id, :tag_id)
-        .group_by(&:first)
-        .transform_values { |rows| rows.map(&:last) }
+      tags = tags_by_security
 
       allocatable_holdings.each do |holding|
         value = convert_to_family_currency(holding.amount, holding.currency)
-        ids = tag_ids_by_security.fetch(holding.security_id, [])
+        *others, last = tags[holding.security_id]
 
-        if ids.empty?
+        if last.nil?
           grouped[UNCLASSIFIED] += value
           next
         end
 
-        # The last slice takes the remainder rather than another `share`.
-        # BigDecimal division of a value that does not divide evenly leaves the
-        # parts summing to slightly more than the whole -- 2150 over three tags
-        # came back as 2150.000000000000000000000000000001 -- and an allocation
-        # whose parts do not add back to the portfolio is wrong even when the
-        # gap is 1e-27. The invariant tests could not see it: they compare
-        # groupings with a 0.01 delta, which is exactly where a lost or gained
-        # fraction hides. Raised by Codacy on #201.
-        share = value / ids.length
-        ids.each_with_index do |id, index|
-          key = id.to_s
-          portion = index == ids.length - 1 ? value - (share * (ids.length - 1)) : share
-          grouped[key] += portion
-          names[key] = family_tags[id].name
-        end
+        share = value / (others.size + 1)
+        others.each { |tag| grouped[tag.id] += share }
+        grouped[last.id] += value - share * others.size
+        [ *others, last ].each { |tag| names[tag.id] = tag.name }
       end
 
       grouped[UNCLASSIFIED] += account_cash_total if account_cash_total.positive?
 
       build_segments(grouped.map { |key, value| [ key, names[key], value ] })
+    end
+
+    # The family's tags on each held security, by name. Read from `family.tags`
+    # because the security row is shared, so its taggings include other
+    # families' tags. One query for the portfolio.
+    def tags_by_security
+      family.tags
+        .joins(:taggings)
+        .where(taggings: { taggable_type: "Security", taggable_id: allocatable_holdings.map(&:security_id).uniq })
+        .alphabetically
+        .select("tags.*", "taggings.taggable_id AS security_id")
+        .group_by(&:security_id)
     end
 
     # Sub-classes inside one asset class. Cash is carried here too: it belongs

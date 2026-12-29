@@ -36,6 +36,7 @@ class Assistant::Function::PortfolioToolsTest < ActiveSupport::TestCase
     # A count of days, not money: formatted as an amount it read "$0.00".
     assert_equal expected.drivers.to_h[:suppressed_days], result[:drivers][:suppressed_days]
     assert_kind_of Integer, result[:drivers][:suppressed_days]
+    assert_kind_of Integer, result[:drivers][:unvalued_journal_days]
     assert_equal expected.rate_missing?, result[:rate_missing]
   end
 
