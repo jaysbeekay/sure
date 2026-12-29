@@ -46,6 +46,7 @@ id:
       budget_at_risk: Anggaran
       budget_on_track: Anggaran
       maintained_goal_depleted: Dana cadangan
+      spending_pace: "Laju pengeluaran"
       bill_not_covered: "Tagihan"
       loan_payment_change: "Pembayaran pinjaman"
       bank_fees: "Biaya"
@@ -70,6 +71,7 @@ id:
       idle_days:
         one: menganggur %{count} hari
         other: menganggur %{count} hari
+      over_budget: "melebihi anggaran"
       of_income: "dari pendapatan"
       short_on: "kurang pada %{date}"
       fee_charges:
@@ -106,6 +108,9 @@ id:
         one: Satu kategori perlu perhatian dalam anggaran Anda
         other: "%{count} kategori perlu perhatian dalam anggaran Anda"
       budget_on_track: Anggaran Anda berjalan sesuai rencana
+      spending_pace:
+        approaching: "Pengeluaran Anda melaju lebih cepat dari anggaran"
+        over: "Anda melebihi anggaran bulan ini"
       bill_not_covered: "%{account} mungkin tidak mencukupi untuk %{name}"
       loan_payment_change:
         up: "Pembayaran %{account} akan naik"
@@ -133,6 +138,9 @@ id:
         over: "%{categories} melebihi anggaran bulan ini. Anda telah menggunakan %{budget_spent_pct}% dari total anggaran sejauh ini."
         near: "%{categories} mendekati batas anggaran bulan ini. Anda telah menggunakan %{budget_spent_pct}% dari total anggaran sejauh ini."
       budget_on_track: Anda telah membelanjakan %{spent} dari anggaran %{budgeted} (%{budget_spent_pct}%) dan semuanya masih dalam batas yang ditentukan.
+      spending_pace:
+        approaching: "Anda telah membelanjakan %{spent_pct}% dari anggaran %{budgeted} saat %{elapsed_pct}% bulan ini telah berlalu. Dengan laju ini, Anda akan membelanjakan sekitar %{projected_spend}."
+        over: "Anda telah membelanjakan %{spent} dari anggaran %{budgeted}, atau %{over_by} di atasnya."
       bill_not_covered: "%{name} sebesar %{amount} jatuh tempo pada %{due_on} dari %{account}. Dengan memperhitungkan tagihan dan pendapatan lain yang terjadwal di rekening tersebut hingga saat itu, saldonya akan kurang sekitar %{shortfall}."
       loan_payment_change:
         up: "Pembayaran %{account} Anda berubah dari %{previous_payment} menjadi %{new_payment} pada %{effective_on}, lebih tinggi %{change_pct}%, sesuai jadwal pinjaman dan suku bunga yang tercatat."

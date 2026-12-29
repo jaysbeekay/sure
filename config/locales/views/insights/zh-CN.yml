@@ -46,6 +46,7 @@ zh-CN:
       budget_at_risk: 预算
       budget_on_track: 预算
       maintained_goal_depleted: 储备金
+      spending_pace: "支出进度"
       bill_not_covered: 账单
       loan_payment_change: 贷款还款
       bank_fees: 费用
@@ -70,6 +71,7 @@ zh-CN:
       idle_days:
         one: "闲置 %{count} 天"
         other: "闲置 %{count} 天"
+      over_budget: "超出预算"
       of_income: 占收入
       short_on: "%{date} 短缺"
       fee_charges:
@@ -106,6 +108,9 @@ zh-CN:
         one: 预算中有一个分类需要注意
         other: "预算中有 %{count} 个分类需要注意"
       budget_on_track: 您的预算进度正常
+      spending_pace:
+        approaching: "您的支出快于预算进度"
+        over: "您本月已超出预算"
       bill_not_covered: "%{account} 可能不足以支付 %{name}"
       loan_payment_change:
         up: "%{account} 的还款额即将上涨"
@@ -133,6 +138,9 @@ zh-CN:
         over: "%{categories} 本月已超出预算。您目前已使用总预算的 %{budget_spent_pct}%。"
         near: "%{categories} 本月已接近预算上限。您目前已使用总预算的 %{budget_spent_pct}%。"
       budget_on_track: "您已花费 %{budgeted} 预算中的 %{spent}（%{budget_spent_pct}%），所有开销均在限额之内。"
+      spending_pace:
+        approaching: "本月已过去 %{elapsed_pct}%，您已花费 %{budgeted} 预算的 %{spent_pct}%。按此进度，您将花费约 %{projected_spend}。"
+        over: "您已花费 %{spent}，预算为 %{budgeted}，超出 %{over_by}。"
       bill_not_covered: "将于 %{due_on} 从 %{account} 支付的 %{name} 金额为 %{amount}。综合计入该账户届时之前的其他账单与收入，预计将短缺约 %{shortfall}。"
       loan_payment_change:
         up: "根据贷款还款计划及已记录的利率，您 %{account} 的还款额将于 %{effective_on} 从 %{previous_payment} 调整为 %{new_payment}，增加 %{change_pct}%。"
