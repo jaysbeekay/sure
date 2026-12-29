@@ -154,30 +154,18 @@ class Portfolio::IncomeCalendarTest < ActiveSupport::TestCase
 
     assert_equal [ Date.new(2026, 10, 15), 4 ], [ entry.date, entry.payments ]
     assert_equal BigDecimal(14), entry.amount
-    assert_equal first.last.entry_id, entry.entry_id
   end
 
-  # The amount is both accounts', after the tax one of them withheld. The
-  # other's per-share figure is before tax, whichever is credited first.
-  test "tax withheld in either account leaves the entry without a per-share figure" do
+  # Bought into a second account half a year ago: too few payments there for a
+  # cadence of its own, but its last one came with the first account's.
+  test "the amount has an account that is short of a cadence, when it was paid at the same time" do
     first = quarterly(4, last: Date.new(2026, 7, 15))
-    second = first.map { |payment| event(payment.date + 10, 10, account: "second") }
-    assert_equal first.last.entry_id, upcoming(first + second).sole.entry_id, "the control: neither is taxed"
+    second = [ Date.new(2026, 4, 20), Date.new(2026, 7, 29) ].map { |date| event(date, 100, account: "second") }
 
-    [ first.last, second.last ].each do |payment|
-      entry = upcoming(first + second + [ event(payment.date, -1, account: payment.account_id) ]).sole
-
-      assert_equal BigDecimal(13), entry.amount
-      assert_nil entry.entry_id, "taxed in the #{payment.account_id} account"
-    end
-  end
-
-  # What is not in the amount cannot make the figure wrong.
-  test "tax withheld from a payment outside the amount leaves the figure" do
-    paid_already = quarterly(5, last: Date.new(2026, 9, 10)) + [ event(Date.new(2026, 9, 10), -1) ]
-    due = quarterly(4, last: Date.new(2026, 6, 20), account: "second")
-
-    assert_equal due.last.entry_id, upcoming(paid_already + due).sole.entry_id
+    assert_equal [ Date.new(2026, 10, 15), BigDecimal(104), 4 ], upcoming(first + second).map { |entry| [ entry.date, entry.amount, entry.payments ] }.sole
+    later = [ event(Date.new(2026, 7, 30), 100, account: "second") ]
+    assert_equal BigDecimal(4), upcoming(first + later).sole.amount, "fifteen days apart"
+    assert_equal BigDecimal(4), upcoming(first + second, positions: [ [ "first", @aapl.id ] ]).sole.amount, "sold in the second"
   end
 
   # The first account is already paid for this quarter, so what is still to
@@ -200,14 +188,6 @@ class Portfolio::IncomeCalendarTest < ActiveSupport::TestCase
     assert_equal [ Date.new(2026, 10, 15), BigDecimal(4) ], [ entry.date, entry.amount ]
   end
 
-  test "a payment in parts names its entry only when all of it came on one day untaxed" do
-    regular = quarterly(4, last: Date.new(2026, 7, 15))
-
-    assert_equal regular.last.entry_id, upcoming(regular + [ event(Date.new(2026, 7, 15), 2) ]).sole.entry_id
-    assert_nil upcoming(regular + [ event(Date.new(2026, 7, 16), 2) ]).sole.entry_id
-    assert_nil upcoming(regular + [ event(Date.new(2026, 7, 15), -1) ]).sole.entry_id
-  end
-
   # The oldest payment a yearly run can need, on the last day the payer is
   # still waited for.
   test "the history reaches an overdue yearly run whose every step came early" do
@@ -219,12 +199,117 @@ class Portfolio::IncomeCalendarTest < ActiveSupport::TestCase
     assert_empty upcoming(paid(oldest - 1, *dates.last(2)))
   end
 
+  test "a leap day among those steps does not cut the oldest payment off" do
+    as_of = Date.new(2027, 3, 1)
+    dates = [ Date.new(2023, 12, 28), Date.new(2025, 1, 18), Date.new(2026, 2, 8) ]
+
+    assert_equal [ Date.new(2027, 2, 8) ], upcoming(paid(*dates), as_of: as_of).map(&:date)
+    assert_equal dates.first, Portfolio::IncomeCalendar.history_start(as_of)
+  end
+
   test "tax withheld nets off its payment, and a reversed payment does not count" do
     taxed = quarterly(4, last: Date.new(2026, 7, 15)) + [ event(Date.new(2026, 7, 15), -1) ]
     assert_equal BigDecimal(3), upcoming(taxed).sole.amount
 
     reversed = quarterly(4, last: Date.new(2026, 7, 15)) + [ event(Date.new(2026, 7, 17), -4) ]
     assert_empty upcoming(reversed), "three payments are left"
+  end
+
+  # Each entry converts at its own day's rate, so a foreign payment and its
+  # reversal can leave a little. Tax never takes nearly all of one.
+  test "what a reversal at another day's rate leaves is not a payment" do
+    regular = quarterly(4, last: Date.new(2026, 7, 15))
+    last = ->(*amounts) { upcoming(regular.first(3) + amounts.each_with_index.map { |amount, day| event(Date.new(2026, 7, 15) + day, amount) }) }
+
+    assert_empty last.call(110, "-104.5")
+    assert_equal BigDecimal("5.51"), last.call(110, "-104.49").sole.amount
+    assert_equal BigDecimal("71.5"), last.call(110, "-38.5").sole.amount, "tax of 35%"
+    assert_equal BigDecimal(100), last.call(10_000, "-9_990", 100).sole.amount, "a mistake, its reversal and the payment"
+    assert_equal BigDecimal(100), last.call(100, 102, -102).sole.amount, "the nearer of two close amounts is the one taken back"
+    assert_empty last.call(100, -15, -84), "taken back after tax"
+    assert_empty last.call(60, 40, -98), "two parts taken back at once"
+  end
+
+  # -100 takes back 105 and -96 takes back 100. Matched one at a time, -100
+  # could take the 100 and leave -96 with nothing near it.
+  test "reversals are matched together, in whatever order they are read" do
+    regular = quarterly(4, last: Date.new(2026, 7, 15)).first(3)
+    group = [ 100, 105, 20, -100, -96 ].map { |amount| event(Date.new(2026, 7, 15), amount) }
+
+    group.permutation.each do |events|
+      assert_equal BigDecimal(20), upcoming(regular + events).sole.amount, events.map { |event| event.amount.to_i }.inspect
+    end
+  end
+
+  # Payments of several securities can follow each other for weeks.
+  test "a reversal takes back no credit from more than a few days away" do
+    kept = ->(*entries) { Portfolio::IncomeCalendar.credits_kept(entries.map { |day, amount| event(Date.new(2026, 8, day), amount) }).map { |credit| [ credit.date.day, credit.amount.to_i ] } }
+    others = [ [ 5, 70 ], [ 9, 60 ], [ 13, 30 ] ]
+
+    assert_equal [ [ 1, 50 ], *others ], kept.call([ 1, 50 ], *others, [ 17, -50 ])
+    assert_equal [ [ 1, 50 ], *others ], kept.call([ 1, 50 ], *others, [ 16, 50 ], [ 17, -50 ])
+    assert_equal [ [ 6, 70 ] ], kept.call([ 1, 50 ], [ 6, 70 ], [ 6, -50 ])
+    assert_equal [ [ 1, 50 ], [ 6, 70 ] ], kept.call([ 1, 50 ], [ 6, 70 ], [ 7, -50 ])
+  end
+
+  # Every way to pair them, tried one by one, is the measure.
+  test "reversals take back as many credits as can be, then the nearest, then the earliest" do
+    random = Random.new(6966)
+    pairings = ->(reversals, credits) do
+      next [ [] ] if reversals.empty?
+
+      reversal, *rest = reversals
+      near = credits.select { |credit| credit.date <= reversal.date && (credit.amount + reversal.amount).abs <= credit.amount * Portfolio::IncomeCalendar::REVERSAL_MARGIN }
+      pairings.call(rest, credits) + near.flat_map { |credit| pairings.call(rest, credits - [ credit ]).map { |pairs| [ [ credit, reversal ], *pairs ] } }
+    end
+
+    500.times do
+      credits = Array.new(random.rand(2..5)) { event(Date.new(2026, 8, random.rand(1..5)), random.rand(94..106)) }.uniq
+      reversals = Array.new(random.rand(2..4)) { event(Date.new(2026, 8, random.rand(1..5)), -random.rand(94..106)) }.uniq
+      rank = ->(pairs) { [ -pairs.size, pairs.sum { |credit, reversal| (credit.amount + reversal.amount).abs }, pairs.sum { |credit, _| credit.date.jd } ] }
+
+      taken = Portfolio::IncomeCalendar.send(:taken_back, credits + reversals) { |credit, reversal| credit.date <= reversal.date }
+
+      assert_equal pairings.call(reversals, credits).map(&rank).min, rank.call(taken.each_slice(2).to_a), (credits + reversals).map { |event| [ event.date.day, event.amount.to_i ] }.inspect
+    end
+  end
+
+  test "a payment is dated by the credit that was not taken back" do
+    regular = paid(Date.new(2026, 5, 10), Date.new(2026, 6, 10), Date.new(2026, 7, 10))
+    august = ->(*credits) { upcoming(regular + credits.map { |day, amount| event(Date.new(2026, 8, day), amount) }, as_of: Date.new(2026, 8, 20)).sole }
+
+    corrected = august.call([ 5, 500 ], [ 6, -500 ], [ 10, 100 ])
+    assert_equal [ Date.new(2026, 9, 10), BigDecimal(100) ], [ corrected.date, corrected.amount ]
+    assert_equal Date.new(2026, 9, 10), august.call([ 5, 100 ], [ 6, -100 ], [ 10, 100 ]).date, "of two equal credits, the earlier is taken back"
+    nearer = august.call([ 5, 102 ], [ 6, -100 ], [ 10, 100 ])
+    assert_equal [ Date.new(2026, 9, 10), BigDecimal(100) ], [ nearer.date, nearer.amount ], "a payment made after the reversal is not the one it took back"
+    closest = august.call([ 5, 100 ], [ 5, "102.5" ], [ 8, 98 ], [ 8, -100 ], [ 9, -101 ])
+    assert_equal [ Date.new(2026, 9, 8), BigDecimal(98) ], [ closest.date, closest.amount ], "both reversals take the nearest amounts between them"
+    crossing = august.call([ 1, 100 ], [ 2, -101 ], [ 3, 102 ], [ 4, -98 ], [ 5, 101 ])
+    assert_equal [ Date.new(2026, 9, 5), BigDecimal(101) ], [ crossing.date, crossing.amount ], "the larger reversal can take back the smaller credit"
+    [ [ 102, 100 ], [ 100, 102 ] ].each do |earlier, later|
+      tied = august.call([ 5, earlier ], [ 8, later ], [ 9, -101 ])
+      assert_equal [ Date.new(2026, 9, 8), BigDecimal(later) ], [ tied.date, tied.amount ], "of two equally near credits, the earlier is taken back"
+    end
+    assert_equal Date.new(2026, 9, 10), august.call([ 5, -500 ], [ 6, 500 ], [ 10, 100 ]).date, "a reversal dated before its payment"
+    assert_equal Date.new(2026, 9, 10), august.call([ 8, -1 ], [ 10, 100 ]).date, "tax posted first"
+    assert_equal Date.new(2026, 9, 8), august.call([ 8, 60 ], [ 10, 40 ]).date, "paid in two parts"
+  end
+
+  # The mistake and its reversal are what joined the special to the payment.
+  test "payments a reversed entry stood between stay two payments" do
+    special = event(Date.new(2026, 7, 5), 500)
+    mistake = [ event(Date.new(2026, 7, 9), 20), event(Date.new(2026, 7, 11), -20) ]
+    entry = upcoming([ 9, 6, 3, 0 ].map { |back| event(Date.new(2026, 7, 15) << back, 100) } + [ special, *mistake ], as_of: Date.new(2026, 8, 1)).sole
+
+    assert_equal [ Date.new(2026, 10, 15), BigDecimal(100) ], [ entry.date, entry.amount ]
+  end
+
+  test "tax a reversed entry stood between still comes off its payment" do
+    july = [ [ 15, 100 ], [ 19, 20 ], [ 21, -20 ], [ 23, -15 ] ].map { |day, amount| event(Date.new(2026, 7, day), amount) }
+    entry = upcoming([ 9, 6, 3 ].map { |back| event(Date.new(2026, 7, 15) << back, 100) } + july, as_of: Date.new(2026, 8, 1)).sole
+
+    assert_equal [ Date.new(2026, 10, 15), BigDecimal(85) ], [ entry.date, entry.amount ]
   end
 
   test "a security no longer held has no entry" do
@@ -249,7 +334,7 @@ class Portfolio::IncomeCalendarTest < ActiveSupport::TestCase
     end
 
     def event(date, amount, account: "first")
-      Portfolio::IncomeBySecurity::Event.new(entry_id: SecureRandom.uuid, account_id: account, date: date, amount: BigDecimal(amount))
+      Portfolio::IncomeBySecurity::Event.new(entry_id: SecureRandom.uuid, account_id: account, date: date, label: "Dividend", amount: BigDecimal(amount))
     end
 
     def row(security, events)

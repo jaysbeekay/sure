@@ -18,7 +18,7 @@
 class Portfolio::Performance
   # Bumped whenever the meaning of a cached figure changes, so warm caches stop
   # serving the old interpretation under the same name.
-  CACHE_VERSION = "v23".freeze
+  CACHE_VERSION = "v24".freeze
 
   # The balance rows are calendar daily, so the series includes weekends and
   # holidays as structural zeros. Annualising that by the trading-day convention
@@ -151,6 +151,12 @@ class Portfolio::Performance
     metrics[:index_series]
   end
 
+  # The days #index_series is flat because nothing was held, not because
+  # nothing moved (Portfolio::DailyReturns::Row#held?).
+  def idle_dates
+    metrics[:idle_dates]
+  end
+
   def drivers
     metrics[:drivers]
   end
@@ -191,9 +197,9 @@ class Portfolio::Performance
     metrics[:flows_known]
   end
 
-  # True when an account in the scope is valuation tracked: its deposits are
-  # unknown and chain as return. Narrower than !#flows_known?, which an
-  # account with a single balance day also turns (a brokerage synced today);
+  # True when an account in the scope was valued by hand (#valued_by_hand?): its
+  # deposits are unknown and chain as return. Narrower than !#flows_known?,
+  # which a brokerage synced today, with a single balance day, also turns;
   # DailyReturns prices that one's arrival as a composition flow, so it does
   # not make the series a value change, and #time_weighted_supported? does
   # not blank the portfolio for it either.
@@ -264,6 +270,8 @@ class Portfolio::Performance
         ),
         period.start_date, period.end_date,
         risk_free_rate && "rf#{risk_free_rate.to_s("F")}",
+        # The two ratios stop at today, which moves inside such a period.
+        (Date.current.iso8601 if risk_free_rate && period.end_date > Date.current),
         # A rate stored or corrected changes every converted figure, and the
         # rate importers touch no family timestamp.
         ExchangeRate.updated_at_version,
@@ -282,6 +290,25 @@ class Portfolio::Performance
     def balances_version
       count, latest = Balance.where(account_id: account_ids).pick(Arel.sql("COUNT(*), MAX(updated_at)"))
       "#{count}-#{latest&.to_f || 0}"
+    end
+
+    # An account valued by hand that was worth something in the period. One that
+    # stayed empty has no deposits to mistake for a return.
+    #
+    # One with a single balance day in the period counts when it had a balance
+    # before: that day's move is a change in a value already held. Its first day
+    # ever is an arrival, which DailyReturns prices as a composition flow.
+    def valued_by_hand?
+      unrecorded = return_scopes.select { |_id, scope| scope.balance_days.positive? && !scope.flows_recorded? }
+      return false if unrecorded.empty?
+
+      balances = Balance.joins(:account).where(account_id: unrecorded.keys).where("balances.currency = accounts.currency")
+      held = balances.where(date: period.date_range).where("balances.start_balance <> 0 OR balances.end_balance <> 0")
+        .pluck(:account_id, :date)
+        .filter_map { |id, date| id if (cutoff = unrecorded[id].active_until_date).nil? || date <= cutoff }.uniq
+      single, several = held.partition { |id| unrecorded[id].balance_days == 1 }
+
+      several.any? || (single.any? && balances.where(account_id: single, date: ...period.start_date).exists?)
     end
 
     # Loaded once: the ids and the eligibility resolution both read it.
@@ -324,7 +351,7 @@ class Portfolio::Performance
       # Applied to the whole scope: see #time_weighted_supported? and
       # #money_weighted_supported?.
       withhold_time_weighted = rate_missing || !time_weighted_supported?
-      valuation_tracked = return_scopes.values.any?(&:valuation_tracked?)
+      valuation_tracked = valued_by_hand?
       chained = withhold_time_weighted ? nil : chain(returns)
       money_weighted_result = rate_missing || !money_weighted_supported?(rows) ? nil : money_weighted(rows)
       money_weighted_rate = money_weighted_result&.fetch(:rate)
@@ -339,7 +366,7 @@ class Portfolio::Performance
         mwr_ambiguous: money_weighted_result.present? && money_weighted_result.fetch(:ambiguous),
         volatility: withhold_time_weighted ? nil : annualized_volatility(returns),
         max_drawdown: withhold_time_weighted ? nil : drawdown(returns),
-        **risk_adjusted(withhold_time_weighted || valuation_tracked ? [] : held_returns),
+        **risk_adjusted(withhold_time_weighted || valuation_tracked ? [] : invested_day_returns),
         index_series: withhold_time_weighted ? [] : rebased_index(returns),
         drivers: drivers.to_h,
         # The rule #money_weighted_supported? applies to each account.
@@ -347,6 +374,7 @@ class Portfolio::Performance
         valuation_tracked: valuation_tracked,
         rate_missing: rate_missing,
         suppressed_dates: rows.select(&:suppressed).map(&:date),
+        idle_dates: rows.reject(&:held?).map(&:date),
         day_count: rows.size
       }
     end
@@ -365,9 +393,12 @@ class Portfolio::Performance
       )
     end
 
+    # With a rate missing the fee ratio is withheld, as above, and the reinvested
+    # split is not called complete: a reinvestment with no rate is not among the
+    # entries, and the dividend that paid for it would read as cash.
     def income_metrics(series)
       income = Portfolio::Income.new(series).to_h
-      series.rate_missing? ? income.merge(fee_ratio: nil) : income
+      series.rate_missing? ? income.merge(fee_ratio: nil, reinvestment_shortfall: true) : income
     end
 
     # One day's growth applied to a level, rounded to CHAIN_PRECISION
@@ -519,11 +550,12 @@ class Portfolio::Performance
       BigDecimal((Math.sqrt(variance) * Math.sqrt(TRADING_PERIODS_PER_YEAR)).to_s)
     end
 
-    # The daily returns of the days something was held. A held day suppressed
+    # The daily returns of the days something was held, up to today: a period can
+    # end later, and the days still to come carry the last value at no return. A held day suppressed
     # for an unvalued journal stays in as a zero, so with a positive rate it is
     # a day below it.
-    def held_returns
-      daily_returns.rows.zip(daily_returns.returns).filter_map { |row, daily_return| daily_return if row.held? }
+    def invested_day_returns
+      daily_returns.rows.zip(daily_returns.returns).filter_map { |row, daily_return| daily_return if row.held? && row.date <= Date.current }
     end
 
     # Float throughout, as #annualized_volatility is.

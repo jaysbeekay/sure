@@ -5,19 +5,21 @@
 # `events` and `reinvested_by_security`), so it survives a cached
 # Portfolio::Performance#income.
 class Portfolio::IncomeBySecurity
-  # `kind` is :security, :unattributed or :total; the last two name no security.
+  # `kind` is :security, :cash, :unattributed or :total; only the first names a
+  # security.
   Row = Data.define(:kind, :security, :amount, :events, :reinvested)
-  # One income entry. A reversal is a negative amount.
-  Event = Data.define(:entry_id, :account_id, :date, :amount)
+  # One income entry, "Dividend" or "Interest" by its label. A reversal is a
+  # negative amount.
+  Event = Data.define(:entry_id, :account_id, :date, :label, :amount)
 
   attr_reader :amounts, :total, :reinvested_amounts
 
   # Keyed by the id as Security's uuid type casts it, as the row lookup reads it
   # back, so two spellings of one id are summed. An id that is not a uuid has
   # no key and stays in #unattributed.
-  # The page and the assistant build it from a Portfolio::Income#to_h hash,
-  # cached or not, with #from_income; events and reinvested are required so a
-  # caller cannot drop them and report every dividend as cash received.
+  # Built from a Portfolio::Income#to_h hash, cached or not, with .from_income.
+  # Events and reinvested are required, so a caller cannot drop them and report
+  # every dividend as cash received.
   def initialize(amounts:, total:, events:, reinvested:)
     @amounts = canonical_sums(amounts)
     @total = total
@@ -46,13 +48,16 @@ class Portfolio::IncomeBySecurity
     }.sort_by { |row| [ -row.amount, row.security.ticker.to_s, row.security.id.to_s ] }
   end
 
-  # The section's table: #rows, the income tied to no security when there is
-  # any, and the total they add up to.
+  # The securities, then the accounts' own cash as one row, whose tickers
+  # (Security.cash_for) mean nothing to a reader, then the income tied to no
+  # security, each when there is any, then the total they add up to.
   def table_rows
+    cash, paying = rows.partition { |row| row.security.cash? }
+    cash_row = Row.new(kind: :cash, security: nil, amount: cash.sum(BigDecimal(0), &:amount), events: in_order(cash.flat_map(&:events)), reinvested: BigDecimal(0))
     unattributed_row = Row.new(kind: :unattributed, security: nil, amount: unattributed, events: unattributed_events, reinvested: BigDecimal(0))
     total_row = Row.new(kind: :total, security: nil, amount: total, events: [], reinvested: reinvested)
 
-    [ *rows, (unattributed_row unless unattributed.zero?), total_row ].compact
+    [ *paying, (cash_row if cash.any?), (unattributed_row if unattributed_events.any? || !unattributed.zero?), total_row ].compact
   end
 
   # Takes a Security or its id; zero when nothing is attributed to it. A
@@ -60,6 +65,11 @@ class Portfolio::IncomeBySecurity
   def amount_for(security_or_id)
     id = security_or_id.respond_to?(:id) ? security_or_id.id : security_or_id
     amounts.fetch(self.class.canonical_id(id), BigDecimal(0))
+  end
+
+  # What the security paid into these accounts.
+  def amount_from(security, account_ids)
+    events_by_security.fetch(security.id.to_s, []).sum(BigDecimal(0)) { |event| account_ids.include?(event.account_id) ? event.amount : 0 }
   end
 
   def attributed
@@ -71,6 +81,11 @@ class Portfolio::IncomeBySecurity
     @unattributed ||= total - attributed
   end
 
+  # Whether anything was paid, counting payments a reversal cancelled out.
+  def payments?
+    events_by_security.any?
+  end
+
   def any?
     rows.any? || !unattributed.zero?
   end
@@ -80,14 +95,14 @@ class Portfolio::IncomeBySecurity
   def unattributed_events
     @unattributed_events ||= begin
       named = rows.map { |row| row.security.id.to_s }
-      events_by_security.reject { |id, _| named.include?(id) }.values.flatten.sort_by { |event| [ event.date, event.entry_id.to_s ] }
+      in_order(events_by_security.reject { |id, _| named.include?(id) }.values.flatten)
     end
   end
 
   # Securities whose net income in the period is positive. The unattributed
-  # group is not a payer.
+  # group is not a payer, and nor is an account's own cash (Security.cash_for).
   def payers
-    rows.count { |row| row.amount.positive? }
+    rows.count { |row| row.amount.positive? && !row.security.cash? }
   end
 
   # Income that was reinvested, and so not received as cash. Includes a
@@ -102,6 +117,10 @@ class Portfolio::IncomeBySecurity
   end
 
   private
+    def in_order(events)
+      events.sort_by { |event| [ event.date, event.entry_id.to_s ] }
+    end
+
     def canonical_sums(amounts)
       (amounts || {}).each_with_object({}) do |(id, amount), keyed|
         key = self.class.canonical_id(id)
@@ -122,7 +141,7 @@ class Portfolio::IncomeBySecurity
 
     def build_event(event)
       date = event[:date].is_a?(Date) ? event[:date] : Date.iso8601(event[:date].to_s)
-      Event.new(entry_id: event[:entry_id], account_id: event[:account_id], date: date, amount: BigDecimal(event[:amount].to_s))
+      Event.new(entry_id: event[:entry_id], account_id: event[:account_id], date: date, label: event[:label], amount: BigDecimal(event[:amount].to_s))
     end
 
     def securities

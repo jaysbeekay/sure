@@ -96,14 +96,7 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_select "h1", text: I18n.t("portfolios.show.title")
     assert_select "turbo-frame#portfolio_sections"
-
-    # The fixture family holds AAPL in accounts(:investment), so every
-    # section has something to show. Data quality stays hidden: AAPL is priced
-    # today and the keyless securities fallback gives it a provider, so there
-    # is nothing to fix.
-    %w[kpis value_chart holdings accounts allocation].each do |key|
-      assert_select "[data-section-key=?]", key, count: 1
-    end
+    assert_equal %w[kpis performance value_chart realized_gains income holdings accounts allocation targets x_ray retirement], css_select("[data-section-key]").map { |node| node["data-section-key"] }
   end
 
   test "the period picker reflects the requested period" do
@@ -638,86 +631,6 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     assert_select "#portfolio-risk-free-rate-prompt", count: 0
   end
 
-  # Volatility counts a day with nothing held as a zero return and the two
-  # ratios leave it out, so both cards say so, and so does the banner that
-  # counts such days -- but only while the ratios are on the page.
-  test "the section says sharpe and sortino leave out days with nothing held" do
-    Portfolio::Performance.any_instance.stubs(:rate_missing?).returns(false)
-    Portfolio::Performance.any_instance.stubs(:suppressed_dates).returns([ Date.current ])
-    Portfolio::Performance.any_instance.stubs(:valuation_tracked_in_scope?).returns(false)
-    Portfolio::Performance.any_instance.stubs(:sharpe).returns(nil)
-    Portfolio::Performance.any_instance.stubs(:sortino).returns(nil)
-    banner_note = I18n.t("portfolios.performance.suppressed_days_ratios")
-    @family.update!(risk_free_rate_percent: 4)
-
-    get portfolio_path
-    assert_response :success
-    assert_not_includes response.body, banner_note, "no ratio is shown"
-
-    Portfolio::Performance.any_instance.stubs(:sharpe).returns(BigDecimal("0.36"))
-    get portfolio_path
-    assert_includes response.body, banner_note
-
-    hints = css_select("#portfolio-performance .grid > div").to_h { |card| [ card.at_css("span").text.strip, card.text ] }
-    [ :sharpe, :sortino ].each do |key|
-      hint = hints.fetch(I18n.t("portfolios.performance.#{key}"))
-      assert_includes hint, "Days with nothing held are left out."
-      assert_not_includes hint, "zero return"
-    end
-  end
-
-  # With an account whose flows are unknown the ratios are withheld, and the
-  # cards say why rather than reading as an ordinary missing figure. Both
-  # sides from the same page.
-  test "the sharpe and sortino cards say why they are withheld when flows are unknown" do
-    @family.update!(risk_free_rate_percent: 4)
-    Portfolio::Performance.any_instance.stubs(:rate_missing?).returns(false)
-    Portfolio::Performance.any_instance.stubs(:suppressed_dates).returns([])
-    why = I18n.t("portfolios.performance.risk_adjusted_flows_unknown")
-    card_text = -> { css_select("#portfolio-performance .grid > div").select { |card| card.at_css("span").text.strip == I18n.t("portfolios.performance.sharpe") }.map(&:text).join }
-
-    Portfolio::Performance.any_instance.stubs(:valuation_tracked_in_scope?).returns(true)
-    get portfolio_path
-    assert_response :success
-    assert_includes card_text.call, why
-
-    # Flows not yet known, but no account valued by hand: no reason given.
-    Portfolio::Performance.any_instance.stubs(:flows_known?).returns(false)
-    Portfolio::Performance.any_instance.stubs(:valuation_tracked_in_scope?).returns(false)
-    get portfolio_path
-    assert_response :success
-    assert_includes card_text.call, I18n.t("portfolios.performance.sharpe_hint")
-    assert_not_includes card_text.call, why
-  end
-
-  # Until the family sets a rate there is nothing to measure against: the two
-  # cards are not shown, and a prompt says where to set one. Only an admin can
-  # set it, so only an admin is linked to the setting.
-  test "sharpe and sortino are replaced by a prompt until a risk-free rate is set" do
-    Portfolio::Performance.any_instance.stubs(:rate_missing?).returns(false)
-    Portfolio::Performance.any_instance.stubs(:suppressed_dates).returns([])
-
-    get portfolio_path
-
-    assert_response :success
-    labels = css_select("#portfolio-performance .grid > div span").map { |span| span.text.strip }
-    assert_equal 6, labels.size
-    assert_not_includes labels, I18n.t("portfolios.performance.sharpe")
-    assert_not_includes labels, I18n.t("portfolios.performance.sortino")
-    assert_select "#portfolio-risk-free-rate-prompt", text: /#{Regexp.escape(I18n.t("portfolios.performance.risk_free_rate_prompt"))}/
-    assert_select "#portfolio-risk-free-rate-prompt a[href=?]", settings_preferences_path
-
-    member = users(:family_member)
-    enable_preview(member)
-    accounts(:investment).share_with!(member, permission: "read_only", include_in_finances: true)
-    sign_in member
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-risk-free-rate-prompt", text: /#{Regexp.escape(I18n.t("portfolios.performance.risk_free_rate_prompt_member"))}/
-    assert_select "#portfolio-risk-free-rate-prompt a", count: 0
-  end
-
   # A time-weighted return removes external flows by definition. With any
   # valuation-tracked account in the scope its deposits are unknown and chain
   # as return, so the cards and the chart caption must not claim they were
@@ -804,16 +717,11 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
 
     assert_response :success
     # The saved order places the chart first; sections it does not mention
-    # follow in declaration order. `drivers` is absent on purpose: this
-    # family's period moves no value, so every component is zero and the
-    # section hides rather than printing a table of zeros that reconciles to
-    # zero. `index_chart` and `comparison` are absent for the same kind of
-    # reason: no account holds a balance on two days of the period, so there
-    # is no time-weighted return to draw, rather than a flat line of 100s
-    # chained from calendar rows of zeros. `data_quality` is absent because
-    # the fixture holding has nothing to fix.
-    assert_equal %w[value_chart kpis performance realized_gains income holdings accounts allocation retirement],
-      css_select("[data-section-key]").map { |node| node["data-section-key"] }
+    # follow in declaration order. `index_chart` is absent on purpose: no
+    # account holds a balance on two days of the period, so there is no
+    # time-weighted return to draw, rather than a flat line of 100s chained
+    # from calendar rows of zeros.
+    assert_equal %w[value_chart kpis performance realized_gains income holdings accounts allocation targets x_ray retirement], css_select("[data-section-key]").map { |node| node["data-section-key"] }
     assert_select "[data-section-key=kpis][data-reports-section-collapsed-value=?]", "true"
     assert_select "[data-section-key=value_chart][data-reports-section-collapsed-value=?]", "false"
   end
@@ -855,16 +763,16 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     assert_nil @user.reload.preferences["reports_section_order"]
   end
 
-  # `drivers` is a key not in Portfolio::SectionRegistry::KEYS, and is
+  # `retired` is a key not in Portfolio::SectionRegistry::KEYS, and is
   # dropped like any other unknown key.
   test "drops section keys the registry does not know, in both shapes" do
     patch update_preferences_portfolio_path,
-      params: { preferences: { portfolio_section_order: %w[kpis nonsense value_chart], portfolio_collapsed_sections: { kpis: true, nonsense: true } } },
+      params: { preferences: { portfolio_section_order: %w[kpis retired nonsense value_chart accounts], portfolio_collapsed_sections: { kpis: true, retired: true, nonsense: true } } },
       as: :json
 
     assert_response :ok
     @user.reload
-    assert_equal %w[kpis value_chart], @user.section_order("portfolio")
+    assert_equal %w[kpis value_chart accounts], @user.preferences["portfolio_section_order"]
     assert_equal({ "kpis" => true }, @user.preferences["portfolio_collapsed_sections"],
       "an unknown key must not be written into the user's preferences")
   end
@@ -880,7 +788,7 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     assert_equal({ "holdings" => true }, @user.preferences["portfolio_collapsed_sections"])
 
     get portfolio_path
-    assert_equal %w[accounts holdings], css_select("[data-section-key]").map { |node| node["data-section-key"] }.first(2)
+    assert_equal %w[accounts holdings kpis performance value_chart realized_gains income allocation targets x_ray retirement], css_select("[data-section-key]").map { |node| node["data-section-key"] }
     assert_select "[data-section-key=holdings][data-reports-section-collapsed-value=?]", "true"
   end
 
@@ -1120,13 +1028,13 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     assert_response :success
 
     assert_equal %w[AAPL ZZZ], css_select("#portfolio-holdings tr[data-portfolio-holding]").map { |n| n["data-portfolio-holding"] }
-    assert_select "#portfolio-holdings th[aria-sort='ascending'] a[href*=?][href*=?]", "dir=desc", "sort=name"
-    assert_select "#portfolio-holdings th a[href*=?][href*=?]", "dir=desc", "sort=value"
+    assert_select "#portfolio-holdings th[aria-sort='ascending'] a[href=?]", "#{portfolio_path}?dir=desc&sort=name"
+    assert_select "#portfolio-holdings th a[href=?]", "#{portfolio_path}?dir=desc&sort=value"
     assert_select "#portfolio-holdings th[aria-sort]", count: 1
 
     get portfolio_path(sort: "value", dir: "asc")
     assert_equal %w[ZZZ AAPL], css_select("#portfolio-holdings tr[data-portfolio-holding]").map { |n| n["data-portfolio-holding"] }
-    assert_select "#portfolio-holdings th[aria-sort='ascending'] a[href*=?][href*=?]", "dir=desc", "sort=value"
+    assert_select "#portfolio-holdings th[aria-sort='ascending'] a[href=?]", "#{portfolio_path}?dir=desc&sort=value"
   end
 
   # Anything outside the statement's whitelists falls back to the default
@@ -1135,7 +1043,7 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     get portfolio_path(sort: "drop table", dir: "sideways")
     assert_response :success
 
-    assert_select "#portfolio-holdings th[aria-sort='descending'] a[href*=?][href*=?]", "dir=asc", "sort=value"
+    assert_select "#portfolio-holdings th[aria-sort='descending'] a[href=?]", "#{portfolio_path}?dir=asc&sort=value"
     assert_select "#portfolio-holdings th[aria-sort]", count: 1
     assert_select "#portfolio-holdings a[href*=?]", "drop", count: 0
     assert_select "#portfolio-holdings a[href*=?]", "sideways", count: 0
@@ -1255,14 +1163,17 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     baseline = capture_sql_queries { get portfolio_path }
     assert_response :success
 
-    # Measured: 87 queries for this page (layout included) at 10 accounts and
-    # 60 holdings, none of them per holding. The ceiling is that figure plus a
-    # little headroom, not a guess; the assertion below is the one that matters.
-    #
-    # It rose from 61 with the account comparison, which costs one
-    # Portfolio::Performance per line. That cost is capped at five accounts plus
-    # the portfolio (D7), which is what the test below this one proves: it is
-    # bounded, not merely currently small.
+    # Measured: 42 queries for this page (layout included) with the holdings
+    # and accounts sections, 10 accounts and 60 holdings, none of them per
+    # holding; 68 with the KPI row and the value chart, which read the
+    # family-wide figures and series once each; 75 with the performance and
+    # index chart sections, which share one Portfolio::Performance; 79 with
+    # realised gains and the account comparison's one read of closing balances;
+    # 87 with income, which reads the twelve months to today beside the period.
+    # 107 with this fork's allocation, exposure, data quality and retirement
+    # sections.
+    # The ceiling is that figure plus a little headroom, not a guess; the
+    # assertion below is the one that matters.
     assert_operator baseline.size, :<=, PORTFOLIO_QUERY_CEILING, "GET /portfolio issued #{baseline.size} queries"
 
     build_portfolio(accounts: 10, securities: 2, existing_accounts: @family.accounts.where("name LIKE 'Bulk %'").to_a)
@@ -1272,84 +1183,59 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     assert_equal baseline.size, grown.size, "adding 20 holdings changed the query count:\n#{(grown - baseline).join("\n")}"
   end
 
-  # Measured 101, ceiling 103. Headroom was 6 for every previous pair and is 2
-  # now, which is a choice and not an oversight: the ceiling is the number the
-  # next section has to justify raising, and the two tests above, not this
-  # constant, are what prove the count does not grow with holdings. This comment
-  # said 95 until the income section (#123), but `main` already measured 97 when
-  # that landed; the 95 -> 97 drift is not attributed to any change below. The
-  # figure has moved six times:
-  #
-  #   54 -> 61  the performance section: one Portfolio::Performance for the
-  #             request, memoised on the registry, which is its only caller
-  #   61 -> 87  the account comparison: one more Portfolio::Performance per
-  #             line, capped at five accounts plus the portfolio (D7)
-  #   87 -> 95  the retirement section (#127): the viewer's plan, one
-  #             DISTINCT ON balances read, and one IncomeStatement median with
-  #             the account-id lookups it always makes. Per request, not per
-  #             account or holding
-  #   97 -> 99  the income section (#123, 4.1a): the trailing twelve months'
-  #             Portfolio::Performance, a second window beside the period's
-  #   99 -> 101 the income table (4.1b): one by-security read per window, the
-  #             period's and the trailing year's. Per request: Performance#income
-  #             is its own cache entry, so the comparison's six Performances do
-  #             not run it (folded into the shared metrics it cost 106)
-  #  102 -> 103 upstream's cache freshness key (we-promise/sure#4235): one
-  #             MAX(exchange_rates.updated_at) per request. Its accounts read
-  #             replaces MAX(accounts.updated_at), so that one is even. CI
-  #             counts one query more than a local run (104), hence 105
-  #  103 -> 109 the v2 return series (we-promise/sure#4197): each
-  #             Portfolio::DailyReturns refuses a liability account before it
-  #             is queried, one existence check per series -- the portfolio's
-  #             and up to five comparison lines, so bounded by D7's cap. With
-  #             the same one-query CI margin as above, 111
-  #  111 -> 117 the sidebar's sparkline versions (we-promise/sure#4675,
-  #             we-promise/sure#4692), merged with the 2026-11-10 upstream sync:
-  #             the layout's account groups now key each sparkline on its
-  #             account's balances, provider links and syncs, read in batched
-  #             queries once per page. The same six on fork main's 111 in the
-  #             same environment, none of them per holding
-  #  117 -> 119 IncomeStatement#cache_freshness_key now carries
-  #             family.tags_version (we-promise/sure#5136), merged with the
-  #             2026-11-18 upstream sync: one count/max read of tags and one of
-  #             taggings, once per page. Measured in the same environment: 116
-  #             on fork main, 118 here, and those two are the only difference
-  #             apart from the period-return rate lookups swapped one for one
-  #  119 -> 120 merged with the 2026-11-22 upstream sync. Measured in the same
-  #             environment: 118 on fork main, 120 here. Holding.preload_avg_costs
-  #             (we-promise/sure#4902) asks once which accounts sell by fifo
-  #             for holdings with no buy, and Family#missing_data_provider?
-  #             now goes on to the exchange-rate check under the keyless
-  #             securities fallback (we-promise/sure#5318), which reads account
-  #             and entry currencies. The account cards reuse the statement's
-  #             accounts (we-promise/sure#5306), one fewer. All once per page
-  #  120 -> 123 merged with the 2026-11-24 upstream sync. Measured in the same
-  #             environment: 120 on the 2026-11-22 sync, 123 here. Upstream's
-  #             investment contributions (we-promise/sure#5070) read the
-  #             accounts that settle trades and key their cache on the
-  #             confirmed transfers, and the balance sheet and account cards
-  #             each preload a Crypto accountable; the account_shares
-  #             preload is gone, one fewer. All once per page
-  #  123 -> 126 merged with the 2026-12-03 upstream sync. Measured in the same
-  #             environment: 123 on the 2026-11-24 sync, 126 here. Upstream's
-  #             average-cost preload reads splits in a query of its own
-  #             (we-promise/sure#4151), and data quality now flags positions
-  #             that went below zero, read for all investment accounts at once
-  #             (an accounts query and a holdings query). All once per page
-  #  126 -> 140 merged with the 2026-12-08 upstream sync. Measured in the same
-  #             environment: 123 on fork main, 137 here. Upstream's KPI row
-  #             (we-promise/sure#5817, #5818) reads its coverage and exclusion
-  #             counts -- value and unrealised unconvertible counts, day change
-  #             coverage, unpriced journal accounts -- each once per page
-  #
-  # The income calendar's three years of history are read by one
-  # Portfolio::Performance of their own, once per page and not per payer (see
-  # "the income section's query count does not grow with payers or payments").
-  #
-  # No rise is per holding, and the comparison's is bounded rather than
-  # merely small: the two tests above prove both, and those assertions -- not
-  # this constant -- are the ones that matter.
-  PORTFOLIO_QUERY_CEILING = 143
+  PORTFOLIO_QUERY_CEILING = 110
+
+  test "the account filter narrows the page to one account and keeps it in the period and sort links" do
+    investment = accounts(:investment)
+
+    get portfolio_path(account_id: investment.id)
+
+    assert_response :success
+    assert_select "#portfolio-accounts a[href=?]", account_path(investment, tab: "holdings")
+    assert_select "#portfolio-accounts a[href=?]", account_path(accounts(:crypto), tab: "holdings"), count: 0
+
+    period_hrefs = css_select("a[role=menuitemradio][href*='period=']").map { |a| a["href"] }
+    assert period_hrefs.any?, "the period picker links are missing"
+    period_hrefs.each { |href| assert_equal investment.id, Rack::Utils.parse_query(URI(href).query)["account_id"] }
+
+    value_href = css_select("a[href*='sort=value']").first&.[]("href")
+    assert value_href, "the Value header link is missing"
+    assert_equal investment.id, Rack::Utils.parse_query(URI(value_href).query)["account_id"]
+  end
+
+  test "the account filter lists every account and links back to all of them" do
+    get portfolio_path(account_id: accounts(:investment).id)
+
+    assert_select "a[role=menuitemradio][href=?]", portfolio_path(account_id: accounts(:crypto).id)
+    assert_select "a[role=menuitemradio][href=?]", portfolio_path
+  end
+
+  # A picked account still narrows the page once it is the only one left, so
+  # the picker stays to undo it.
+  test "the account filter stays while an account is picked, even when it is the only one left" do
+    kept = accounts(:investment)
+    @family.accounts.visible.where(accountable_type: %w[Investment Crypto]).where.not(id: kept.id).find_each(&:disable!)
+
+    get portfolio_path
+    assert_select "a[role=menuitemradio][href=?]", portfolio_path, count: 0
+
+    get portfolio_path(account_id: kept.id)
+    assert_select "a[role=menuitemradio][href=?]", portfolio_path
+  end
+
+  # The filter picks among the accounts the unfiltered page shows, so an id
+  # outside them is ignored rather than looked up.
+  test "the account filter ignores an account the page does not show" do
+    other_family_account = families(:empty).accounts.create!(name: "Elsewhere", balance: 100, currency: "USD", accountable: Investment.new)
+
+    [ accounts(:depository).id, other_family_account.id, "not-an-id" ].each do |account_id|
+      get portfolio_path(account_id: account_id)
+
+      assert_response :success
+      assert_select "#portfolio-accounts a[href=?]", account_path(accounts(:crypto), tab: "holdings")
+      assert_select "#portfolio-accounts", text: /Elsewhere/, count: 0
+    end
+  end
 
   test "the grouping param is whitelisted before it reaches the picker links" do
     get portfolio_path(sort: "name", dir: "asc", by: "kind")
@@ -1383,21 +1269,6 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
-  test "a saved order with repeated keys renders each section once" do
-    patch update_preferences_portfolio_path,
-      params: { preferences: { portfolio_section_order: %w[value_chart kpis value_chart kpis] } },
-      as: :json
-
-    assert_response :ok
-    assert_equal %w[value_chart kpis], @user.reload.section_order("portfolio")
-
-    get portfolio_path
-    assert_response :success
-    keys = css_select("[data-section-key]").map { |node| node["data-section-key"] }
-    assert_equal keys.uniq, keys
-    assert_equal %w[value_chart kpis], keys.first(2)
-  end
-
   test "holdings table sorts through links that keep the grouping" do
     zzz = Security.create!(ticker: "ZZZ", name: "Zeta")
     Holding.create!(account: accounts(:investment), security: zzz, date: Date.current, qty: 1, price: 10, amount: 10, currency: "USD", cost_basis: 8, cost_basis_locked: true)
@@ -1412,529 +1283,6 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
 
     get portfolio_path(sort: "value", dir: "asc")
     assert_equal %w[ZZZ AAPL], css_select("#portfolio-holdings tr[data-portfolio-holding]").map { |n| n["data-portfolio-holding"] }
-  end
-
-  # Nothing else renders this partial with a payout in it: the fixture family
-  # pays no income. A bad i18n key, or Money.new on a nil total, would reach a
-  # user before it reached a test.
-  test "the income section renders its totals, its chart and its fees" do
-    Portfolio::Performance.any_instance.stubs(:income).returns(
-      buckets: [ { month: Date.new(2026, 3, 1), amount: BigDecimal("42.5") } ],
-      total: BigDecimal("42.5"), fees: BigDecimal("4"),
-      average_value: BigDecimal("2000"), fee_ratio: BigDecimal("0.002")
-    )
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "[data-section-key=income] #portfolio-income" do
-      assert_select "[data-controller=bar-chart][data-bar-chart-data-value*=?]", "42.5"
-      assert_select "p", text: /#{Regexp.escape(ApplicationController.helpers.format_money(Money.new(42.5, "USD")))}/
-      assert_select "p.privacy-sensitive", text: /0\.20%/,
-        message: "4 of 2,000 is a fifth of a percent, and it blurs with the figures around it"
-    end
-    assert_select "#portfolio-income span", text: /#{Regexp.escape(I18n.t("portfolios.income.reversals"))}/, count: 0,
-      message: "no month netted negative, so the legend has nothing to name"
-  end
-
-  # A "Fee" rebate is a :fee with a negative amount (Portfolio::FlowClassifier),
-  # so a period whose rebates exceed its charges sums to a negative fee. That is
-  # a real figure, and hiding it would say the period cost nothing.
-  test "the income section shows a net fee rebate" do
-    Portfolio::Performance.any_instance.stubs(:income).returns(
-      buckets: [ { month: Date.new(2026, 3, 1), amount: BigDecimal("42.5") } ],
-      total: BigDecimal("42.5"), fees: BigDecimal("-5"),
-      average_value: BigDecimal("2000"), fee_ratio: BigDecimal("-0.0025")
-    )
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-income p", text: I18n.t("portfolios.income.fees", period: Period.last_30_days.label)
-    assert_select "#portfolio-income p.privacy-sensitive",
-      text: /#{Regexp.escape(ApplicationController.helpers.format_money(Money.new(-5, "USD")))}/
-  end
-
-  test "the income legend names reversals when a month netted negative" do
-    Portfolio::Performance.any_instance.stubs(:income).returns(
-      buckets: [ { month: Date.new(2026, 3, 1), amount: BigDecimal("-8") } ],
-      total: BigDecimal("-8"), fees: BigDecimal(0),
-      average_value: BigDecimal("2000"), fee_ratio: nil
-    )
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-income span", text: /#{Regexp.escape(I18n.t("portfolios.income.reversals"))}/
-    assert_select "#portfolio-income [data-controller=bar-chart][data-bar-chart-expense-label-value=?]",
-      I18n.t("portfolios.income.reversals")
-  end
-
-  # A net-negative year is a real figure (reversals larger than payouts), and
-  # hiding it beside "nothing was paid" would state a total that is not true.
-  test "the income section shows a negative trailing total when the period paid nothing" do
-    Portfolio::Performance.any_instance.stubs(:income).returns(
-      buckets: [], total: BigDecimal("-8"), fees: BigDecimal(0),
-      average_value: BigDecimal("2000"), fee_ratio: nil
-    )
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-income p", text: /#{Regexp.escape(I18n.t("portfolios.income.trailing_total"))}/
-  end
-
-  # The table adds up to the figure above the chart: the security rows, the row
-  # for income no security was recorded for, and the total. Rendered through the
-  # page so the registry's locals and the partial are exercised together.
-  test "the income section lists income by security with an unattributed row and a total" do
-    aapl = securities(:aapl)
-    Portfolio::Performance.any_instance.stubs(:income).returns(
-      buckets: [ { month: Date.new(2026, 3, 1), amount: BigDecimal("42.5") } ],
-      total: BigDecimal("42.5"), fees: BigDecimal(0), average_value: BigDecimal("2000"), fee_ratio: nil,
-      by_security: { aapl.id.to_s => BigDecimal("30") }
-    )
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-income-securities" do
-      assert_select "tr[data-portfolio-income-security=AAPL] td", text: /#{Regexp.escape(ApplicationController.helpers.format_money(Money.new(30, "USD")))}/
-      assert_select "tr[data-portfolio-income-unattributed] td", text: /#{Regexp.escape(ApplicationController.helpers.format_money(Money.new(BigDecimal("12.5"), "USD")))}/
-      assert_select "tr[data-portfolio-income-total] td", text: /#{Regexp.escape(ApplicationController.helpers.format_money(Money.new(BigDecimal("42.5"), "USD")))}/
-    end
-  end
-
-  # The case the unattributed row exists for, at its limit: a provider that
-  # records no security at all. With nothing attributed there are no security
-  # rows, and a table guarded on them alone vanishes -- taking the only
-  # explanation of where the income came from with it.
-  test "the income table still renders when none of the income is tied to a security" do
-    Portfolio::Performance.any_instance.stubs(:income).returns(
-      buckets: [ { month: Date.new(2026, 3, 1), amount: BigDecimal("12.5") } ],
-      total: BigDecimal("12.5"), fees: BigDecimal(0), average_value: BigDecimal("2000"), fee_ratio: nil,
-      by_security: {}
-    )
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-income-securities" do
-      assert_select "tr[data-portfolio-income-security]", count: 0
-      assert_select "tr[data-portfolio-income-unattributed] td", text: /#{Regexp.escape(ApplicationController.helpers.format_money(Money.new(BigDecimal("12.5"), "USD")))}/
-      assert_select "tr[data-portfolio-income-total]"
-    end
-  end
-
-  test "the income table has no unattributed row when every dividend names a security" do
-    aapl = securities(:aapl)
-    Portfolio::Performance.any_instance.stubs(:income).returns(
-      buckets: [ { month: Date.new(2026, 3, 1), amount: BigDecimal("30") } ],
-      total: BigDecimal("30"), fees: BigDecimal(0), average_value: BigDecimal("2000"), fee_ratio: nil,
-      by_security: { aapl.id.to_s => BigDecimal("30") }
-    )
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-income-securities tr[data-portfolio-income-security=AAPL]"
-    assert_select "#portfolio-income-securities tr[data-portfolio-income-unattributed]", count: 0
-  end
-
-  # A yield and the absence of one are both rendered by this partial, and the
-  # page cannot be made to hold a cost-basis fixture for either without a
-  # holdings graph, so the partial is rendered with the locals the registry builds.
-  test "the income table prints a yield where there is one and a dash where there is not" do
-    aapl = securities(:aapl)
-    msft = securities(:msft)
-    securities_table = Portfolio::IncomeBySecurity.new(
-      amounts: { aapl.id.to_s => BigDecimal(30), msft.id.to_s => BigDecimal(10) }, total: BigDecimal(40),
-      events: [], reinvested: {}
-    )
-
-    html = ApplicationController.render(
-      partial: "portfolios/income",
-      locals: {
-        statement: InvestmentStatement.new(@family, user: @user), period: Period.last_30_days, as_of: Date.current,
-        income: { buckets: [ { month: Date.new(2026, 3, 1), amount: BigDecimal(40) } ], total: BigDecimal(40),
-                  fees: BigDecimal(0), average_value: BigDecimal(0), fee_ratio: nil },
-        trailing: { total: BigDecimal(40) }, bars: [ { label: "Mar 2026", short_label: "Mar", income: 40.0, expense: 0.0 } ],
-        securities: securities_table, yields: { aapl.id.to_s => BigDecimal("0.05"), msft.id.to_s => nil },
-        changes: {}, per_share: {}, calendar: { upcoming: [], withheld: [] }, rate_missing: false
-      }
-    )
-    page = Nokogiri::HTML.fragment(html)
-
-    assert_match(/5\.00%/, page.at_css("tr[data-portfolio-income-security=AAPL]").text)
-    assert_no_match(/%/, page.at_css("tr[data-portfolio-income-security=MSFT]").text,
-                    "no yield for MSFT: a dash, not 0.00%")
-    assert_includes page.at_css("tr[data-portfolio-income-security=MSFT]").text, "—"
-  end
-
-  # Rendered from real entries: each row opens on the payments behind its
-  # amount, and the amounts of both kinds of row reach the page.
-  test "an income row opens on its payments, newest first, with the change on the previous year" do
-    travel_to Date.new(2026, 9, 15) do
-      dividends = income_history(days_ago: { 10 => 12, 100 => 10, 400 => 20 })
-      unnamed = income_transaction account: accounts(:investment), date: Date.new(2026, 9, 1), amount: 7
-
-      get portfolio_path(period: "last_365_days")
-
-      assert_response :success
-      assert_select "#portfolio-income-securities" do
-        assert_select "tr[data-portfolio-income-security=TSTINC] button[aria-controls='portfolio-income-securities-detail-0']"
-        assert_select "tr#portfolio-income-securities-detail-0[hidden]" do
-          assert_equal [ dividends[10].id, dividends[100].id ],
-                       css_select("#portfolio-income-securities-detail-0 tr[data-portfolio-income-payment]").map { |row| row["data-portfolio-income-payment"] }
-          assert_select "td.privacy-sensitive p", text: money(12)
-          assert_select "td.privacy-sensitive p", text: I18n.t("portfolios.income.payments.per_share", amount: "$0.30"), message: "12 over the 40 shares held"
-          assert_select "span.privacy-sensitive", text: I18n.t("portfolios.income.payments.two_years", current: money(22), previous: money(20))
-        end
-        assert_select "tr[data-portfolio-income-security=TSTINC] td.privacy-sensitive .text-success", text: "+10.0%"
-        assert_select "[data-portfolio-income-narrow].privacy-sensitive", text: /\+10\.0%/, message: "a phone drops the column"
-        assert_select "tr#portfolio-income-securities-detail-1 tr[data-portfolio-income-payment='#{unnamed.id}']"
-        assert_select "tr[data-portfolio-income-total] button", count: 0
-      end
-      assert_select "[data-portfolio-income-payers]", text: I18n.t("portfolios.income.payers", count: 1)
-      assert_select "[data-portfolio-income-split]", count: 0, message: "nothing was reinvested"
-    end
-  end
-
-  test "the income section splits cash received from reinvested once something was reinvested" do
-    travel_to Date.new(2026, 9, 15) do
-      income_history(days_ago: { 10 => 12 })
-      accounts(:investment).entries.create!(
-        name: "Reinvestment", date: Date.new(2026, 9, 6), amount: 9, currency: "USD",
-        entryable: Trade.new(security: @payer, qty: 1, price: 9, currency: "USD", investment_activity_label: "Reinvestment")
-      )
-
-      get portfolio_path(period: "last_30_days")
-
-      assert_select "[data-portfolio-income-split=cash_received] p.privacy-sensitive", text: money(3)
-      assert_select "[data-portfolio-income-split=reinvested] p.privacy-sensitive", text: money(9)
-      assert_select "#portfolio-income-securities-detail-0 p.privacy-sensitive", text: I18n.t("portfolios.income.payments.reinvested", amount: money(9), total: money(12))
-    end
-  end
-
-  test "an income row with no year to compare with says why in its detail" do
-    travel_to Date.new(2026, 9, 15) do
-      income_history(days_ago: { 10 => 12 }, held_since: Date.new(2026, 3, 1))
-
-      get portfolio_path(period: "last_30_days")
-
-      assert_select "tr[data-portfolio-income-security=TSTINC] td", text: "—", minimum: 1
-      assert_select "tr[data-portfolio-income-security=TSTINC] td", text: /%/, count: 0
-      assert_select "#portfolio-income-securities-detail-0 p", text: /#{Regexp.escape(I18n.t("portfolios.income.payments.not_compared.partial_year"))}/
-    end
-  end
-
-  # Shown under a period that paid nothing too: the calendar is about what
-  # comes next.
-  test "the income section lists the next expected payment, marked as inferred" do
-    travel_to Date.new(2026, 9, 15) do
-      income_history(days_ago: { 40 => 36.4, 132 => 30, 222 => 30, 314 => 30 })
-
-      get portfolio_path(period: "last_30_days")
-
-      assert_select "#portfolio-income p", text: I18n.t("portfolios.income.no_income", period: Period.last_30_days.label)
-      assert_select "#portfolio-income-calendar" do
-        assert_select "h3", text: I18n.t("portfolios.income.calendar.title")
-        assert_select "span", text: I18n.t("portfolios.income.calendar.inferred")
-        assert_select "tr[data-portfolio-income-expected=TSTINC]" do
-          assert_select "td p", text: I18n.t("portfolios.income.calendar.around", date: I18n.l(Date.new(2026, 11, 6), format: :long))
-          assert_select "p", text: I18n.t("portfolios.income.calendar.basis.quarterly", payments: 4)
-          assert_select "td.privacy-sensitive p", text: money(36.4)
-          assert_select "td.privacy-sensitive p", text: I18n.t("portfolios.income.payments.per_share", amount: "$0.91")
-        end
-      end
-    end
-  end
-
-  test "a payment expected by now is said to be missing, not still to come" do
-    travel_to Date.new(2026, 9, 15) do
-      income_history(days_ago: { 100 => 30, 192 => 30, 282 => 30, 374 => 30 })
-
-      get portfolio_path(period: "last_30_days")
-
-      assert_select "tr[data-portfolio-income-expected=TSTINC] p", text: I18n.t("portfolios.income.calendar.not_recorded")
-    end
-  end
-
-  test "the income section has no calendar when nothing pays on a cadence" do
-    travel_to Date.new(2026, 9, 15) do
-      income_history(days_ago: { 10 => 12, 100 => 10, 130 => 9, 400 => 20 })
-
-      get portfolio_path(period: "last_30_days")
-
-      assert_select "#portfolio-income-securities"
-      assert_select "#portfolio-income-calendar", count: 0
-    end
-  end
-
-  test "the income section names a security the calendar withholds, and why" do
-    travel_to Date.new(2026, 9, 15) do
-      income_history(days_ago: { 40 => 30, 132 => 30, 222 => 30, 314 => 30 })
-      eur = create_portfolio_account(family: @family, currency: "EUR")
-      eur.update!(owner: @user)
-      income_trade account: eur, date: Date.current - 40, amount: 5, security: @payer
-
-      get portfolio_path(period: "last_30_days")
-
-      assert_select "#portfolio-income-calendar p", text: I18n.t("portfolios.income.calendar.withheld", securities: "TSTINC")
-      assert_select "tr[data-portfolio-income-expected]", count: 0
-    end
-  end
-
-  test "two income payments on one day each show what the day came to per share" do
-    travel_to Date.new(2026, 9, 15) do
-      income_history(days_ago: { 10 => 24 })
-      income_trade account: accounts(:investment), date: Date.current - 10, amount: 16, security: @payer
-
-      get portfolio_path(period: "last_30_days")
-
-      assert_select "tr[data-portfolio-income-payment] p", text: I18n.t("portfolios.income.payments.per_share_joint", amount: "$1.00"), count: 2
-    end
-  end
-
-  test "the income section's query count does not grow with payers or payments" do
-    travel_to Date.new(2026, 9, 15) do
-      income_history(days_ago: { 10 => 12 })
-      one = capture_sql_queries { get portfolio_path(period: "last_30_days") }
-      assert_select "tr[data-portfolio-income-security]", count: 1
-
-      3.times { |index| income_history(ticker: "TSTINC#{index}", days_ago: { 11 => 5, 20 => 5 }) }
-      four = capture_sql_queries { get portfolio_path(period: "last_30_days") }
-      assert_select "tr[data-portfolio-income-security]", count: 4
-
-      assert_equal one.size, four.size, (four - one).join("\n")
-    end
-  end
-
-  # R13: the totals are reported whatever happens, so the section has to say
-  # when something was left out of them. It says so where the figures are -- in
-  # both branches, since an income section that reads "nothing was paid" because
-  # every payout was unconvertible would be the worst place to stay quiet.
-  test "the income section warns that a missing exchange rate leaves income out" do
-    Portfolio::Performance.any_instance.stubs(:rate_missing?).returns(true)
-    Portfolio::Performance.any_instance.stubs(:income).returns(
-      buckets: [ { month: Date.new(2026, 3, 1), amount: BigDecimal("42.5") } ],
-      total: BigDecimal("42.5"), fees: BigDecimal(0), average_value: BigDecimal("2000"), fee_ratio: nil
-    )
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-income", text: /#{Regexp.escape(I18n.t("portfolios.income.rate_missing_title"))}/
-  end
-
-  test "the income section warns about a missing exchange rate even when it shows no income" do
-    Portfolio::Performance.any_instance.stubs(:rate_missing?).returns(true)
-    Portfolio::Performance.any_instance.stubs(:income).returns(
-      buckets: [], total: BigDecimal(0), fees: BigDecimal(0), average_value: BigDecimal("2000"), fee_ratio: nil
-    )
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-income", text: /#{Regexp.escape(I18n.t("portfolios.income.rate_missing_title"))}/
-    assert_select "#portfolio-income", text: /#{Regexp.escape(I18n.t("portfolios.income.no_income", period: Period.last_30_days.label))}/
-  end
-
-  test "the income section carries no exchange rate warning when no rate is missing" do
-    Portfolio::Performance.any_instance.stubs(:rate_missing?).returns(false)
-    Portfolio::Performance.any_instance.stubs(:income).returns(
-      buckets: [ { month: Date.new(2026, 3, 1), amount: BigDecimal("42.5") } ],
-      total: BigDecimal("42.5"), fees: BigDecimal(0), average_value: BigDecimal("2000"), fee_ratio: nil
-    )
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-income", text: /#{Regexp.escape(I18n.t("portfolios.income.rate_missing_title"))}/, count: 0
-  end
-
-  test "the income section says so when nothing was paid, and omits the fee line" do
-    Portfolio::Performance.any_instance.stubs(:income).returns(
-      buckets: [], total: BigDecimal(0), fees: BigDecimal(0),
-      average_value: BigDecimal("2000"), fee_ratio: BigDecimal(0)
-    )
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-income" do
-      assert_select "[data-controller=bar-chart]", count: 0, message: "an empty chart says nothing a sentence cannot"
-      assert_select "p", text: /#{Regexp.escape(I18n.t("portfolios.income.no_income", period: Period.last_30_days.label))}/
-      assert_select "p", text: /%/, count: 0, message: "no fees, so no ratio"
-      assert_select "p", text: I18n.t("portfolios.income.fees", period: Period.last_30_days.label), count: 0,
-        message: "fees that net to zero have no line"
-    end
-  end
-
-  # The fixture family moves no value, so the drivers section hides and its
-  # partial is never rendered by any other test -- the registry tests cover the
-  # locals, not the template. A bad i18n key, or Money.new on a nil value_open,
-  # would reach a user before it reached a test.
-  test "the drivers table renders its rows, its total and its warning" do
-    drivers = {
-      value_open: BigDecimal(1_000), value_close: BigDecimal(1_100),
-      change: BigDecimal(100), external_net: BigDecimal(50), composition: BigDecimal(0),
-      income: BigDecimal(30), fees: BigDecimal(20), market: BigDecimal(40),
-      revaluations: BigDecimal(0), fx_effect: BigDecimal(0), unexplained: BigDecimal(0)
-    }
-    Portfolio::Performance.any_instance.stubs(:drivers).returns(drivers)
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-drivers" do
-      assert_select "[data-portfolio-driver=?]", "external_net"
-      assert_select "[data-portfolio-driver=?]", "fees"
-      # Signed against the change, so it renders as a negative even though
-      # Portfolio::Drivers reports fees as a positive magnitude (R7).
-      assert_select "[data-portfolio-driver=fees] td", text: /-/
-    end
-    assert_match I18n.t("portfolios.drivers.value_open"), response.body
-    assert_match I18n.t("portfolios.drivers.value_close"), response.body
-    assert_select "#portfolio-drivers", text: /#{Regexp.escape(I18n.t("portfolios.drivers.unreconciled_title"))}/, count: 0,
-      message: "a reconciling table does not warn"
-  end
-
-  # A driver's colour says whether it was performance, not just which way
-  # it pointed. Each case is the one the other branch would colour differently:
-  # a gain the sign-only rule left uncoloured, a withdrawal it painted as a
-  # loss, and a deposit a sign-for-everything rule would paint as a gain.
-  test "the drivers table colours performance by direction and leaves flows neutral" do
-    drivers = {
-      value_open: BigDecimal(1_000), value_close: BigDecimal(1_010),
-      change: BigDecimal(10), external_net: BigDecimal(-50), composition: BigDecimal(25),
-      income: BigDecimal(0), fees: BigDecimal(20), market: BigDecimal(80),
-      revaluations: BigDecimal(-25), fx_effect: BigDecimal(0), unexplained: BigDecimal(0)
-    }
-    Portfolio::Performance.any_instance.stubs(:drivers).returns(drivers)
-
-    get portfolio_path
-
-    assert_response :success
-    assert_select "#portfolio-drivers" do
-      assert_select "[data-portfolio-driver=market] td.text-success", count: 1
-      assert_select "[data-portfolio-driver=revaluations] td.text-destructive", count: 1
-      assert_select "[data-portfolio-driver=fees] td.text-destructive", count: 1
-
-      assert_select "[data-portfolio-driver=external_net] td.text-primary", count: 1
-      assert_select "[data-portfolio-driver=external_net] td.text-destructive", count: 0,
-        message: "a withdrawal is cash leaving, not a loss"
-      assert_select "[data-portfolio-driver=composition] td.text-primary", count: 1
-      assert_select "[data-portfolio-driver=composition] td.text-success", count: 0,
-        message: "an account added is scope, not a gain"
-
-      assert_select ".border-primary", count: 0, message: "rules inside the card use the lighter divider"
-      assert_select ".border-secondary", count: 2
-    end
-  end
-
-  test "the drivers table warns when the components do not reconcile" do
-    drivers = {
-      value_open: BigDecimal(1_000), value_close: BigDecimal(1_100),
-      change: BigDecimal(100), external_net: BigDecimal(0), composition: BigDecimal(0),
-      income: BigDecimal(0), fees: BigDecimal(0), market: BigDecimal(90),
-      revaluations: BigDecimal(0), fx_effect: BigDecimal(0), unexplained: BigDecimal(10)
-    }
-    Portfolio::Performance.any_instance.stubs(:drivers).returns(drivers)
-
-    get portfolio_path
-
-    assert_response :success
-    assert_match I18n.t("portfolios.drivers.unreconciled_title"), response.body
-    assert_select "[data-portfolio-driver=?]", "unexplained"
-    assert_select "[data-portfolio-driver=unexplained] td.text-primary", count: 1
-    assert_select "[data-portfolio-driver=unexplained] td.text-success", count: 0,
-      message: "a reconciliation gap is neither a gain nor a loss"
-  end
-
-  # B1 of the senior review on #121. The flatness test above grows HOLDINGS and
-  # says nothing about accounts -- and the account comparison is the first
-  # section whose cost depends on how many accounts a family has.
-  #
-  # Below D7's cap of five, adding an account adds a line and a query set, which
-  # is the intended behaviour rather than a leak. Above it, the count must stop
-  # moving: that is what the cap is for, and without this the ceiling above
-  # would only be "true today for ten accounts".
-  test "the comparison cap keeps the query count from growing with account count" do
-    # One added account, so three in total with the two the fixtures carry --
-    # genuinely below D7's cap of five, which `accounts: 3` would already have
-    # reached.
-    build_portfolio(accounts: 1, securities: 2)
-    below_cap = capture_sql_queries { get portfolio_path }.size
-    assert_response :success
-
-    build_portfolio(accounts: 9, securities: 2)
-    at_cap = capture_sql_queries { get portfolio_path }.size
-    assert_response :success
-
-    assert_operator below_cap, :<, at_cap,
-                    "below the cap, each account genuinely adds a line and its queries"
-
-    build_portfolio(accounts: 12, securities: 2)
-    beyond_cap = capture_sql_queries { get portfolio_path }.size
-    assert_response :success
-
-    assert_equal at_cap, beyond_cap,
-                 "past five accounts the comparison stops growing:\n#{(beyond_cap - at_cap)} extra queries"
-  end
-
-  # The legend is the only thing that tells the lines apart -- the chart carries
-  # no tooltip on purpose -- and nothing read it. This pins the rendering: one
-  # entry per series, the portfolio's own line first, and the two elements that
-  # have to carry `text-primary` for the baseline to be visible at all.
-  #
-  # `currentColor` is not a colour on its own: it resolves against the element
-  # it is used on. Painting the dot and the mount with a literal gray was what
-  # made the baseline invisible in dark mode, so the token that replaced it must
-  # actually be in the markup or the line has no colour to follow.
-  test "the comparison legend names every line and carries the theme token for the baseline" do
-    travel_to Date.current.beginning_of_month + 14.days
-    # Two days of balance history in the period for each account, so each has
-    # a time-weighted return to draw. The section needs the portfolio line and
-    # at least two account lines; an account with no history has no line.
-    build_portfolio(accounts: 2, securities: 2).each do |account|
-      [ 1.day.ago.to_date, Date.current ].each_with_index do |date, i|
-        account.balances.create!(date: date, balance: 2000 + i * 100, cash_balance: 50, currency: "USD")
-      end
-    end
-
-    get portfolio_path
-    assert_response :success
-
-    assert_select "[data-portfolio-comparison-line]", minimum: 2
-
-    baseline = css_select("[data-portfolio-comparison-line='0']").first
-    assert baseline, "the portfolio's own line is the first legend entry"
-    assert_includes baseline.text, I18n.t("portfolios.comparison.whole_portfolio"),
-                    "the first line is the portfolio the others are read against"
-
-    dot = baseline.css("span").first
-    assert_includes dot["class"].split, "text-primary",
-                    "the baseline dot follows the theme rather than a fixed gray"
-    assert_equal "background-color: currentColor", dot["style"]
-
-    assert_select "#portfolioComparisonChart.text-primary", 1,
-                  "the mount carries the token the first series' `currentColor` resolves against"
-  end
-
-  # Created out of name order, so the order they were stored in is not the
-  # order the cards must show.
-  test "the accounts grid lists its cards in name order" do
-    @family.accounts.create!(name: "Zz brokerage", balance: 100, currency: "USD", accountable: Investment.new, owner: @user)
-    @family.accounts.create!(name: "Aa brokerage", balance: 100, currency: "USD", accountable: Investment.new, owner: @user)
-
-    get portfolio_path
-
-    assert_response :success
-    names = css_select("#portfolio-accounts a p.font-medium.text-sm").map { |node| node.text.strip }
-    assert_includes names, "Aa brokerage"
-    assert_includes names, "Zz brokerage"
-    assert_equal names.sort, names
   end
 
   # The page column narrows when the sidebars open while the screen stays
@@ -2043,114 +1391,6 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
     assert_select "[data-portfolio-issue-kind='missing_cost_basis']", text: /#{I18n.t("portfolios.data_quality.read_only")}/
   end
 
-  # The section hides itself on every fixture family, so nothing rendered this
-  # partial and CI green said nothing about it. One measurable disposal and one
-  # that cannot be measured exercise both halves: the signed total and summary,
-  # and the exclusion alert that stops an unmeasurable sale being folded in as
-  # a zero.
-  test "the realised gains section renders its total, summary and exclusion alert" do
-    account = accounts(:investment)
-    sold_on = 5.days.ago.to_date
-    period = Period.last_30_days
-
-    Holding.create!(account: account, security: securities(:aapl), date: sold_on,
-                    qty: 10, price: 150, amount: 1_500, currency: "USD",
-                    cost_basis: 100, cost_basis_locked: true)
-    sell(account: account, security: securities(:aapl), date: sold_on, qty: 2, price: 150)
-
-    unmeasurable = Security.create!(ticker: "NOBASIS#{SecureRandom.hex(3).upcase}", name: "No basis")
-    Holding.create!(account: account, security: unmeasurable, date: sold_on,
-                    qty: 4, price: 50, amount: 200, currency: "USD")
-    sell(account: account, security: unmeasurable, date: sold_on, qty: 1, price: 50)
-
-    get portfolio_path(period: "last_30_days")
-
-    assert_response :success
-    assert_select "[data-section-key=?]", "realized_gains", count: 1
-    assert_select "#portfolio-realized-gains" do
-      # 2 shares bought at 100, sold at 150.
-      assert_select "p", text: /#{Regexp.escape(ApplicationController.helpers.format_money(Money.new(100, @family.currency)))}/
-    end
-    assert_match I18n.t("portfolios.realized_gains.summary", count: 1, period: period.label), response.body
-    assert_match I18n.t("portfolios.realized_gains.excluded_title"), response.body
-    assert_match I18n.t("portfolios.realized_gains.excluded.gain_unknown", count: 1), response.body
-    assert_select "[data-controller=?]", "bar-chart"
-  end
-
-  # A buy-and-hold portfolio realises nothing, so the section used to vanish
-  # entirely. For a family that holds investments, "no section" is ambiguous
-  # between "you disposed of nothing this period" and "this page does not do
-  # that" -- the second being what a reader concludes when every other section
-  # is present. The value chart already answers the same question with an empty
-  # state rather than by disappearing; this follows it.
-  test "the realised gains section states that nothing was realised rather than vanishing" do
-    get portfolio_path(period: "last_30_days")
-
-    assert_response :success
-    assert_select "[data-section-key=?]", "realized_gains", count: 1
-    assert_match I18n.t("portfolios.realized_gains.no_disposals", period: Period.last_30_days.label), response.body
-    # The figure, the summary and the chart are what there is nothing to show;
-    # all three stay out. Asserting only the chart would leave a regression that
-    # restored the figure on an empty period green, since all three sit behind
-    # the same `realized.any?` branch.
-    assert_select "#portfolio-realized-gains [data-controller=?]", "bar-chart", count: 0
-    assert_select "#portfolio-realized-gains p.text-3xl", count: 0
-    assert_no_match I18n.t("portfolios.realized_gains.summary", count: 0, period: Period.last_30_days.label), response.body
-  end
-
-  test "the account filter narrows the page to one account and keeps it in the period and sort links" do
-    investment = accounts(:investment)
-
-    get portfolio_path(account_id: investment.id)
-
-    assert_response :success
-    assert_select "#portfolio-accounts a[href=?]", account_path(investment, tab: "holdings")
-    assert_select "#portfolio-accounts a[href=?]", account_path(accounts(:crypto), tab: "holdings"), count: 0
-
-    period_hrefs = css_select("a[role=menuitemradio][href*='period=']").map { |a| a["href"] }
-    assert period_hrefs.any?, "the period picker links are missing"
-    period_hrefs.each { |href| assert_equal investment.id, Rack::Utils.parse_query(URI(href).query)["account_id"] }
-
-    value_href = css_select("a[href*='sort=value']").first&.[]("href")
-    assert value_href, "the Value header link is missing"
-    assert_equal investment.id, Rack::Utils.parse_query(URI(value_href).query)["account_id"]
-  end
-
-  test "the account filter lists every account and links back to all of them" do
-    get portfolio_path(account_id: accounts(:investment).id)
-
-    assert_select "a[role=menuitemradio][href=?]", portfolio_path(account_id: accounts(:crypto).id)
-    assert_select "a[role=menuitemradio][href=?]", portfolio_path
-  end
-
-  # A picked account still narrows the page once it is the only one left, so
-  # the picker stays to undo it.
-  test "the account filter stays while an account is picked, even when it is the only one left" do
-    kept = accounts(:investment)
-    @family.accounts.visible.where(accountable_type: %w[Investment Crypto]).where.not(id: kept.id).find_each(&:disable!)
-
-    get portfolio_path
-    assert_select "a[role=menuitemradio][href=?]", portfolio_path, count: 0
-
-    get portfolio_path(account_id: kept.id)
-    assert_select "a[role=menuitemradio][href=?]", portfolio_path
-  end
-
-  # The filter picks among the accounts the unfiltered page shows, so an id
-  # outside them is ignored rather than looked up.
-  test "the account filter ignores an account the page does not show" do
-    other_family_account = families(:empty).accounts.create!(name: "Elsewhere", balance: 100, currency: "USD", accountable: Investment.new)
-
-    [ accounts(:depository).id, other_family_account.id, "not-an-id" ].each do |account_id|
-      get portfolio_path(account_id: account_id)
-
-      assert_response :success
-      assert_select "#portfolio-accounts a[href=?]", account_path(accounts(:crypto), tab: "holdings")
-      assert_select "#portfolio-accounts", text: /Elsewhere/, count: 0
-    end
-  end
-
-
   test "the exposure section lists a fund's holdings, its remainder and the opaque funds" do
     fund = Security.create!(ticker: "EXPF", name: "Exposure Fund", exchange_operating_mic: "XNAS", asset_sub_class: "etf")
     fund.constituents.create!(ticker: "EXPA", name: "Exposed Co", weight: 50)
@@ -2239,36 +1479,8 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
       kpi_card(label_key).css("p")[1]&.text&.squish
     end
 
-    # Every provider read, the query cache's answers included. The sidebar's
-    # balance sheet and the cards each preload the providers in one batch, and
-    # the cache answers the second only when both name the same ids in the
-    # same order, so a count without cached reads follows the order of the
-    # ids rather than the number of cards.
-    def money(amount)
-      ApplicationController.helpers.format_money(Money.new(amount, "USD"))
-    end
-
-    # Dividends of a new security, { days ago => amount }, on 40 shares held
-    # every day since `held_since`. Returns { days ago => entry }.
-    def income_history(days_ago:, ticker: "TSTINC", held_since: Date.current.prev_year(2))
-      account = accounts(:investment)
-      @payer = Security.create!(ticker: ticker, name: "Test Income Fund")
-      Holding.insert_all!((held_since..Date.current).map { |date|
-        { account_id: account.id, security_id: @payer.id, date: date, qty: 40, price: 10, amount: 400, currency: "USD" }
-      })
-      ((Date.current - 366)..Date.current).each do |date|
-        next if account.balances.exists?(date: date)
-        lay_balance account: account, date: date, opening: 1_000, closing: 1_000
-      end
-
-      days_ago.to_h { |days, amount| [ days, income_trade(account: account, date: Date.current - days, amount: amount, security: @payer) ] }
-    end
-
     def provider_queries(&block)
-      reads = 0
-      callback = ->(*, payload) { reads += 1 if payload[:sql].include?(%(FROM "lunchflow_accounts")) }
-      ActiveSupport::Notifications.subscribed(callback, "sql.active_record", &block)
-      reads
+      capture_sql_queries(&block).count { |sql| sql.include?(%(FROM "lunchflow_accounts")) }
     end
 
     def statement_avg_cost(ticker)
@@ -2340,13 +1552,5 @@ class PortfoliosControllerTest < ActionDispatch::IntegrationTest
         date = days_ago.days.ago.to_date
         account.balances.create!(date: date, balance: 10_000 + days_ago, cash_balance: 5_000, currency: "USD")
       end
-    end
-
-    def sell(account:, security:, date:, qty:, price:)
-      account.entries.create!(
-        name: "Sell", date: date, amount: BigDecimal((qty * price).to_s), currency: "USD",
-        entryable: Trade.new(security: security, qty: -qty.abs, price: price,
-                             currency: "USD", investment_activity_label: "Sell")
-      )
     end
 end

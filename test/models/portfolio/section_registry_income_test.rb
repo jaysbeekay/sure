@@ -12,6 +12,7 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
     @as_of = Date.new(2026, 9, 15)
     @period = Period.custom(start_date: @as_of - 30, end_date: @as_of)
     @window_start = @as_of.prev_year + 1.day
+    travel_to @as_of
   end
 
   # The period picker must not move the yearly figure, and the yearly figure
@@ -42,7 +43,7 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
                  "11 and 13 are in the window, 7 is a day too old"
   end
 
-  # Plan item: the bars and the drivers table are the same rows, so for one
+  # The bars and the drivers table are the same rows, so for one
   # period they have to add up to the same figure.
   test "the period's bars add up to the drivers table's income line" do
     pay @as_of - 40, 5
@@ -74,7 +75,7 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
 
   # The chart draws positive heights only, so a month that netted negative has
   # to travel on the other series or it vanishes and the bars stop adding up to
-  # the drivers table. Reversals are rare; this is the case that was dropped.
+  # the drivers table.
   test "a month that netted negative is drawn on the second series, not lost" do
     pay Date.new(2026, 8, 5), 50
     pay Date.new(2026, 9, 2), -8
@@ -88,141 +89,6 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
     assert_equal income_locals[:income][:total],
                  bars.sum(BigDecimal(0)) { |bar| BigDecimal(bar[:income].to_s) - BigDecimal(bar[:expense].to_s) },
                  "income less reversals is the total the drivers table reports"
-  end
-
-  # Yield-on-cost is the issue's third exit criterion: trailing income divided
-  # by cost basis. Worked by hand -- AAPL paid 15 and then 5, both inside the
-  # year (the 15 outside the 30-day period), against a cost basis of 10 x 40:
-  #
-  #   (15 + 5) / 400 = 5%
-  #
-  # The table's own amount is the PERIOD's 5, so a yield computed from the amount
-  # on the row (5 / 400 = 1.25%) is the mistake this separates from the right one.
-  test "yield on cost is the trailing income over the cost basis, not the row's period amount" do
-    aapl = securities(:aapl)
-    income_trade account: @account, date: @as_of - 200, amount: 15, security: aapl
-    income_trade account: @account, date: @as_of - 10, amount: 5, security: aapl
-    lay_history
-    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
-
-    locals = income_locals
-
-    assert_equal [ BigDecimal(5) ], locals[:securities].rows.map(&:amount)
-    assert_in_delta 0.05, locals[:yields].fetch(aapl.id.to_s).to_f, 0.0000001
-  end
-
-  # A yield over a cost basis that covers only some of the position would
-  # overstate it, because the income covers all of it.
-  test "yield on cost is withheld when the cost basis is unknown or the security is no longer held" do
-    aapl = securities(:aapl)
-    msft = securities(:msft)
-    income_trade account: @account, date: @as_of - 10, amount: 5, security: aapl
-    income_trade account: @account, date: @as_of - 9, amount: 6, security: msft
-    lay_history
-    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: nil, security: aapl
-    # MSFT paid but is not held: sold, or never in this scope.
-
-    yields = income_locals[:yields]
-
-    assert_includes yields.keys, aapl.id.to_s
-    assert_nil yields[aapl.id.to_s], "held without a cost basis: no yield, not a yield of zero"
-    assert_includes yields.keys, msft.id.to_s
-    assert_nil yields[msft.id.to_s], "not held: there is no cost basis to divide by"
-  end
-
-  # The case the guard is for. AAPL is held in two accounts and only one has a
-  # cost basis, so the statement still reports a cost (the known part, 10 x 40)
-  # and flags the rest as missing. The income covers BOTH positions, so dividing
-  # it by that partial cost would overstate the yield.
-  test "yield on cost is withheld when only some of a security's positions have a cost basis" do
-    aapl = securities(:aapl)
-    other = create_portfolio_account(family: @family)
-    income_trade account: @account, date: @as_of - 10, amount: 5, security: aapl
-    lay_history
-    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
-    holding_snapshot account: other, date: @as_of, qty: 5, price: 50, cost_basis: nil, security: aapl
-
-    row = InvestmentStatement.new(@family, user: nil).holdings_table_rows.find { |held| held.security == aapl }
-    assert row.missing_cost_basis, "the fixture really is a partly known position"
-    assert_equal BigDecimal(400), row.unrealized.previous.amount, "and its cost is still the known part"
-
-    assert_nil income_locals[:yields].fetch(aapl.id.to_s)
-  end
-
-  # The statement values a holding with `rates[currency] || 1`, so a EUR position
-  # with no rate on record is converted at parity and looks like a perfectly
-  # good cost basis. Dividing by it states a yield nobody can stand behind, with
-  # both income windows fully converted and nothing flagging it.
-  test "yield on cost is withheld when a held position's currency has no rate" do
-    aapl = securities(:aapl)
-    eur = create_portfolio_account(family: @family, currency: "EUR")
-    income_trade account: @account, date: @as_of - 10, amount: 5, security: aapl
-    lay_history
-    holding_snapshot account: eur, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
-
-    assert_nil income_locals[:yields].fetch(aapl.id.to_s), "no EUR rate: the 400 EUR cost is not 400 USD"
-
-    set_rate from: "EUR", to: "USD", date: @as_of, rate: 2.0
-
-    assert_not_nil income_locals[:yields].fetch(aapl.id.to_s),
-                   "the control: with the rate on record the same position yields"
-  end
-
-  # A rateless currency withholds the yields it touches and no others.
-  test "an unrated currency withholds only the securities held in it" do
-    aapl = securities(:aapl)
-    msft = securities(:msft)
-    eur = create_portfolio_account(family: @family, currency: "EUR")
-    income_trade account: @account, date: @as_of - 10, amount: 5, security: aapl
-    income_trade account: @account, date: @as_of - 9, amount: 6, security: msft
-    lay_history
-    holding_snapshot account: eur, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
-    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: msft
-
-    yields = income_locals[:yields]
-
-    assert_nil yields.fetch(aapl.id.to_s), "held in EUR, which has no rate"
-    assert_in_delta 0.015, yields.fetch(msft.id.to_s).to_f, 0.0000001, "held in USD: 6 / 400"
-  end
-
-  # A gifted or inherited position can carry a cost basis of zero on purpose.
-  # Dividing by it is not a yield of infinity; it is no yield.
-  test "yield on cost is withheld, not divided by zero, when the cost basis is zero" do
-    aapl = securities(:aapl)
-    income_trade account: @account, date: @as_of - 10, amount: 5, security: aapl
-    lay_history
-    @account.holdings.create!(
-      security: aapl, date: @as_of, qty: 10, price: 50, amount: 500, currency: "USD",
-      cost_basis: 0, cost_basis_locked: true
-    )
-
-    yields = income_locals[:yields]
-
-    assert_includes yields.keys, aapl.id.to_s
-    assert_nil yields[aapl.id.to_s]
-  end
-
-  # Every other ratio on this page is withheld when a rate is missing (R13).
-  #
-  # Built from a real rateless fixture, not a stub of `rate_missing?`: a EUR
-  # dividend with no EUR rate cannot be converted, which is what raises the flag,
-  # and the USD security beside it still has a perfectly good yield to withhold.
-  test "yield on cost is withheld when a rate is missing" do
-    aapl = securities(:aapl)
-    income_trade account: @account, date: @as_of - 10, amount: 5, security: aapl
-    lay_history
-    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
-    assert_not_nil income_locals[:yields][aapl.id.to_s], "the control: with every rate present, there is a yield"
-
-    eur = create_portfolio_account(family: @family, currency: "EUR")
-    income_trade account: eur, date: @as_of - 9, amount: 3, security: securities(:msft)
-
-    locals = income_locals
-
-    assert Portfolio::Performance.new(
-      family: @family, account_ids: [ @account.id, eur.id ], period: @period
-    ).rate_missing?, "the fixture really does have a missing rate"
-    assert_nil locals[:yields][aapl.id.to_s], "the USD security's yield is withheld too"
   end
 
   # The point of the unattributed bucket, at the level a user sees it.
@@ -239,11 +105,9 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
     assert_equal BigDecimal(12), locals[:income][:total]
   end
 
-  # R13 for the figures that cannot be withheld. Income, fees and the bars are
-  # money, so they are reported whatever happens -- but an entry in a currency
-  # with no rate drops out of their SQL sum, and a total that silently leaves
-  # something out is the defect Realised P&L names its exclusions to avoid. The
-  # section says so, for either window, because it prints both.
+  # Income, fees and the bars are money, so they are reported whatever happens,
+  # but an entry in a currency with no rate drops out of their sum. The section
+  # says so, for either window, because it prints both.
   test "the income section flags a missing exchange rate, and not otherwise" do
     pay @as_of - 10, 5
     lay_history
@@ -271,7 +135,6 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
     assert_equal true, income_locals[:rate_missing]
   end
 
-  # Visible and empty, not absent: see the comment on the registry entry.
   test "a period with no income still shows the section, with no bars" do
     lay_history
 
@@ -302,102 +165,422 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
     assert_equal BigDecimal(10), securities.cash_received
   end
 
-  # Both comparison years are fixed by `as_of`: the 30-day period holds one of
-  # the four payments and must not become the comparison.
-  test "each listed security compares the year to as_of with the year before, whatever the period is" do
-    aapl = securities(:aapl)
-    holding_snapshot account: @account, date: @as_of.prev_year(2) + 1, qty: 10, price: 50, cost_basis: 40, security: aapl
-    [ [ 10, 6 ], [ 200, 5 ], [ 400, 4 ], [ 700, 4 ] ].each do |days, amount|
-      income_trade account: @account, date: @as_of - days, amount: amount, security: aapl
-    end
+  test "the income section flags a missing exchange rate that is only in a period before the trailing year" do
     lay_history
+    eur = create_portfolio_account(family: @family, currency: "EUR")
+    income_trade account: eur, date: Date.new(2025, 8, 5), amount: 2
+    assert_equal false, income_locals[:rate_missing], "the control: outside both windows"
 
-    change = income_locals[:changes].fetch(aapl.id.to_s)
+    @period = Period.custom(start_date: Date.new(2025, 7, 15), end_date: Date.new(2025, 8, 30))
 
-    assert_equal BigDecimal(11), change.current
-    assert_equal BigDecimal(8), change.previous
-    assert_in_delta 0.375, change.fraction.to_f, 0.0000001
+    assert_equal true, income_locals[:rate_missing]
   end
 
-  test "the section's per-share figures are keyed by payment" do
-    aapl = securities(:aapl)
-    paid_on = @as_of - 10
-    Portfolio::IncomePerShare::ENTITLEMENT_DAYS.downto(1) do |days|
-      holding_snapshot account: @account, date: paid_on - days, qty: 40, price: 50, cost_basis: 40, security: aapl
-    end
-    dividend = income_trade account: @account, date: paid_on, amount: BigDecimal("36.4"), security: aapl
+  # 15 and 5 paid in the year, only the 5 in the period, on a cost of 10 x 40.
+  # From the row's own amount it would be 1.25%.
+  test "the yield is the year's income over the cost, not the period's" do
+    pay_from aapl, 15, days_ago: 200
+    pay_from aapl, 5, days_ago: 10
     lay_history
+    hold aapl
 
-    assert_equal({ dividend.id => BigDecimal("0.91") }, income_locals[:per_share].transform_values(&:amount))
+    assert_equal BigDecimal(5), income_locals[:securities].rows.sole.amount
+    assert_in_delta 0.05, income_locals[:yields].fetch(aapl.id).to_f, 0.0000001
   end
 
-  # Three annual payments are three years of history, which neither the period
-  # nor the comparison years hold.
-  test "the calendar reads three years back whatever the period is, for securities still held" do
-    aapl = securities(:aapl)
+  test "the yield covers every account the security is held in" do
+    pay_from aapl, 30, days_ago: 10
+    lay_history
+    hold aapl
+    hold aapl, account: create_portfolio_account(family: @family), qty: 20, cost_basis: 10
+
+    assert_in_delta 0.05, income_locals[:yields].fetch(aapl.id).to_f, 0.0000001, "30 / (400 + 200)"
+  end
+
+  # The income covers the whole position, so a cost that covers part of it
+  # would overstate the yield.
+  test "there is no yield while the cost of any position in the security is unknown" do
+    pay_from aapl, 5, days_ago: 10
+    lay_history
+    hold aapl
+    assert income_locals[:yields].key?(aapl.id), "the control: every cost is known"
+
+    hold aapl, account: create_portfolio_account(family: @family), cost_basis: nil
+
+    assert_empty income_locals[:yields]
+  end
+
+  test "there is no yield for a security no longer held, or held at no cost" do
+    pay_from aapl, 5, days_ago: 10
+    pay_from securities(:msft), 5, days_ago: 9
+    lay_history
+    @account.holdings.create!(security: aapl, date: @as_of, qty: 10, price: 50, amount: 500, currency: "USD", cost_basis: 0, cost_basis_locked: true)
+
+    assert_equal 2, income_locals[:securities].rows.size
+    assert_empty income_locals[:yields]
+  end
+
+  # A cost in a currency with no rate withholds that security's yield and no
+  # other's; with the rate stored, 5 over 400 and 400 at 2.0.
+  test "a position in a currency with no rate withholds only its own security's yield" do
     msft = securities(:msft)
-    [ aapl, msft ].each do |security|
-      [ 0, 1, 2 ].each { |years| income_trade account: @account, date: Date.new(2026, 3, 18).prev_year(years), amount: 50, security: security }
-    end
+    pay_from aapl, 5, days_ago: 10
+    pay_from msft, 6, days_ago: 9
     lay_history
-    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
+    hold msft
+    hold aapl
+    hold aapl, account: create_portfolio_account(family: @family, currency: "EUR")
 
-    calendar = income_locals[:calendar]
+    assert_equal [ msft.id ], income_locals[:yields].keys
 
-    assert_equal [ [ aapl, Date.new(2027, 3, 18), :annual ] ], calendar[:upcoming].map { |entry| [ entry.security, entry.date, entry.cadence ] }
-    assert_empty calendar[:withheld]
+    set_rate from: "EUR", to: "USD", date: @as_of, rate: 2
+    assert_in_delta 5.0 / 1200, income_locals[:yields].fetch(aapl.id).to_f, 0.0000001
   end
 
-  # Due on 25 August, three weeks late, and each payment three weeks early on
-  # the year before: exactly three years back leaves two of the three.
-  test "the calendar still lists a yearly payer whose payment is overdue" do
-    aapl = securities(:aapl)
-    [ Date.new(2023, 7, 14), Date.new(2024, 8, 4), Date.new(2025, 8, 25) ].each do |date|
-      income_trade account: @account, date: date, amount: 50, security: aapl
-    end
+  # 5 paid here over a cost of 400; the 50 came from units in a broker that is
+  # closed, and those are not in the cost.
+  test "the yield leaves out income from an account that no longer holds the security" do
+    pay_from aapl, 5, days_ago: 10
     lay_history
-    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
+    hold aapl
+    closed = create_portfolio_account(family: @family, name: "Closed broker")
+    income_trade account: closed, date: @as_of - 100, amount: 50, security: aapl
+    closed.update!(status: "disabled", disabled_at: @as_of - 50)
 
-    assert_equal [ Date.new(2026, 8, 25) ], income_locals[:calendar][:upcoming].map(&:date)
+    assert_equal BigDecimal(55), income_locals[:trailing][:total], "the premise: its income is in the year"
+    assert_in_delta 0.0125, income_locals[:yields].fetch(aapl.id).to_f, 0.0000001
   end
 
-  # The payment that dropped out could be the one that breaks the cadence, or
-  # the latest one. It says nothing about any other security.
-  test "the calendar withholds a security with an unconvertible payment, and no other" do
-    aapl, msft = securities(:aapl), securities(:msft)
-    [ aapl, msft ].each do |security|
-      3.times { |years| income_trade account: @account, date: Date.new(2026, 3, 18).prev_year(years), amount: 50, security: security }
-      holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: security
-    end
+  test "there is no yield, rather than 0%, when only accounts that no longer hold the security were paid" do
     lay_history
-    assert_equal 2, income_locals[:calendar][:upcoming].size, "the control: every rate is present"
+    hold aapl
+    income_trade account: create_portfolio_account(family: @family), date: @as_of - 10, amount: 5, security: aapl
 
-    eur = create_portfolio_account(family: @family, currency: "EUR")
-    income_trade account: eur, date: Portfolio::IncomeCalendar.history_start(@as_of), amount: 3, security: aapl
-
-    calendar = income_locals[:calendar]
-    assert_equal [ msft ], calendar[:upcoming].map(&:security)
-    assert_equal [ aapl ], calendar[:withheld]
+    assert_equal [ aapl ], income_locals[:securities].rows.map(&:security)
+    assert_empty income_locals[:yields]
   end
 
-  # None of these is a payment left out of a held security's history.
-  test "a missing rate for anything but a held security's payment withholds nothing" do
-    aapl, msft = securities(:aapl), securities(:msft)
-    3.times { |years| income_trade account: @account, date: Date.new(2026, 3, 18).prev_year(years), amount: 50, security: aapl }
-    holding_snapshot account: @account, date: @as_of, qty: 10, price: 50, cost_basis: 40, security: aapl
+  # SnapTrade records no security on a cash dividend, so it could be any
+  # holding's in that account. Interest is no holding's.
+  test "there is no yield while an account holding the security has a dividend that names none" do
+    pay_from aapl, 5, days_ago: 10
     lay_history
-    eur = create_portfolio_account(family: @family, currency: "EUR")
-    fee_entry account: eur, date: @as_of - 5, amount: 2
-    income_transaction account: eur, date: @as_of - 5, amount: 2
-    income_trade account: eur, date: @as_of - 5, amount: 2, security: msft
-    income_trade account: eur, date: @as_of - 5, amount: 0, security: aapl
+    hold aapl
+    other = create_portfolio_account(family: @family)
+    income_transaction account: other, date: @as_of - 100, amount: 9
+    income_transaction account: @account, date: @as_of - 100, amount: 9, label: "Interest"
+    assert_in_delta 0.0125, income_locals[:yields].fetch(aapl.id).to_f, 0.0000001, "neither concerns this holding"
 
-    calendar = income_locals[:calendar]
-    assert_equal [ aapl ], calendar[:upcoming].map(&:security)
-    assert_empty calendar[:withheld]
+    income_transaction account: @account, date: @as_of - 100, amount: 9
+
+    assert_empty income_locals[:yields]
+  end
+
+  # Income that dropped out of the year would understate the yield, whichever
+  # security it came from.
+  test "there is no yield while a rate is missing in the year" do
+    pay_from aapl, 5, days_ago: 10
+    lay_history
+    hold aapl
+    income_trade account: create_portfolio_account(family: @family, currency: "EUR"), date: @as_of - 200, amount: 3, security: aapl
+
+    assert_empty income_locals[:yields]
+  end
+
+  # Both years are fixed by `as_of`: the period holds only the first payment.
+  test "a security's last twelve months are set beside the twelve before, whatever the period is" do
+    [ [ 10, 6 ], [ 200, 5 ], [ 364, 3 ], [ 365, 4 ], [ 700, 2 ], [ 730, 90 ] ].each { |days, amount| pay_from aapl, amount, days_ago: days }
+
+    assert_equal({ aapl.id => { current: 14, previous: 6 } }, income_locals[:years])
+  end
+
+  test "a security that paid nothing the year before, or less than was reversed, is not compared" do
+    record_since 800
+    pay_from aapl, 6, days_ago: 10
+    assert_empty income_locals[:years]
+
+    pay_from aapl, -6, days_ago: 400
+    assert_empty income_locals[:years]
+  end
+
+  test "the earlier year is not worked out when no account has records that old" do
+    pay_from aapl, 6, days_ago: 10
+    windows = -> { [].tap { |starts| InvestmentStatement.any_instance.stubs(:performance).with { |period:| starts << period.start_date }.returns(@performance); income_locals } }
+    @performance = InvestmentStatement.new(@family, user: nil).performance(period: @period)
+
+    assert_not_includes windows.call, @as_of.prev_year(2) + 1
+    record_since 800
+    assert_includes windows.call, @as_of.prev_year(2) + 1
+  end
+
+  # Paid monthly throughout, an account linked 14 months ago has two of the
+  # earlier year's twelve payments.
+  test "a security is compared only when the records of every account it paid into reach the earlier year's first day" do
+    first_day = (@as_of - (@as_of.prev_year(2) + 1)).to_i
+    [ 10, 400 ].each { |days| pay_from aapl, 6, days_ago: days }
+    assert_empty income_locals[:years]
+
+    entry = record_since first_day - 1
+    assert_empty income_locals[:years]
+    entry.update!(date: entry.date - 1)
+    assert_equal [ aapl.id ], income_locals[:years].keys
+
+    second = create_portfolio_account(family: @family)
+    income_trade account: second, date: @as_of - 20, amount: 3, security: aapl
+    assert_empty income_locals[:years]
+    record_since first_day, account: second
+    assert_equal [ aapl.id ], income_locals[:years].keys
+  end
+
+  # Its own dividends may be older than the first record its provider sent.
+  test "a security is not compared while an account holding it has no records that old" do
+    record_since 800
+    [ 10, 400 ].each { |days| pay_from aapl, 6, days_ago: days }
+    second = create_portfolio_account(family: @family)
+    hold aapl, account: second
+    assert_empty income_locals[:years]
+
+    record_since 800, account: second
+    assert_equal [ aapl.id ], income_locals[:years].keys
+  end
+
+  # What it paid after the account was closed is not read.
+  test "a security is not compared once an account it paid into is closed" do
+    record_since 800
+    [ 10, 400 ].each { |days| pay_from aapl, 6, days_ago: days }
+    closed = create_portfolio_account(family: @family)
+    record_since 800, account: closed
+    income_trade account: closed, date: @as_of - 400, amount: 3, security: aapl
+    lay_balance account: closed, date: @as_of - 100, opening: 1_000, closing: 1_000
+    assert_equal({ current: 6, previous: 9 }, income_locals[:years][aapl.id])
+
+    closed.disable!
+    assert_empty income_locals[:years]
+  end
+
+  # Linking an account dates an opening balance two years back, whatever the
+  # provider sent.
+  test "an opening balance is not a record of the earlier year" do
+    [ 10, 400 ].each { |days| pay_from aapl, 6, days_ago: days }
+    @account.entries.create!(name: "Opening balance", date: @as_of - 800, amount: 1_000, currency: "USD", entryable: Valuation.new(kind: "opening_anchor"))
+
+    assert_empty income_locals[:years]
+  end
+
+  test "no security is compared while a rate is missing in either year" do
+    record_since 800
+    [ 10, 400 ].each { |days| pay_from aapl, 6, days_ago: days }
+    euros = create_portfolio_account(family: @family, currency: "EUR")
+
+    [ 200, 500 ].each do |days|
+      entry = income_trade account: euros, date: @as_of - days, amount: 3, security: aapl
+      assert_empty income_locals[:years], "#{days} days ago"
+      entry.destroy!
+    end
+    assert_equal [ aapl.id ], income_locals[:years].keys
+  end
+
+  # It may be this security's, also in an account that never names one.
+  test "no security is compared while a dividend in either year names none" do
+    record_since 800
+    [ 10, 400 ].each { |days| pay_from aapl, 6, days_ago: days }
+    other = create_portfolio_account(family: @family)
+
+    [ 200, 500 ].each do |days|
+      entry = income_transaction account: other, date: @as_of - days, amount: 3
+      assert_empty income_locals[:years], "#{days} days ago"
+      entry.destroy!
+    end
+    income_transaction account: other, date: @as_of - 200, amount: 3, label: "Interest"
+    assert_equal [ aapl.id ], income_locals[:years].keys
+  end
+
+  # Three yearly payments are more history than any other figure reads.
+  test "the next payment is worked out from three years, whatever the period is, for a security still held" do
+    msft = securities(:msft)
+    [ aapl, msft ].each { |security| 3.times { |years| income_trade account: @account, date: @as_of.prev_year(years) - 60, amount: 50 + years, security: security } }
+    hold aapl
+
+    entry = income_locals[:expected].sole
+
+    assert_equal [ aapl, @as_of.next_year - 60, 50, :annual ], [ entry.security, entry.date, entry.amount, entry.cadence ]
+  end
+
+  # The control is the same payments with the rate stored.
+  test "no payment is expected while a rate is missing" do
+    4.times { |quarter| income_trade account: @account, date: (@as_of - 40) << (3 * quarter), amount: 50, security: aapl }
+    hold aapl
+    income_trade account: create_portfolio_account(family: @family, currency: "EUR"), date: @as_of - 20, amount: 5, security: aapl
+    assert_empty income_locals[:expected]
+
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: @as_of - 20, rate: 1)
+    assert_equal [ 50 ], income_locals[:expected].map(&:amount)
+  end
+
+  # It may be the payment that looks overdue. One from before the last payment
+  # cannot be, and nor can one in an account that does not hold the security.
+  test "a security has no expected payment while a newer dividend that names none is in an account holding it" do
+    4.times { |quarter| income_trade account: @account, date: (@as_of - 95) << (3 * quarter), amount: 50, security: aapl }
+    hold aapl
+    other = create_portfolio_account(family: @family)
+
+    [ [ @account, 95 ], [ @account, 120 ], [ other, 3 ] ].each { |account, days| income_transaction account: account, date: @as_of - days, amount: 50 }
+    income_transaction account: @account, date: @as_of - 3, amount: 50, label: "Interest"
+    assert_equal [ 50 ], income_locals[:expected].map(&:amount)
+
+    income_transaction account: @account, date: @as_of - 94, amount: 50
+    assert_empty income_locals[:expected]
+  end
+
+  # Tax on another security's dividend, or a payment taken back, is money out.
+  test "a debit that names no security hides no expected payment" do
+    4.times { |quarter| income_trade account: @account, date: (@as_of - 40) << (3 * quarter), amount: 50, security: aapl }
+    hold aapl
+
+    income_transaction account: @account, date: @as_of - 3, amount: -5
+    assert_equal [ 50 ], income_locals[:expected].map(&:amount)
+
+    income_transaction account: @account, date: @as_of - 2, amount: 5
+    assert_empty income_locals[:expected], "a debit does not take back what was paid after it"
+  end
+
+  # The debit can be the tax on another security's dividend.
+  test "a larger debit beside a dividend that names no security does not cancel it" do
+    4.times { |quarter| income_trade account: @account, date: (@as_of - 80) << (3 * quarter), amount: 50, security: aapl }
+    hold aapl
+    income_transaction account: @account, date: @as_of - 14, amount: 5
+    income_transaction account: @account, date: @as_of - 13, amount: "-7.5"
+
+    assert_empty income_locals[:expected]
+  end
+
+  test "a dividend that names no security and was taken back hides no expected payment" do
+    4.times { |quarter| income_trade account: @account, date: (@as_of - 80) << (3 * quarter), amount: 50, security: aapl }
+    hold aapl
+    income_transaction account: @account, date: @as_of - 14, amount: 5
+    income_transaction account: @account, date: @as_of - 13, amount: -5
+    assert_equal [ 50 ], income_locals[:expected].map(&:amount)
+
+    income_transaction account: @account, date: @as_of - 12, amount: 5
+    assert_empty income_locals[:expected]
+  end
+
+  test "money taken back in one account does not cancel a dividend in another" do
+    other = create_portfolio_account(family: @family)
+    4.times { |quarter| income_trade account: @account, date: (@as_of - 80) << (3 * quarter), amount: 50, security: aapl }
+    hold aapl
+    income_transaction account: @account, date: @as_of - 14, amount: 5
+    income_transaction account: other, date: @as_of - 13, amount: -5
+
+    assert_empty income_locals[:expected]
+  end
+
+  # The payment that was taken back is not the last one, so the dividend that
+  # names none is newer. Of two parts paid days apart, the later one is the last.
+  test "a dividend that names no security is compared with the last payment that was kept" do
+    4.times { |quarter| income_trade account: @account, date: (@as_of - 95) << (3 * quarter), amount: 50, security: aapl }
+    income_trade account: @account, date: @as_of - 92, amount: 10, security: aapl
+    hold aapl
+    income_transaction account: @account, date: @as_of - 93, amount: 50
+    income_trade account: @account, date: @as_of - 3, amount: 50, security: aapl
+    income_trade account: @account, date: @as_of - 2, amount: -50, security: aapl
+    assert_equal [ 60 ], income_locals[:expected].map(&:amount)
+
+    income_transaction account: @account, date: @as_of - 4, amount: 50
+    assert_empty income_locals[:expected]
+  end
+
+  # Tax withheld can name the security when its dividend does not.
+  test "money taken back after a dividend that names no security does not stand for a payment" do
+    4.times { |quarter| income_trade account: @account, date: (@as_of - 95) << (3 * quarter), amount: 50, security: aapl }
+    hold aapl
+    income_trade account: @account, date: @as_of - 2, amount: -5, security: aapl
+    assert_equal [ 50 ], income_locals[:expected].map(&:amount)
+
+    income_transaction account: @account, date: @as_of - 4, amount: 50
+    assert_empty income_locals[:expected]
+  end
+
+  test "a security with nothing but tax on record has no expected payment" do
+    income_trade account: @account, date: @as_of - 2, amount: -5, security: aapl
+    income_transaction account: @account, date: @as_of - 4, amount: 50
+    hold aapl
+
+    assert_empty income_locals[:expected]
+  end
+
+  # The other account's payment, named and later, is not this one.
+  test "a dividend that names no security is compared with the last payment into its own account" do
+    other = create_portfolio_account(family: @family)
+    [ @account, other ].each do |account|
+      4.times { |quarter| income_trade account: account, date: (@as_of - 95) << (3 * quarter), amount: 50, security: aapl }
+      hold aapl, account: account
+    end
+    assert_equal [ 100 ], income_locals[:expected].map(&:amount)
+
+    income_transaction account: @account, date: @as_of - 4, amount: 50
+    income_trade account: other, date: @as_of - 3, amount: 50, security: aapl
+    assert_empty income_locals[:expected]
+  end
+
+  test "in an account the security has not paid into yet, it is compared with the last payment anywhere" do
+    other = create_portfolio_account(family: @family)
+    4.times { |quarter| income_trade account: @account, date: (@as_of - 95) << (3 * quarter), amount: 50, security: aapl }
+    hold aapl
+    hold aapl, account: other
+
+    income_transaction account: other, date: @as_of - 120, amount: 50
+    assert_equal [ 50 ], income_locals[:expected].map(&:amount)
+
+    income_transaction account: other, date: @as_of - 3, amount: 50
+    assert_empty income_locals[:expected]
+  end
+
+  # Its entry carries no cash, so the security is listed with no payments.
+  test "a security that has paid only in stock has no expected payment" do
+    income_trade account: @account, date: @as_of - 40, amount: 0, security: aapl
+    income_transaction account: @account, date: @as_of - 3, amount: 50
+    hold aapl
+
+    assert_empty income_locals[:expected]
+  end
+
+  test "a rate missing only in the picked period hides no expected payment" do
+    4.times { |quarter| income_trade account: @account, date: (@as_of - 40) << (3 * quarter), amount: 50, security: aapl }
+    hold aapl
+    income_trade account: create_portfolio_account(family: @family, currency: "EUR"), date: @as_of - 500, amount: 5, security: aapl
+    @period = Period.custom(start_date: @as_of - 600, end_date: @as_of)
+
+    assert income_locals[:rate_missing], "precondition: the period has the missing rate"
+    assert_equal [ 50 ], income_locals[:expected].map(&:amount)
+  end
+
+  test "interest on an account's own cash is not an expected payment" do
+    cash = Security.cash_for(@account)
+    4.times { |month| income_trade account: @account, date: (@as_of - 5) << month, amount: 3, security: cash, label: "Interest" }
+    hold cash
+
+    assert_empty income_locals[:expected]
   end
 
   private
+    def aapl
+      securities(:aapl)
+    end
+
+    # An entry that is no income, so the account's records reach that far back.
+    def record_since(days_ago, account: @account)
+      account.entries.create!(name: "Deposit", date: @as_of - days_ago, amount: -5, currency: account.currency, entryable: Transaction.new)
+    end
+
+    def pay_from(security, amount, days_ago:)
+      income_trade account: @account, date: @as_of - days_ago, amount: amount, security: security
+    end
+
+    def hold(security, account: @account, qty: 10, cost_basis: 40)
+      holding_snapshot account: account, date: @as_of, qty: qty, price: 50, cost_basis: cost_basis, security: security
+    end
+
     def pay(date, amount)
       entry = income_trade account: @account, date: date, amount: amount
       (@payouts ||= {})[date] = BigDecimal(amount.to_s)

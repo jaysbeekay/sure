@@ -233,8 +233,9 @@ class Portfolio::DailyReturns
   end
 
   # Each income entry the rows count, and each Reinvestment entry, one Hash per
-  # entry: { entry_id:, account_id:, security_id:, date:, kind:, entryable_type:, amount: } in
-  # the family currency. `kind` is "income" (amount signed as income: a
+  # entry: { entry_id:, account_id:, security_id:, date:, kind:, label:,
+  # entryable_type:, amount:, currency:, entry_amount: }: `amount` in the
+  # family's currency, `entry_amount` as recorded, in `currency`. `kind` is "income" (amount signed as income: a
   # reversal is negative) or "reinvestment" (the cash it spent; purchases
   # only, so positive). `security_id` is nil when the entry names none.
   #
@@ -243,14 +244,22 @@ class Portfolio::DailyReturns
   # active-until and split-parent predicates. An unconvertible entry drops out
   # of both, and #rate_missing? reports it.
   def income_entries
-    @income_entries ||= classified_income_entries.select { |entry| entry[:amount] }
-  end
+    return [] if account_ids.empty?
 
-  # The securities named by income that dropped out of #income_entries for want
-  # of a rate, as stored. #rate_missing? is about the whole scope, so it cannot
-  # say whose income is incomplete.
-  def unconverted_income_security_ids
-    classified_income_entries.reject { |entry| entry[:amount] }.filter_map { |entry| entry[:security_id] }.uniq
+    @income_entries ||= ActiveRecord::Base.connection.select_all(bind_and_splice(income_entries_query)).to_a.map do |raw|
+      {
+        entry_id: raw["entry_id"],
+        account_id: raw["account_id"],
+        security_id: raw["security_id"],
+        date: Date.parse(raw["date"].to_s),
+        kind: raw["kind"],
+        label: raw["label"],
+        entryable_type: raw["entryable_type"],
+        amount: decimal(raw["amount"]),
+        currency: raw["currency"],
+        entry_amount: decimal(raw["entry_amount"])
+      }
+    end
   end
 
   # The rate an entry carries itself (extra["exchange_rate"] on its Trade or
@@ -1422,25 +1431,6 @@ class Portfolio::DailyReturns
       self.class.journal_sql(entry: "entries", trade: "trades")
     end
 
-    # The entries behind #income_entries, and the income no rate converts, whose
-    # amount is nil. (The query keeps a reinvestment only on a positive amount,
-    # so one without a rate is not here.)
-    def classified_income_entries
-      return [] if account_ids.empty?
-
-      @classified_income_entries ||= ActiveRecord::Base.connection.select_all(bind_and_splice(income_entries_query)).to_a.map do |raw|
-        {
-          entry_id: raw["entry_id"],
-          account_id: raw["account_id"],
-          security_id: raw["security_id"],
-          date: Date.parse(raw["date"].to_s),
-          kind: raw["kind"],
-          entryable_type: raw["entryable_type"],
-          amount: (decimal(raw["amount"]) if raw["amount"])
-        }
-      end
-    end
-
     def income_entries_query
       <<~SQL
         WITH account_windows AS (
@@ -1467,7 +1457,9 @@ class Portfolio::DailyReturns
             ) AS security_id,
             #{fragment(:flow_class_sql)} AS flow_class,
             #{fragment(:flow_label_sql)} AS label,
-            entries.amount * entry_fx.rate * fx.rate AS amount
+            entries.amount * entry_fx.rate * fx.rate AS amount,
+            COALESCE(entries.currency, entry_accounts.currency) AS currency,
+            entries.amount AS entry_amount
           FROM entries
           JOIN accounts entry_accounts ON entry_accounts.id = entries.account_id
           LEFT JOIN account_windows flow_windows ON flow_windows.account_id = entries.account_id
@@ -1478,14 +1470,14 @@ class Portfolio::DailyReturns
             AND entries.date BETWEEN :start_date AND LEAST(DATE :end_date, DATE :today)
             AND (flow_windows.active_until_date IS NULL OR entries.date <= flow_windows.active_until_date)
             AND #{not_split_parent_sql}
-            -- Nothing is nothing in any currency: a stock dividend's entry
-            -- needs no rate.
-            AND (entries.amount <> 0 OR (entry_fx.rate IS NOT NULL AND fx.rate IS NOT NULL))
+            AND entry_fx.rate IS NOT NULL
+            AND fx.rate IS NOT NULL
         )
         SELECT
-          entry_id, account_id, security_id, date, entryable_type,
+          entry_id, account_id, security_id, date, label, entryable_type, currency,
           CASE WHEN flow_class = 'income' THEN 'income' ELSE 'reinvestment' END AS kind,
-          CASE WHEN flow_class = 'income' THEN -amount ELSE amount END AS amount
+          CASE WHEN flow_class = 'income' THEN -amount ELSE amount END AS amount,
+          CASE WHEN flow_class = 'income' THEN -entry_amount ELSE entry_amount END AS entry_amount
         FROM classified
         -- A Reinvestment, Trade or Transaction, only as cash going out. A
         -- split part counts on its own sign, a fee part included, since

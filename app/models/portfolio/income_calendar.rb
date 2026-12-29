@@ -12,7 +12,9 @@
 # is the expected one, come early: nothing more is due from that run.
 #
 # A security then has one entry: the soonest date any account expects, and the
-# last payments of the accounts that expect one within the tolerance of it.
+# last payments of the accounts that expect one within the tolerance of it. An
+# account with too few payments for a cadence counts too, when its last one came
+# within the tolerance of the soonest account's.
 class Portfolio::IncomeCalendar
   # Yearly and half-yearly dates follow the results announcement, which moves
   # by weeks. A yearly run needs three payments and not four because the fourth
@@ -31,12 +33,15 @@ class Portfolio::IncomeCalendar
   # after it. Entries this close are one payment.
   SAME_PAYMENT_DAYS = 5
 
-  Payment = Data.define(:date, :amount, :events) do
-    # Its entry, when that names the payment's per-share figure
-    # (Portfolio::IncomePerShare): all of it paid on one day, no tax taken off.
-    def entry_id
-      events.first.entry_id if events.all? { |event| event.amount.positive? && event.date == date }
-    end
+  # How far a reversal may be from the payment it takes back, as a share of it:
+  # the two can be converted at different days' rates. Tax takes far less.
+  REVERSAL_MARGIN = BigDecimal("0.05")
+
+  # `credits` are the events it was paid in, oldest first: more than one when it
+  # came in parts.
+  Payment = Data.define(:credits, :amount) do
+    def date = credits.first.date
+    def last_date = credits.last.date
   end
 
   Run = Data.define(:cadence, :payments, :drift) do
@@ -47,14 +52,100 @@ class Portfolio::IncomeCalendar
 
   # `date` can be up to the cadence's tolerance before `as_of`: expected by
   # now and not on record yet. `amount` is what was last paid, not a forecast.
-  Upcoming = Data.define(:security, :date, :amount, :entry_id, :cadence, :payments)
+  Upcoming = Data.define(:security, :date, :amount, :cadence, :payments)
 
   # The first day of the history a yearly run needs: its payments, with the
   # last overdue by the whole tolerance and every step early by as much.
   def self.history_start(as_of)
     yearly = CADENCES.max_by(&:months)
-    (as_of << yearly.months * yearly.min_payments) - yearly.tolerance_days * yearly.min_payments
+    last = (as_of - yearly.tolerance_days) << yearly.months
+    # One step at a time, since a leap day between two of them moves the date.
+    (yearly.min_payments - 1).times.reduce(last) { |date, _| (date << yearly.months) - yearly.tolerance_days }
   end
+
+  # The payments into one account, oldest first, that its events add up to. A
+  # group that nets to nothing or less, a payment and its reversal, is not one.
+  # Grouped again without the reversed entries, which can be all that joined two
+  # payments. A debit they joined to a payment stays with it.
+  def self.payments_from(events)
+    close_together(events).flat_map { |group|
+      close_together(without_reversed(group)).slice_when { |_, later| later.any? { |event| event.amount.positive? } }.map(&:flatten)
+    }.filter_map do |kept|
+      credits = kept.select { |event| event.amount.positive? }
+      net = kept.sum(BigDecimal(0), &:amount)
+      # What is left when a payment was taken back after tax, or in one sum
+      # for several parts, is no payment either.
+      Payment.new(credits: credits, amount: net) if net > credits.sum(BigDecimal(0), &:amount) * REVERSAL_MARGIN
+    end
+  end
+
+  # The credits into one account that no reversal took back afterwards. For
+  # events that name no security: they can be of several, so a debit that does
+  # not match a credit says nothing about it.
+  def self.credits_kept(events)
+    close_together(events).flat_map { |group| group - taken_back(group) { |credit, reversal| credit.date <= reversal.date } }
+      .select { |event| event.amount.positive? }
+  end
+
+  def self.close_together(events)
+    events.sort_by(&:date).chunk_while { |earlier, later| (later.date - earlier.date).to_i <= SAME_PAYMENT_DAYS }
+  end
+  private_class_method :close_together
+
+  # The events without each reversal and the credit it took back: one from that
+  # day or before, or, where a provider dates the reversal first, a later one.
+  def self.without_reversed(events)
+    left = events - taken_back(events) { |credit, reversal| credit.date <= reversal.date }
+    left - taken_back(left) { true }
+  end
+  private_class_method :without_reversed
+
+  # The reversals and credits that go together among those the block allows: as
+  # many as can be, then the nearest amounts, then the earliest credits. One
+  # reversal is added at a time, by the cheapest route to a free credit. A route
+  # can have a reversal give up its credit and take another.
+  def self.taken_back(events)
+    credits = events.select { |event| event.amount.positive? }
+    reversals = events.select { |event| event.amount.negative? }
+    costs = reversals.index_with do |reversal|
+      credits.filter_map do |credit|
+        # A group can go on for weeks, one entry close to the next.
+        next if (reversal.date - credit.date).abs > SAME_PAYMENT_DAYS
+
+        difference = (credit.amount + reversal.amount).abs
+        [ credit, [ difference, credit.date.jd ] ] if difference <= credit.amount * REVERSAL_MARGIN && yield(credit, reversal)
+      end.to_h
+    end
+
+    taken = {} # credit => the reversal that took it back
+    loop do
+      # Each as [ cost so far, pairs that lead to it ].
+      routes = (reversals - taken.values).index_with { [ [ 0, 0 ], [] ] }
+      reached = {}
+      waiting = routes.keys
+      while (reversal = waiting.shift)
+        so_far, pairs = routes[reversal]
+        costs[reversal].each do |credit, cost|
+          total = so_far.zip(cost).map(&:sum)
+          next if reached.key?(credit) && (reached[credit].first <=> total) <= 0
+
+          reached[credit] = [ total, pairs + [ [ credit, reversal ] ] ]
+          next unless (holder = taken[credit])
+
+          routes[holder] = [ total.zip(costs[holder][credit]).map { |sum, given_up| sum - given_up }, reached[credit].last ]
+          waiting << holder
+        end
+      end
+
+      free = reached.except(*taken.keys).values
+      break if free.empty?
+
+      free.min_by(&:first).last.each { |credit, reversal| taken[credit] = reversal }
+    end
+
+    taken.to_a.flatten
+  end
+  private_class_method :taken_back
 
   # `rows` are Portfolio::IncomeBySecurity rows over the history, and
   # `positions` the [account id, security id] pairs held at `as_of`.
@@ -71,30 +162,21 @@ class Portfolio::IncomeCalendar
   end
 
   private
-    # The per-share figure is before tax and the amount after it, so the entry is
-    # named only when every payment in the amount could name its own.
     def upcoming_for(row)
-      runs = row.events.group_by(&:account_id).filter_map do |account_id, events|
-        run_of(payments_from(events)) if @positions.include?([ account_id.to_s, row.security.id.to_s ])
-      end
+      held = row.events.group_by(&:account_id).select { |account_id, _| @positions.include?([ account_id.to_s, row.security.id.to_s ]) }
+      without_run, with_run = held.values.map { |events| self.class.payments_from(events) }.map { |payments| [ payments, run_of(payments) ] }.partition { |_, run| run.nil? }
+      runs = with_run.map(&:last)
       soonest = runs.min_by { |run| [ run.next_date, -run.payments.size ] }
       return nil if soonest.nil?
 
       due = runs.select { |run| run.next_date <= soonest.latest_date }.map(&:last)
+      due += without_run.filter_map { |payments, _| payments.last }
+                        .select { |payment| days_apart(payment.date, soonest.last.date) <= soonest.cadence.tolerance_days }
 
       Upcoming.new(
         security: row.security, date: soonest.next_date, amount: due.sum(BigDecimal(0), &:amount),
-        entry_id: (soonest.last.entry_id if due.all?(&:entry_id)), cadence: soonest.cadence.key, payments: soonest.payments.size
+        cadence: soonest.cadence.key, payments: soonest.payments.size
       )
-    end
-
-    # A group that nets to nothing or less, a payment and its reversal, is not
-    # a payment.
-    def payments_from(events)
-      events.sort_by(&:date)
-        .chunk_while { |earlier, later| (later.date - earlier.date).to_i <= SAME_PAYMENT_DAYS }
-        .map { |group| Payment.new(date: group.first.date, amount: group.sum(BigDecimal(0), &:amount), events: group) }
-        .select { |payment| payment.amount.positive? }
     end
 
     # Drift settles a special paid within tolerance of the real payment.
