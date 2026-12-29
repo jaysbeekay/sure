@@ -43,6 +43,28 @@ class PagesControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "an empty dashboard points a self-hosted super admin at the instance's setup" do
+    admin = users(:empty)
+    admin.update_columns(role: "super_admin")
+    sign_in admin
+
+    get root_path
+    assert_select "#no-accounts a[href*=?]", admin_system_health_path, count: 0
+
+    with_self_hosting do
+      get root_path
+      assert_select "#no-accounts a[href=?]", admin_system_health_path(tab: "configuration"), text: I18n.t("pages.dashboard.no_accounts.instance_setup"), count: 1
+
+      get admin_system_health_path(tab: "configuration")
+      assert_response :success
+
+      admin.update_columns(role: "admin")
+      get root_path
+      assert_select "#no-accounts a", minimum: 1
+      assert_select "#no-accounts a[href*=?]", admin_system_health_path, count: 0
+    end
+  end
+
   # Sample data replaces the whole family's data.
   test "an empty dashboard does not offer sample data when the family has an account the admin cannot see" do
     admin = users(:empty)

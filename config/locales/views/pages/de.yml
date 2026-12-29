@@ -88,6 +88,7 @@ de:
         title: "Noch keine Konten vorhanden"
         description: "Füge Konten hinzu, um Daten zum Nettovermögen anzuzeigen."
         add_account: "Konto hinzufügen"
+        instance_setup: "Einrichtung deiner Instanz prüfen"
       outflows_donut:
         title: "Ausgaben"
         total_outflows: "Gesamtausgaben"

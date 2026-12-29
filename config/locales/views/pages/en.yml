@@ -139,6 +139,7 @@ en:
         connect_bank: "Connect a bank"
         sample_data: "Explore with sample data"
         guide: "Read the getting-started guide"
+        instance_setup: "Check your instance's setup"
       outflows_donut:
         title: "Outflows"
         total_outflows: "Total Outflows"

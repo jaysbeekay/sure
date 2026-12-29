@@ -50,5 +50,14 @@
       href: settings_guides_path,
       class: "text-sm"
     ) %>
+
+    <% if self_hosted? && Current.user.super_admin? %>
+      <%= render DS::Link.new(
+        text: t("pages.dashboard.no_accounts.instance_setup"),
+        variant: :default,
+        href: admin_system_health_path(tab: "configuration"),
+        class: "text-sm"
+      ) %>
+    <% end %>
   </div>
 </div>
