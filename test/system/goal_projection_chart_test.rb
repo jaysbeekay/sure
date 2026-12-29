@@ -173,6 +173,32 @@ class GoalProjectionChartTest < ApplicationSystemTestCase
     end
   end
 
+  # At $100 a month from $1,000, half of $4,000 is ten months out and three
+  # quarters twenty. With a return the line curves and reaches both sooner.
+  test "each milestone ahead is a dot on the projection line" do
+    travel_to TODAY do
+      [ nil, 0.12 ].each do |annual_return|
+        goal = visit_goal(target: 4_000, saved: 1_000, pace: 100, target_date: TODAY + 40.months, annual_return: annual_return)
+        percents = goal.milestones(as_of: TODAY).reject { |m| m[:reached] }.map { |m| m[:percent].to_s }
+        assert_equal %w[50 75], percents, "premise"
+
+        gaps = page.evaluate_script(<<~JS)
+          (() => {
+            const svg = document.querySelector("[data-controller='goal-projection-chart'] svg");
+            const line = svg.querySelector("path[stroke-dasharray='4 4']");
+            const points = Array.from({ length: 2001 }, (_, i) => line.getPointAtLength((line.getTotalLength() * i) / 2000));
+            return Array.from(svg.querySelectorAll("circle[data-milestone]")).map((dot) => [
+              dot.dataset.milestone,
+              Math.min(...points.map((p) => Math.hypot(p.x - dot.getAttribute("cx"), p.y - dot.getAttribute("cy"))))
+            ]);
+          })()
+        JS
+        assert_equal percents, gaps.map(&:first)
+        gaps.each { |percent, gap| assert_operator gap, :<, 1, "#{percent}% is off the line with a return of #{annual_return.inspect}" }
+      end
+    end
+  end
+
   # New York loses an hour on 8 March 2026, so 1 to 9 March is 191 hours.
   # $10,000 at $3,044 a month gains $100 a day.
   test "the hover counts whole days after clocks go forward" do

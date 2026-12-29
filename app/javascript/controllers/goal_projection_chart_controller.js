@@ -503,9 +503,9 @@ export default class extends Controller {
         (data.milestones || [])
           .filter((m) => !m.reached && m.label && m.date)
           .forEach((m) => {
-            const at = parseLocalDate(m.date);
+            const at = parseDate(m.date);
             if (at.getTime() > target.getTime()) return;
-            const onLine = currentAmount + avgMonthly * Math.max(0, this._monthsBetween(today, at));
+            const onLine = projectedAt(Math.max(0, monthsUntil(at)));
 
             svg
               .append("circle")
