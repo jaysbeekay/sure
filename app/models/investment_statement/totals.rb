@@ -5,9 +5,13 @@ class InvestmentStatement::Totals
   # settlement_account_ids are the accounts among account_ids that a broker
   # settles trades on but that the user may also run as a current account
   # (InvestmentStatement#totals_account_ids); see #recorded_flow_sql.
-  def initialize(family, account_ids:, date_range:, settlement_account_ids: [])
-    @family = family
+  #
+  # scope_account_ids are the accounts a transfer stays internal between, when
+  # that is more accounts than the ones summed.
+  def initialize(family, account_ids:, date_range:, currency: family.currency, settlement_account_ids: [], scope_account_ids: account_ids)
+    @currency = currency
     @account_ids = account_ids
+    @scope_account_ids = scope_account_ids
     @settlement_account_ids = Array(settlement_account_ids) & Array(account_ids)
     @date_range = date_range
   end
@@ -28,6 +32,30 @@ class InvestmentStatement::Totals
     }
   end
 
+  # Currencies of the contributions #call leaves out because no rate into the
+  # target currency is stored. A query of its own, so readers of #call do not
+  # pay for it.
+  def unconverted_contribution_currencies
+    distinct_values("entries.currency", "flow.flow_class = 'external_inflow' AND fx.rate IS NULL")
+  end
+
+  # Entries that may be contributions #call does not count, of two kinds:
+  #
+  # - Shares that arrived with an amount of zero. A journal between two
+  #   securities in one account is booked this way too, with nothing to link
+  #   its two sides.
+  # - A trade labelled Contribution with a positive quantity and a positive
+  #   amount, which the classifier reads as a purchase. It is one when the cash
+  #   of a deposit already counted paid for it, and nothing on the row says so.
+  #   With both negative it reads as a sale, and is not listed: its shares left
+  #   the account, so it is no deposit of shares.
+  def possibly_uncounted_contribution_entry_ids
+    distinct_values("entries.id::text", <<~SQL.squish)
+      (flow.flow_class = 'external_inflow' AND entries.amount = 0)
+      OR (trades.investment_activity_label = 'Contribution' AND trades.qty > 0 AND entries.amount > 0)
+    SQL
+  end
+
   private
     def empty_result
       {
@@ -41,12 +69,20 @@ class InvestmentStatement::Totals
       }
     end
 
+    # The distinct values of `column` among the rows `condition` holds for,
+    # sorted here because the aggregate promises no order.
+    def distinct_values(column, condition)
+      ActiveRecord::Base.connection.select_value(query_sql(<<~SQL)).to_s.split(",").sort
+        STRING_AGG(DISTINCT #{column}, ',') FILTER (WHERE #{condition})
+      SQL
+    end
+
     # The bound values are sanitized on their own and the classifier's
     # fragments spliced in afterwards: #sql_case is already sanitized, and
     # running it through sanitize_sql_array again would read any `:word` in
     # a label literal as a bind (see Portfolio::FlowClassifier#scope_ids_sql).
-    def query_sql
-      aggregation_sql
+    def query_sql(columns = totals_columns_sql)
+      aggregation_sql(columns)
         .sub("__FLOW_JOINS__") { flow_classifier.sql_joins }
         .gsub("__FLOW_CLASS__") { "(#{flow_classifier.sql_case})" }
         .gsub("__RECORDED_FLOW__") { recorded_flow_sql }
@@ -112,7 +148,7 @@ class InvestmentStatement::Totals
     end
 
     def flow_classifier
-      @flow_classifier ||= Portfolio::FlowClassifier.new(scope_account_ids: @account_ids)
+      @flow_classifier ||= Portfolio::FlowClassifier.new(scope_account_ids: @scope_account_ids)
     end
 
     # The rows that record a movement of money in or out: a Trade or a
@@ -173,16 +209,21 @@ class InvestmentStatement::Totals
       values.map { |value| ActiveRecord::Base.connection.quote(value) }.join(", ")
     end
 
-    def aggregation_sql
+    def totals_columns_sql
+      <<~SQL
+        COALESCE(SUM(CASE WHEN flow.flow_class = 'external_inflow' THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as contributions,
+        COALESCE(SUM(CASE WHEN flow.flow_class = 'external_outflow' THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as withdrawals,
+        COALESCE(SUM(CASE WHEN trades.qty > 0 AND NOT #{income_label_sql} THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as buys,
+        COALESCE(SUM(CASE WHEN trades.qty < 0 AND NOT #{income_label_sql} THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as sells,
+        COALESCE(-SUM(CASE WHEN #{label_sql} = 'Dividend' THEN entries.amount * fx.rate ELSE 0 END), 0) as dividends,
+        COALESCE(-SUM(CASE WHEN #{label_sql} = 'Interest' THEN entries.amount * fx.rate ELSE 0 END), 0) as interest,
+        COUNT(trades.id) as trades_count
+      SQL
+    end
+
+    def aggregation_sql(columns)
       ActiveRecord::Base.sanitize_sql_array([ <<~SQL, sql_params ])
-        SELECT
-          COALESCE(SUM(CASE WHEN flow.flow_class = 'external_inflow' THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as contributions,
-          COALESCE(SUM(CASE WHEN flow.flow_class = 'external_outflow' THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as withdrawals,
-          COALESCE(SUM(CASE WHEN trades.qty > 0 AND NOT #{income_label_sql} THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as buys,
-          COALESCE(SUM(CASE WHEN trades.qty < 0 AND NOT #{income_label_sql} THEN ABS(entries.amount * fx.rate) ELSE 0 END), 0) as sells,
-          COALESCE(-SUM(CASE WHEN #{label_sql} = 'Dividend' THEN entries.amount * fx.rate ELSE 0 END), 0) as dividends,
-          COALESCE(-SUM(CASE WHEN #{label_sql} = 'Interest' THEN entries.amount * fx.rate ELSE 0 END), 0) as interest,
-          COUNT(trades.id) as trades_count
+        SELECT #{columns}
         FROM entries
         __FLOW_JOINS__
         CROSS JOIN LATERAL (
@@ -214,7 +255,7 @@ class InvestmentStatement::Totals
 
     def sql_params
       {
-        target_currency: @family.currency,
+        target_currency: @currency,
         account_ids: @account_ids,
         start_date: @date_range.begin,
         end_date: @date_range.end

@@ -1529,6 +1529,19 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_equal Money.new(110, "USD"), @statement.totals(period: period).contributions
   end
 
+  test "Totals converts into the family currency unless given another" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current.end_of_month)
+    account = create_investment_account(balance: 500, currency: "EUR")
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: period.start_date, rate: 1.1)
+    create_labelled_transaction(account: account, label: "Contribution", amount: -100, date: period.start_date)
+    contributions = ->(**options) do
+      InvestmentStatement::Totals.new(@family, account_ids: [ account.id ], date_range: period.date_range, **options).call[:contributions]
+    end
+
+    assert_equal 110, contributions.call
+    assert_equal 100, contributions.call(currency: "EUR")
+  end
+
   # A deposit follows the same rule as a trade (#3640): no rate at all leaves
   # it out rather than counting it at 1.
   test "a contribution in a currency with no rate at all is left out, not counted at 1" do
