@@ -47,13 +47,15 @@
                     text: t(".reject"),
                     variant: "secondary",
                     href: reject_security_classification_proposal_path(proposal),
-                    method: :post
+                    method: :post,
+                    params: { revision: proposal.revision }
                   ) %>
               <%= render DS::Button.new(
                     text: t(".approve"),
                     variant: "primary",
                     href: approve_security_classification_proposal_path(proposal),
-                    method: :post
+                    method: :post,
+                    params: { revision: proposal.revision }
                   ) %>
             </div>
           </div>

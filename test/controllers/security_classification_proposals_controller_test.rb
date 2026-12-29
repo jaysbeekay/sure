@@ -24,7 +24,7 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
   end
 
   test "an approved proposal is no longer listed" do
-    @proposal.approve!
+    @proposal.approve!(revision: @proposal.revision)
 
     get security_classification_proposals_path
 
@@ -33,7 +33,7 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
   end
 
   test "approving from the screen classifies the security as ai" do
-    post approve_security_classification_proposal_path(@proposal)
+    post approve_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     @security.reload
     assert_equal "equity", @security.asset_class
@@ -50,7 +50,7 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
   test "approving a proposal a person has since answered by hand reports that it was superseded" do
     @security.update!(asset_class: "fixed_income", classification_source: "manual")
 
-    post approve_security_classification_proposal_path(@proposal)
+    post approve_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     @security.reload
     assert_equal "fixed_income", @security.asset_class,
@@ -67,9 +67,9 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
   # a stale reject from a second tab still reported success. A flash that says
   # "dismissed" about a proposal still in force is worse than no flash.
   test "rejecting an already-approved proposal reports that it was superseded" do
-    @proposal.approve!
+    @proposal.approve!(revision: @proposal.revision)
 
-    post reject_security_classification_proposal_path(@proposal)
+    post reject_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     assert @proposal.reload.approved?
     assert_equal "ai", @security.reload.classification_source
@@ -79,7 +79,7 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
   end
 
   test "rejecting from the screen leaves the security alone" do
-    post reject_security_classification_proposal_path(@proposal)
+    post reject_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     assert_nil @security.reload.asset_class
     assert @proposal.reload.rejected?
@@ -97,7 +97,7 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
     guest.update!(role: :guest)
     sign_in guest
 
-    post approve_security_classification_proposal_path(@proposal)
+    post approve_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     @security.reload
     assert_nil @security.asset_class, "a guest classified a security every household shares"
@@ -110,7 +110,7 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
     guest.update!(role: :guest)
     sign_in guest
 
-    post reject_security_classification_proposal_path(@proposal)
+    post reject_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     assert @proposal.reload.pending?, "a guest dismissed the household's proposal"
   end
@@ -123,7 +123,7 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
     accounts(:investment).update!(owner: member)
     sign_in member
 
-    post approve_security_classification_proposal_path(@proposal)
+    post approve_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     assert_equal "equity", @security.reload.asset_class,
                  "the gate refused someone who may write to a holding of this security"
@@ -171,7 +171,7 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
       asset_class: nil, asset_sub_class: nil, sector: nil, region: "north_america"
     )
 
-    post approve_security_classification_proposal_path(region_only)
+    post approve_security_classification_proposal_path(region_only), params: { revision: region_only.revision }
 
     @security.reload
     assert_equal "north_america", @security.region, "the region the proposal answered was not written"
@@ -182,7 +182,7 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
 
   # The other side of the same rule, so the fix cannot be "never stamp ai".
   test "an approval that answers the asset class does claim it as ai" do
-    post approve_security_classification_proposal_path(@proposal)
+    post approve_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     @security.reload
     assert_equal "equity", @security.asset_class
@@ -193,18 +193,18 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
   # report the same "classified by hand" message for all of them, including for
   # a proposal this user had already approved in another tab.
   test "approving an already-approved proposal says so rather than blaming a hand edit" do
-    @proposal.approve!
+    @proposal.approve!(revision: @proposal.revision)
 
-    post approve_security_classification_proposal_path(@proposal)
+    post approve_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     assert_equal I18n.t("security_classification_proposals.approve.already_approved",
                         ticker: @security.ticker), flash[:alert]
   end
 
   test "approving a dismissed proposal says it was dismissed" do
-    @proposal.reject!
+    @proposal.reject!(revision: @proposal.revision)
 
-    post approve_security_classification_proposal_path(@proposal)
+    post approve_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     assert_equal I18n.t("security_classification_proposals.approve.already_rejected",
                         ticker: @security.ticker), flash[:alert]
@@ -213,9 +213,9 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
   # Dismissing twice leaves the proposal in exactly the state asked for, so
   # reporting a failure would tell the user their own action did not happen.
   test "dismissing twice reports the dismissal rather than a failure" do
-    @proposal.reject!
+    @proposal.reject!(revision: @proposal.revision)
 
-    post reject_security_classification_proposal_path(@proposal)
+    post reject_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     assert_equal I18n.t("security_classification_proposals.reject.success",
                         ticker: @security.ticker), flash[:notice]
@@ -228,7 +228,7 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
   test "approving a locked security says it is locked, not that it was hand-edited" do
     @security.update!(classification_locked: true)
 
-    post approve_security_classification_proposal_path(@proposal)
+    post approve_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     assert_equal I18n.t("security_classification_proposals.approve.locked",
                         ticker: @security.ticker), flash[:alert]
@@ -240,7 +240,7 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
   test "approving a hand-classified security still says it was classified by hand" do
     @security.update!(classification_source: "manual")
 
-    post approve_security_classification_proposal_path(@proposal)
+    post approve_security_classification_proposal_path(@proposal), params: { revision: @proposal.revision }
 
     assert_equal I18n.t("security_classification_proposals.approve.superseded",
                         ticker: @security.ticker), flash[:alert]
@@ -253,7 +253,7 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
       security: other_security, family: other_family, asset_class: "equity"
     )
 
-    post approve_security_classification_proposal_path(theirs)
+    post approve_security_classification_proposal_path(theirs), params: { revision: theirs.revision }
 
     assert_response :not_found
     assert_nil other_security.reload.asset_class
@@ -271,5 +271,69 @@ class SecurityClassificationProposalsControllerTest < ActionDispatch::Integratio
 
     assert_select "[data-proposal-id=?]", theirs.id, { count: 0 },
                   "another family's proposal was listed"
+  end
+
+  # `propose!` replaces a pending answer in place. Each row's buttons carry the
+  # revision the person read, so a decision on it can be checked against the
+  # answer still on the row.
+  test "the screen posts the revision of the answer it shows" do
+    get security_classification_proposals_path
+
+    [ approve_security_classification_proposal_path(@proposal),
+      reject_security_classification_proposal_path(@proposal) ].each do |action|
+      assert_select "form[action=?] input[type=hidden][name=revision][value=?]", action, @proposal.revision,
+                    { count: 1 }, "#{action} does not post the revision the person read"
+    end
+  end
+
+  test "approving an answer replaced since the screen was read is refused and says it changed" do
+    read = @proposal.revision
+    Security::ClassificationProposal.propose!(
+      security: @security, family: @family, asset_class: "fixed_income", asset_sub_class: "bond"
+    )
+
+    post approve_security_classification_proposal_path(@proposal), params: { revision: read }
+
+    assert_nil @security.reload.asset_class, "an answer the person never read was written"
+    assert @proposal.reload.pending?
+    assert_equal I18n.t("security_classification_proposals.approve.changed", ticker: @security.ticker),
+                 flash[:alert]
+    assert_nil flash[:notice]
+  end
+
+  test "rejecting an answer replaced since the screen was read is refused and says it changed" do
+    read = @proposal.revision
+    Security::ClassificationProposal.propose!(
+      security: @security, family: @family, asset_class: "fixed_income", asset_sub_class: "bond"
+    )
+
+    post reject_security_classification_proposal_path(@proposal), params: { revision: read }
+
+    assert @proposal.reload.pending?, "an answer the person never read was dismissed"
+    assert_equal I18n.t("security_classification_proposals.reject.changed", ticker: @security.ticker),
+                 flash[:alert]
+    assert_nil flash[:notice]
+  end
+
+  # A form from before revisions were posted, or a hand-made request, carries
+  # none. Nothing changed on the row, so "changed since you opened it" would be
+  # wrong; the page is what was out of date.
+  [ nil, "" ].each do |revision|
+    test "approving with #{revision.inspect} for a revision is refused and says the page was out of date" do
+      post approve_security_classification_proposal_path(@proposal), params: { revision: revision }.compact
+
+      assert_nil @security.reload.asset_class
+      assert @proposal.reload.pending?
+      assert_equal I18n.t("security_classification_proposals.approve.out_of_date", ticker: @security.ticker),
+                   flash[:alert]
+    end
+
+    test "rejecting with #{revision.inspect} for a revision is refused and says the page was out of date" do
+      post reject_security_classification_proposal_path(@proposal), params: { revision: revision }.compact
+
+      assert @proposal.reload.pending?
+      assert_equal I18n.t("security_classification_proposals.reject.out_of_date", ticker: @security.ticker),
+                   flash[:alert]
+    end
   end
 end

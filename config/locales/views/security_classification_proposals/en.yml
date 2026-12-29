@@ -21,6 +21,14 @@ en:
         it from the holding drawer to accept this."
       superseded: "%{ticker} was classified by hand since this was proposed, so it
         was left alone."
+      changed: "%{ticker}'s proposal changed since you opened it, so it was not
+        applied. Check the new answer below."
+      out_of_date: "This page was out of date, so %{ticker}'s proposal was not
+        applied. Check the answer below and decide again."
     reject:
+      changed: "%{ticker}'s proposal changed since you opened it, so it was not
+        dismissed. Check the new answer below."
+      out_of_date: "This page was out of date, so %{ticker}'s proposal was not
+        dismissed. Check the answer below and decide again."
       superseded: "%{ticker} was already approved, so it was left alone."
       success: "%{ticker} proposal dismissed."

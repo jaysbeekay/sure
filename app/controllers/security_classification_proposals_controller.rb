@@ -19,12 +19,20 @@ class SecurityClassificationProposalsController < ApplicationController
   end
 
   def approve
-    if @proposal.approve!
+    if @proposal.approve!(revision: params[:revision])
       flash[:notice] = t(".success", ticker: proposal_ticker)
     elsif @proposal.reload.approved?
       flash[:alert] = t(".already_approved", ticker: proposal_ticker)
     elsif @proposal.rejected?
       flash[:alert] = t(".already_rejected", ticker: proposal_ticker)
+    elsif params[:revision].blank?
+      # A page from before revisions were posted, or a hand-made request: the
+      # row did not change, the page was out of date.
+      flash[:alert] = t(".out_of_date", ticker: proposal_ticker)
+    elsif @proposal.revision != params[:revision]
+      # Still pending, but the answer was replaced after this screen was read.
+      # The redirect shows the new answer to decide on.
+      flash[:alert] = t(".changed", ticker: proposal_ticker)
     elsif @proposal.security.reload.classification_locked?
       # Still pending and the security is LOCKED. Not the same as having been
       # classified by hand: a lock is the user's standing veto over every
@@ -48,8 +56,14 @@ class SecurityClassificationProposalsController < ApplicationController
     # Dismissing twice is still dismissing, though. A double-click leaves the
     # proposal in exactly the state asked for, so reporting a failure for it
     # would be telling the user their own action did not happen.
-    if @proposal.reject! || @proposal.reload.rejected?
+    if @proposal.reject!(revision: params[:revision]) || @proposal.reload.rejected?
       flash[:notice] = t(".success", ticker: proposal_ticker)
+    elsif @proposal.pending? && params[:revision].blank?
+      flash[:alert] = t(".out_of_date", ticker: proposal_ticker)
+    elsif @proposal.pending?
+      # A pending proposal with a revision is refused only when its answer was
+      # replaced after this screen was read.
+      flash[:alert] = t(".changed", ticker: proposal_ticker)
     else
       flash[:alert] = t(".superseded", ticker: proposal_ticker)
     end
