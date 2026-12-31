@@ -138,7 +138,7 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
   test "a period with no income still shows the section, with no bars" do
     lay_history
 
-    section = registry.sections.find { |s| s[:key] == "income" }
+    section = registry.deferred("income")
 
     assert section[:visible]
     assert_empty section[:locals][:bars]
@@ -609,6 +609,6 @@ class Portfolio::SectionRegistryIncomeTest < ActiveSupport::TestCase
     end
 
     def income_locals
-      registry.sections.find { |section| section[:key] == "income" }[:locals]
+      registry.deferred("income")[:locals]
     end
 end

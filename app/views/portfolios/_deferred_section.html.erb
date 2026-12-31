@@ -1,0 +1,23 @@
+<%# locals: (statement:, period:, as_of:, key:, account_id:) %>
+<%# Loads when the section is scrolled to, and in a collapsed one when it is
+    opened. The period goes as dates: a key would be saved as the user's
+    default, and this can load after another was picked. %>
+<% src = section_portfolio_path(key: key, start_date: period.start_date, end_date: period.end_date, account_id: account_id, locale: locale_from_param) %>
+<%= tag.div data: {
+      controller: "deferred-section",
+      deferred_section_src_value: src,
+      action: "turbo:before-morph-element->deferred-section#keepFrame " \
+              "turbo:before-fetch-response->deferred-section#checkResponse " \
+              "turbo:fetch-request-error->deferred-section#showError " \
+              "turbo:frame-missing->deferred-section#rejectResponse"
+    } do %>
+  <template data-deferred-section-target="error">
+    <div class="px-4 py-8 flex flex-col items-center gap-3">
+      <p class="text-sm text-secondary text-center"><%= t("portfolios.deferred_section.error") %></p>
+      <%= render DS::Button.new(text: t("portfolios.deferred_section.retry"), variant: :outline, size: :sm, type: :button, data: { action: "deferred-section#load" }) %>
+    </div>
+  </template>
+  <%= turbo_frame_tag "portfolio_section_#{key}", src: src, loading: :lazy, target: "_top", class: "block", data: { deferred_section_target: "frame" } do %>
+    <p class="px-4 py-8 text-sm text-secondary text-center animate-pulse"><%= t("portfolios.deferred_section.loading") %></p>
+  <% end %>
+<% end %>

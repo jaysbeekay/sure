@@ -19,6 +19,10 @@ class Portfolio::SectionRegistry
   # carry arbitrary strings into the user's preferences.
   KEYS = %w[kpis performance drivers index_chart comparison value_chart realized_gains income holdings accounts targets x_ray].freeze
 
+  # The costliest sections and none of the first figures a reader looks for, so
+  # each loads in a frame of its own once it is scrolled to or opened.
+  DEFERRED_KEYS = %w[comparison income].freeze
+
   # Everything an account card's logo reads, preloaded onto the cards.
   CARD_PRELOADS = [ { logo_attachment: :blob }, :accountable, :plaid_account, :simplefin_account, { account_providers: :provider } ].freeze
 
@@ -76,7 +80,56 @@ class Portfolio::SectionRegistry
     ordered + all.reject { |section| placed.include?(section[:key]) }
   end
 
+  # A section the page leaves out, with its figures: { key:, partial:, locals:,
+  # visible: }, or nil when `key` is not one of DEFERRED_KEYS.
+  def deferred(key)
+    case key
+    when "comparison" then comparison_section
+    when "income" then income_section
+    end
+  end
+
   private
+    # In the page's list, the frame that loads the section and not its figures.
+    def deferred_section(key, visible:)
+      {
+        key: key,
+        title: "portfolios.sections.#{key}",
+        partial: "portfolios/deferred_section",
+        locals: shared_locals.merge(key: key, account_id: (statement.investment_accounts.first&.id if filtered?)),
+        visible: visible,
+        collapsible: true
+      }
+    end
+
+    # Whether there are lines to compare, without working out each account's. An
+    # account held on no day has none, so fewer can turn out to be drawable.
+    def comparable?
+      statement.comparison_accounts(period: period).size >= 2 && held_points(performance).any?
+    end
+
+    # Not for fewer than two accounts to compare: one account and the
+    # portfolio it makes up are the same line twice.
+    def comparison_section
+      {
+        key: "comparison",
+        partial: "portfolios/comparison",
+        locals: shared_locals.merge(lines: comparison_lines, flows_known: performance.flows_known?),
+        visible: comparison_lines.drop(1).size >= 2
+      }
+    end
+
+    def income_section
+      {
+        key: "income",
+        partial: "portfolios/income",
+        locals: shared_locals.merge(income: performance.income, trailing: trailing_performance.income, bars: income_bars,
+                                    securities: income_by_security, yields: income_yields, years: income_years, expected: expected_payments,
+                                    rate_missing: income_rate_missing?, card_total: recorded_income),
+        visible: true
+      }
+    end
+
     def built_in_sections
       [
         {
@@ -125,16 +178,7 @@ class Portfolio::SectionRegistry
           visible: index_chart_series.present?,
           collapsible: true
         },
-        # Hidden with fewer than two accounts to compare: one account and the
-        # portfolio it makes up are the same line twice.
-        {
-          key: "comparison",
-          title: "portfolios.sections.comparison",
-          partial: "portfolios/comparison",
-          locals: shared_locals.merge(lines: comparison_lines, flows_known: performance.flows_known?),
-          visible: comparison_lines.drop(1).size >= 2,
-          collapsible: true
-        },
+        deferred_section("comparison", visible: comparable?),
         {
           key: "value_chart",
           title: "portfolios.sections.value_chart",
@@ -154,16 +198,7 @@ class Portfolio::SectionRegistry
           collapsible: true
         },
         # Always visible, for the reason realised gains are.
-        {
-          key: "income",
-          title: "portfolios.sections.income",
-          partial: "portfolios/income",
-          locals: shared_locals.merge(income: performance.income, trailing: trailing_performance.income, bars: income_bars,
-                                      securities: income_by_security, yields: income_yields, years: income_years, expected: expected_payments,
-                                      rate_missing: income_rate_missing?, card_total: kpis[:income]),
-          visible: true,
-          collapsible: true
-        },
+        deferred_section("income", visible: true),
         {
           key: "holdings",
           title: "portfolios.sections.holdings",
@@ -216,9 +251,13 @@ class Portfolio::SectionRegistry
           period_return_unconvertible: statement.period_return_unconvertible_count(period: period),
           period_return_unpriced: statement.period_return_unpriced_count(period: period),
           net_contributions: (statement.net_contributions(period: period) unless value_unavailable?),
-          income: (statement.totals(period: period).total_income unless value_unavailable?)
+          income: recorded_income
         }
       end
+    end
+
+    def recorded_income
+      statement.totals(period: period).total_income unless value_unavailable?
     end
 
     # True when no investment account converts into the family currency.

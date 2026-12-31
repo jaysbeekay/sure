@@ -4,6 +4,10 @@ es:
     account_filter:
       all: Todas las cuentas
       aria_label: "Cuentas mostradas: %{account}"
+    deferred_section:
+      error: No se ha podido cargar esta sección.
+      loading: Cargando…
+      retry: Reintentar
     empty_state:
       add_account: Añadir una cuenta de inversión
       description: Aquí aparecen, con su saldo, las cuentas de bolsa, de jubilación y de cripto que incluyes en tus finanzas e informes.

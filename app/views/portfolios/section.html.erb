@@ -1,0 +1,7 @@
+<%= turbo_frame_tag "portfolio_section_#{@section[:key]}", target: "_top", class: "block" do %>
+  <% if @section[:visible] %>
+    <%= render partial: @section[:partial], locals: @section[:locals] %>
+  <% else %>
+    <p class="px-4 text-sm text-secondary"><%= t("portfolios.#{@section[:key]}.unavailable") %></p>
+  <% end %>
+<% end %>

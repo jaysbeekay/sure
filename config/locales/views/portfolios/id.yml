@@ -1,6 +1,10 @@
 ---
 id:
   portfolios:
+    deferred_section:
+      error: Bagian ini tidak dapat dimuat.
+      loading: Memuat…
+      retry: Coba lagi
     empty_state:
       add_account: Tambah rekening investasi
       description: Rekening pialang, dana pensiun, dan kripto yang Anda sertakan dalam keuangan dan laporan Anda tercantum di sini beserta saldonya.
@@ -117,6 +121,7 @@ id:
     comparison:
       explainer: "Rekening terbesar Anda dibandingkan seluruh portofolio. Setiap garis dimulai dari 100 pada hari pertama rekening memiliki isi, dengan pengaruh dana yang Anda setor atau tarik dihilangkan, sehingga menunjukkan kinerja rekening, bukan ukurannya."
       explainer_value_return: "Rekening terbesar Anda dibandingkan seluruh portofolio. Setiap garis dimulai dari 100 pada hari pertama rekening memiliki isi, sehingga menunjukkan seberapa besar perubahan nilai rekening, bukan ukurannya. Beberapa rekening tidak memiliki catatan dana yang disetor atau ditarik, sehingga dana tersebut menggerakkan garisnya."
+      unavailable: Kurang dari dua rekening ini memiliki imbal hasil yang dapat ditampilkan pada periode ini.
       whole_portfolio: "Seluruh portofolio"
     drivers:
       columns:

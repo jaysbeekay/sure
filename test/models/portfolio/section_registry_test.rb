@@ -14,7 +14,7 @@ class Portfolio::SectionRegistryTest < ActiveSupport::TestCase
 
     assert_equal %w[kpis performance drivers index_chart comparison value_chart realized_gains income holdings accounts targets x_ray], Portfolio::SectionRegistry::KEYS
     assert_equal Portfolio::SectionRegistry::KEYS, sections.map { |s| s[:key] }
-    assert_equal %w[portfolios/kpi_row portfolios/performance portfolios/drivers portfolios/index_chart portfolios/comparison portfolios/value_chart portfolios/realized_gains portfolios/income portfolios/holdings portfolios/accounts portfolios/targets portfolios/x_ray], sections.map { |s| s[:partial] }
+    assert_equal %w[portfolios/kpi_row portfolios/performance portfolios/drivers portfolios/index_chart portfolios/deferred_section portfolios/value_chart portfolios/realized_gains portfolios/deferred_section portfolios/holdings portfolios/accounts portfolios/targets portfolios/x_ray], sections.map { |s| s[:partial] }
     assert sections.all? { |s| s[:collapsible] }
 
     # Every partial gets its locals passed in: none of them reaches for

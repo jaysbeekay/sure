@@ -8,33 +8,20 @@ class PortfoliosController < ApplicationController
   include Periodable
 
   def show
-    # `as_of` is captured once and passed down, so every section that takes a
-    # date reads the same one and the partials stay pure (no Date.current /
-    # Current.family lookups of their own).
-    @as_of = Date.current
-    statement = Current.family.investment_statement(user: Current.user)
-    # The account filter only picks among the accounts the unfiltered page
-    # already shows, so an id the user may not count is ignored.
-    @filter_accounts = statement.investment_accounts.to_a.sort_by(&:name)
-    @account = @filter_accounts.find { |account| account.id == params[:account_id] } if params[:account_id].present?
-    @statement = @account ? Current.family.investment_statement(user: Current.user, account_ids: [ @account.id ]) : statement
-    # The holdings sort from the query string; the statement whitelists it
-    # (InvestmentStatement.holdings_sort).
-    @sort = params[:sort]
-    @dir = params[:dir]
-    registry = Portfolio::SectionRegistry.new(
-      statement: @statement,
-      whole_statement: statement,
-      period: @period,
-      as_of: @as_of,
-      user: Current.user,
-      sort: @sort,
-      dir: @dir
-    )
+    registry = load_registry
     @empty = registry.empty?
     @sections = @empty ? [] : registry.sections
 
     @breadcrumbs = [ [ t("breadcrumbs.home"), root_path ], [ t("breadcrumbs.portfolio"), nil ] ]
+  end
+
+  # A section the page leaves to load on its own. Its frame gives the period as
+  # dates, which Periodable doesn't save as the user's default.
+  def section
+    registry = load_registry
+    # Without the account asked for, the figures would be every account's.
+    @section = registry.deferred(params[:key]) if @account || params[:account_id].blank?
+    head :not_found unless @section
   end
 
   def update_preferences
@@ -106,6 +93,32 @@ class PortfoliosController < ApplicationController
   end
 
   private
+    def load_registry
+      # `as_of` is captured once and passed down, so every section that takes a
+      # date reads the same one and the partials stay pure (no Date.current /
+      # Current.family lookups of their own).
+      @as_of = Date.current
+      statement = Current.family.investment_statement(user: Current.user)
+      # The account filter only picks among the accounts the unfiltered page
+      # already shows, so an id the user may not count is ignored.
+      @filter_accounts = statement.investment_accounts.to_a.sort_by(&:name)
+      @account = @filter_accounts.find { |account| account.id == params[:account_id] } if params[:account_id].present?
+      @statement = @account ? Current.family.investment_statement(user: Current.user, account_ids: [ @account.id ]) : statement
+      # The holdings sort from the query string; the statement whitelists it
+      # (InvestmentStatement.holdings_sort).
+      @sort = params[:sort]
+      @dir = params[:dir]
+      Portfolio::SectionRegistry.new(
+        statement: @statement,
+        whole_statement: statement,
+        period: @period,
+        as_of: @as_of,
+        user: Current.user,
+        sort: @sort,
+        dir: @dir
+      )
+    end
+
     def load_x_ray_form
       @settings = Portfolio::XRay::Settings.new(Current.user)
       @reserves = Portfolio::XRay::Rules::EmergencyFund.reserves(Current.family).order(:name)
