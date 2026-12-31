@@ -18,7 +18,9 @@ zh-CN:
       unavailable: 在此期间，这些账户中可绘制收益曲线的不足两个。
       whole_portfolio: 整体投资组合
     deferred_section:
+      error: 无法加载此部分。
       loading: 加载中…
+      retry: 重试
     drivers:
       columns:
         amount: 金额

@@ -2,7 +2,9 @@
 id:
   portfolios:
     deferred_section:
+      error: Bagian ini tidak dapat dimuat.
       loading: Memuat…
+      retry: Coba lagi
     empty_state:
       add_account: Tambah rekening investasi
       description: Rekening pialang, dana pensiun, dan kripto yang Anda sertakan dalam keuangan dan laporan Anda tercantum di sini beserta saldonya.

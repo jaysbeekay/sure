@@ -15,7 +15,9 @@ de:
       unavailable: Weniger als zwei dieser Konten haben in diesem Zeitraum eine darstellbare Rendite.
       whole_portfolio: Gesamtes Portfolio
     deferred_section:
+      error: Dieser Abschnitt konnte nicht geladen werden.
       loading: Wird geladen …
+      retry: Erneut versuchen
     drivers:
       columns:
         amount: Betrag

@@ -2,7 +2,9 @@
 nb:
   portfolios:
     deferred_section:
+      error: "Kunne ikke laste denne delen."
       loading: "Laster …"
+      retry: "Prøv igjen"
     empty_state:
       add_account: "Legg til en investeringskonto"
       description: "Megler-, pensjons- og kryptokontoer som du tar med i økonomien og rapportene dine, vises her med saldo."

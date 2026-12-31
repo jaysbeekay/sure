@@ -348,6 +348,81 @@ class PortfoliosTest < ApplicationSystemTestCase
     assert_selector "#portfolio_section_income[complete] #portfolio-income"
   end
 
+  test "a refresh loads a deferred section once, for the page's new period" do
+    compare_two_accounts_over 30.days
+    @user.update!(default_period: "last_30_days")
+    visit_portfolio_section "comparison"
+    assert_selector "#portfolioComparisonChart svg path[data-chart-series]", count: 3
+    page.execute_script(<<~JS)
+      document.getElementById("portfolioComparisonChart").dataset.stale = "yes"
+      window.sectionLoads = []
+      document.addEventListener("turbo:before-fetch-request", ({ target }) => window.sectionLoads.push(target.id))
+    JS
+
+    @user.update!(default_period: "last_90_days")
+    refresh_by_morph
+
+    assert_section_loaded_from "comparison", 90.days.ago.to_date
+    assert_no_selector "#portfolioComparisonChart[data-stale]"
+    assert_selector "#portfolioComparisonChart svg path[data-chart-series]", count: 3
+    assert_equal 1, page.evaluate_script("window.sectionLoads").count("portfolio_section_comparison")
+  end
+
+  test "a refresh during a deferred section's first load is not lost" do
+    @user.update!(default_period: "last_30_days")
+    started, finish = Queue.new, Queue.new
+    original = Portfolio::SectionRegistry.instance_method(:deferred)
+    Portfolio::SectionRegistry.define_method(:deferred) do |key|
+      if key == "income" && period.start_date == 30.days.ago.to_date
+        started << true
+        finish.pop(timeout: 10)
+      end
+      original.bind_call(self, key)
+    end
+    visit_portfolio_section "income"
+    assert started.pop(timeout: 10), "the first load never started"
+
+    @user.update!(default_period: "last_90_days")
+    refresh_by_morph
+    assert_selector "[data-deferred-section-src-value*='income'][data-deferred-section-src-value*='#{90.days.ago.to_date}']"
+    finish << true
+
+    assert_section_loaded_from "income", 90.days.ago.to_date
+    assert_selector "#portfolio-income"
+  ensure
+    Portfolio::SectionRegistry.define_method(:deferred, original) if original
+  end
+
+  test "a deferred section refused by the server can be tried again" do
+    Portfolio::SectionRegistry.any_instance.stubs(:deferred).returns(nil)
+    visit_portfolio_section "income"
+    assert_text I18n.t("portfolios.deferred_section.error")
+    Portfolio::SectionRegistry.any_instance.unstub(:deferred)
+
+    assert_section_loads_on_retry
+  end
+
+  # Turbo doesn't reload a lazy frame whose first request never got an answer,
+  # and a redirect replaces the frame's address with the page it led to.
+  test "a deferred section that got no answer, or another page's, can be tried again" do
+    [ "http://127.0.0.1:1/", settings_preferences_path ].each do |elsewhere|
+      visit portfolio_path
+      page.execute_script(<<~JS, elsewhere)
+        const elsewhere = new URL(arguments[0], location.origin)
+        const divert = (event) => {
+          if (event.target.id !== "portfolio_section_income") return
+          event.detail.url = elsewhere
+          document.removeEventListener("turbo:before-fetch-request", divert)
+        }
+        document.addEventListener("turbo:before-fetch-request", divert)
+      JS
+      page.scroll_to find("section[data-section-key='income']")
+
+      assert_text I18n.t("portfolios.deferred_section.error")
+      assert_section_loads_on_retry
+    end
+  end
+
   test "an income row opens on its payments on a phone, with the amounts in view" do
     payer = Security.create!(ticker: "TSTINC", name: "Test Income Fund")
     account = @user.family.accounts.create!(name: "Broker", balance: 1_000, currency: "USD", accountable: Investment.new, owner: @user)
@@ -401,6 +476,21 @@ class PortfoliosTest < ApplicationSystemTestCase
     def visit_portfolio_section(key)
       visit portfolio_path
       page.scroll_to find("section[data-section-key='#{key}']")
+    end
+
+    def refresh_by_morph
+      page.execute_script("Turbo.session.refresh(document.baseURI)")
+    end
+
+    def assert_section_loaded_from(key, start_date)
+      assert_selector "#portfolio_section_#{key}[src*='start_date=#{start_date}'][complete]"
+    end
+
+    def assert_section_loads_on_retry
+      click_button I18n.t("portfolios.deferred_section.retry")
+
+      assert_selector "#portfolio-income"
+      assert_no_text I18n.t("portfolios.deferred_section.error")
     end
 
     def compare_two_accounts_over(period)

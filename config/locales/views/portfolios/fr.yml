@@ -2,7 +2,9 @@
 fr:
   portfolios:
     deferred_section:
+      error: "Impossible de charger cette section."
       loading: "Chargement…"
+      retry: "Réessayer"
     value_chart:
       no_data: "Données insuffisantes pour tracer cette période."
       as_of: "Au %{date}"

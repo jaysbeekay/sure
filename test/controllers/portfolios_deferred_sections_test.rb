@@ -52,6 +52,12 @@ class PortfoliosDeferredSectionsTest < ActionDispatch::IntegrationTest
     assert_equal "last_7_days", @user.reload.default_period
   end
 
+  test "a frame asks for its section in the language of the page" do
+    get portfolio_path(period: "last_30_days", locale: "de")
+
+    frames.each_value { |frame| assert_equal "de", Rack::Utils.parse_query(URI(frame["src"]).query)["locale"] }
+  end
+
   test "a section the page does not defer is not found" do
     %w[kpis holdings unknown].each do |key|
       get section_portfolio_path(key: key)

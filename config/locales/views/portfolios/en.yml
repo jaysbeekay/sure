@@ -18,7 +18,9 @@ en:
       unavailable: Fewer than two of these accounts have a return to draw in this period.
       whole_portfolio: Whole portfolio
     deferred_section:
+      error: "This section couldn't be loaded."
       loading: Loading…
+      retry: "Try again"
     drivers:
       columns:
         amount: Amount
