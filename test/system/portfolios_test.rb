@@ -173,7 +173,7 @@ class PortfoliosTest < ApplicationSystemTestCase
       lay_balance account: account, date: 3.days.ago.to_date, opening: opening, closing: opening
       lay_balance account: account, date: 1.day.ago.to_date, opening: opening, closing: opening + gain, market_flow: gain
     end
-    visit portfolio_path
+    visit_portfolio_section "comparison"
 
     paths = all("#portfolioComparisonChart svg path[data-chart-series]", count: 3)
     heights = paths.to_h { |path| [ path["stroke"], page.evaluate_script("arguments[0].getPointAtLength(arguments[0].getTotalLength()).y", path) ] }
@@ -196,7 +196,7 @@ class PortfoliosTest < ApplicationSystemTestCase
     lay_balance account: gap, date: 9.days.ago.to_date, opening: 1_000, closing: 0, cash_flow: -1_000
     deposit account: gap, date: 5.days.ago.to_date, amount: 1_000
     lay_balance account: gap, date: 5.days.ago.to_date, opening: 0, closing: 1_100, cash_flow: 1_000, market_flow: 100
-    visit portfolio_path
+    visit_portfolio_section "comparison"
 
     paths = all("#portfolioComparisonChart svg path[data-chart-series]", count: 3).to_h { |path| [ path["stroke"], path["d"] ] }
     assert_equal({ "currentColor" => 1, "var(--color-blue-500)" => 1, "var(--color-green-600)" => 2 }, paths.transform_values { |d| d.scan("M").size })
@@ -233,7 +233,7 @@ class PortfoliosTest < ApplicationSystemTestCase
   # times as there are points, which freezes the page on a long period.
   test "drawing the account comparison reads each date a fixed number of times" do
     compare_two_accounts_over 30.days
-    visit portfolio_path
+    visit_portfolio_section "comparison"
     assert_selector "#portfolioComparisonChart svg path[data-chart-series]", count: 3
 
     reads, points = page.evaluate_script(<<~JS)
@@ -258,7 +258,7 @@ class PortfoliosTest < ApplicationSystemTestCase
 
   test "the account comparison follows its container's width" do
     compare_two_accounts_over 30.days
-    visit portfolio_path
+    visit_portfolio_section "comparison"
     line_end = "(() => { const path = document.querySelector('#portfolioComparisonChart svg path[data-chart-series]'); return path && Math.round(path.getPointAtLength(path.getTotalLength()).x); })()"
     assert_selector "#portfolioComparisonChart svg path[data-chart-series]", count: 3
     assert_operator page.evaluate_script(line_end), :>, 300
@@ -335,6 +335,19 @@ class PortfoliosTest < ApplicationSystemTestCase
 
   # An amount pushed past the table's edge is still in the DOM, so the
   # assertion is on where it is drawn.
+  test "a collapsed deferred section loads once it is opened" do
+    @user.update!(preferences: @user.preferences.merge("portfolio_collapsed_sections" => { "income" => true }))
+    visit portfolio_path
+    income = find("section[data-section-key='income']")
+    page.scroll_to(income)
+    sleep 0.5
+    assert_no_selector "#portfolio_section_income[complete]", visible: :all
+
+    income.find("summary").click
+
+    assert_selector "#portfolio_section_income[complete] #portfolio-income"
+  end
+
   test "an income row opens on its payments on a phone, with the amounts in view" do
     payer = Security.create!(ticker: "TSTINC", name: "Test Income Fund")
     account = @user.family.accounts.create!(name: "Broker", balance: 1_000, currency: "USD", accountable: Investment.new, owner: @user)
@@ -344,7 +357,7 @@ class PortfoliosTest < ApplicationSystemTestCase
       entryable: Trade.new(security: payer, qty: 0, price: 0, currency: "USD", investment_activity_label: "Dividend")
     )
     page.current_window.resize_to(390, 844)
-    visit portfolio_path
+    visit_portfolio_section "income"
 
     toggle = find("[data-portfolio-income-row='TSTINC'] button[aria-controls]")
     assert_no_selector "[data-portfolio-income-payment]"
@@ -384,6 +397,12 @@ class PortfoliosTest < ApplicationSystemTestCase
   end
 
   private
+    # The comparison and the income load once they are scrolled to.
+    def visit_portfolio_section(key)
+      visit portfolio_path
+      page.scroll_to find("section[data-section-key='#{key}']")
+    end
+
     def compare_two_accounts_over(period)
       %w[First Second].each do |name|
         account = @user.family.accounts.create!(name: name, balance: 1_100, currency: "USD", accountable: Investment.new, owner: @user)

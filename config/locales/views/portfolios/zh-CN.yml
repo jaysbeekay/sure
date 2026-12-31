@@ -15,7 +15,10 @@ zh-CN:
     comparison:
       explainer: 将您最大的几个账户与整体投资组合进行对比。每条曲线在首次持有资产当日从 100 起算，并剔除了您投入或提取资金的影响，因此反映的是账户表现，而非账户规模。
       explainer_value_return: 将您最大的几个账户与整体投资组合进行对比。每条曲线在首次持有资产当日从 100 起算，反映的是账户的变化幅度，而非账户规模。部分账户没有资金投入或提取记录，因此这些资金变动会影响其曲线。
+      unavailable: 在此期间，这些账户中可绘制收益曲线的不足两个。
       whole_portfolio: 整体投资组合
+    deferred_section:
+      loading: 加载中…
     drivers:
       columns:
         amount: 金额

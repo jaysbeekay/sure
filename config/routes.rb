@@ -512,6 +512,7 @@ Rails.application.routes.draw do
 
   # Family-wide investment hub, built on the Reports section framework.
   resource :portfolio, only: :show do
+    get "sections/:key", action: :section, as: :section
     patch :update_preferences
     get :edit_allocation_targets
     patch :update_allocation_targets

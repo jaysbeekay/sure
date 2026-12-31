@@ -16,7 +16,7 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
     broker "Small", opening: 1_000, gain: 100
     broker "Large", opening: 3_000, gain: 30
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "comparison", period: "last_30_days")
 
     assert_response :success
     assert_equal [ I18n.t("portfolios.comparison.whole_portfolio"), "Large", "Small" ], names
@@ -39,7 +39,7 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
     Transfer.create!(outflow_transaction: deposit(account: from, date: day, amount: -400).entryable,
                      inflow_transaction: deposit(account: to, date: day, amount: 400).entryable, status: "confirmed")
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "comparison", period: "last_30_days")
 
     assert_equal [ 100.0 ], last_levels.values.uniq
   end
@@ -56,7 +56,7 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
     deposit account: emptied, date: Date.new(2026, 9, 12), amount: -1_200
     lay_balance account: emptied, date: Date.new(2026, 9, 12), opening: 1_200, closing: 0, cash_flow: -1_200
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "comparison", period: "last_30_days")
 
     values = lines.to_h { |line| [ line["name"], line["values"] ] }
     assert_equal [ "2026-09-04", "2026-09-15" ], values["Opened"].values_at(0, -1).pluck("date")
@@ -74,7 +74,7 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
     deposit account: gap, date: Date.new(2026, 9, 13), amount: 500
     lay_balance account: gap, date: Date.new(2026, 9, 13), opening: 0, closing: 550, cash_flow: 500, market_flow: 50
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "comparison", period: "last_30_days")
 
     tail = lines.find { |line| line["name"] == "Gap" }["values"].last(6).map { |point| [ point["date"], point["value"]&.to_f ] }
     assert_equal [ [ "2026-09-10", 110.0 ], [ "2026-09-11", nil ], [ "2026-09-12", 110.0 ], [ "2026-09-13", 121.0 ],
@@ -85,7 +85,7 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
     broker "One", opening: 700, gain: 100
     broker "Two", opening: 900, gain: 100
 
-    get portfolio_path(start_date: "2026-08-20", end_date: "2026-10-31")
+    get section_portfolio_path(key: "comparison", start_date: "2026-08-20", end_date: "2026-10-31")
 
     assert_equal [ "2026-09-15" ], lines.map { |line| line["values"].last["date"] }.uniq
   end
@@ -94,7 +94,7 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
     broker "One", opening: 700, gain: 100
     broker "Two", opening: 900, gain: 100
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "comparison", period: "last_30_days")
 
     assert_equal 114.29, last_levels["One"]
     assert_no_match(/\.\d{3,}/, css_select("#portfolioComparisonChart").sole["data-time-series-chart-series-value"])
@@ -104,7 +104,7 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
     broker "One", opening: 700, gain: 100
     broker "Two", opening: 900, gain: 100
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "comparison", period: "last_30_days")
 
     colors = PortfoliosHelper::COMPARISON_COLORS.first(3)
     assert_equal colors, lines.map { |line| line["color"] }
@@ -117,7 +117,7 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
   test "there is a colour for the portfolio and for every account the comparison takes" do
     7.times { |i| broker "Broker #{i}", opening: 1_000, gain: i }
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "comparison", period: "last_30_days")
 
     assert_equal PortfoliosHelper::COMPARISON_COLORS, lines.map { |line| line["color"] }
   end
@@ -130,7 +130,7 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
 
     [ [ true, "explainer" ], [ false, "explainer_value_return" ] ].each do |known, key|
       Portfolio::Performance.any_instance.stubs(:flows_known?).returns(known)
-      get portfolio_path(period: "last_30_days")
+      get section_portfolio_path(key: "comparison", period: "last_30_days")
       assert_select "#portfolio-comparison p", count: 1, text: I18n.t("portfolios.comparison.#{key}")
     end
   end
@@ -165,7 +165,7 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
 
   # Its money left at the start of its first day, so it is one of the accounts
   # to compare and has no day to draw. That leaves one line beside the whole.
-  test "the section hides when only one of the accounts has a line" do
+  test "the section says so when only one of the accounts has a line" do
     broker "Only", opening: 1_000, gain: 100
     left = create_portfolio_account(family: @user.family, name: "Left")
     left.update!(owner: @user)
@@ -175,10 +175,10 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
     compared = InvestmentStatement.new(@user.family, user: @user).comparison_accounts(period: Period.last_30_days)
     assert_equal %w[Left Only], compared.map(&:name).sort, "the premise"
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "comparison", period: "last_30_days")
 
-    assert_select "[data-section-key=index_chart]", count: 1
-    assert_select "[data-section-key=comparison]", count: 0
+    assert_select "turbo-frame#portfolio_section_comparison", text: I18n.t("portfolios.comparison.unavailable")
+    assert_select "#portfolio-comparison", count: 0
   end
 
   # An overdrawn account can leave the whole with no capital while the others
@@ -201,7 +201,7 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
     broker "Two", opening: 900, gain: 100
     broker("Theirs", opening: 9_000, gain: 100).update!(owner: users(:family_member))
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "comparison", period: "last_30_days")
 
     assert_equal %w[Two One], names.drop(1)
   end
@@ -209,9 +209,9 @@ class PortfoliosComparisonTest < ActionDispatch::IntegrationTest
   # Each line costs a return computation, so the cost stops at the limit.
   test "past five accounts another one adds no query" do
     5.times { |i| broker "Broker #{i}", opening: 1_000, gain: i }
-    five = capture_sql_queries { get portfolio_path(period: "last_30_days") }
+    five = capture_sql_queries { get section_portfolio_path(key: "comparison", period: "last_30_days") }
     broker "Broker 5", opening: 1_000, gain: 5
-    six = capture_sql_queries { get portfolio_path(period: "last_30_days") }
+    six = capture_sql_queries { get section_portfolio_path(key: "comparison", period: "last_30_days") }
 
     assert_equal 6, lines.size
     assert_equal five.size, six.size, (six - five).join("\n")

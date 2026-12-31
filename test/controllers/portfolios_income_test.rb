@@ -21,7 +21,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     pay 30, on: Date.new(2026, 9, 5)
     pay 12, on: Date.new(2026, 3, 5)
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_response :success
     assert_equal "$30.00", css_select("#portfolio-income p.text-3xl").sole.text.squish
@@ -36,7 +36,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     pay 30, on: Date.new(2026, 9, 5)
     income_transaction account: @account, date: Date.new(2026, 9, 6), amount: 7.5
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_equal({ "TSTINC" => "$30.00", "unattributed" => "$7.50", "total" => "$37.50" }, rows)
     assert_select "[data-portfolio-income-row=TSTINC] th", text: /Test Income Fund/
@@ -47,7 +47,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
   test "the table has no unattributed row when every payment names a security" do
     pay 30, on: Date.new(2026, 9, 5)
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_equal %w[TSTINC total], rows.keys
   end
@@ -57,7 +57,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
   test "the table still shows when no payment names a security" do
     income_transaction account: @account, date: Date.new(2026, 9, 6), amount: 7.5
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_equal({ "unattributed" => "$7.50", "total" => "$7.50" }, rows)
     assert_select "#portfolio-income p", text: I18n.t("portfolios.income.payers", count: 0), count: 0
@@ -70,7 +70,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
       entryable: Trade.new(security: @payer, qty: 2, price: 9, currency: "USD", investment_activity_label: "Reinvestment")
     )
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_equal({ "cash_received" => "$12.00", "reinvested" => "$18.00", "trailing_total" => "$30.00" }, figures)
     assert_select "[data-portfolio-income-figure] p.privacy-sensitive", count: 3
@@ -82,17 +82,17 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     other = Security.create!(ticker: "OTHER", name: "Other fund")
     pay 30, on: Date.new(2026, 9, 5)
     reinvest 18, security: @payer
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
     assert_equal %w[cash_received reinvested trailing_total], figures.keys
 
     topped_up = reinvest 13, security: @payer
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
     assert_equal %w[trailing_total], figures.keys
 
     topped_up.destroy!
     income_transaction account: @account, date: Date.new(2026, 9, 5), amount: 20
     reinvest 20, security: other
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
     assert_equal %w[trailing_total], figures.keys
   end
 
@@ -105,7 +105,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
       income_trade account: account, date: Date.new(2026, 9, 6), amount: amount, label: "Interest", security: Security.cash_for(account)
     end
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_equal({ "TSTINC" => "$30.00", "cash" => "$7.00", "total" => "$37.00" }, rows)
     assert_select "[data-portfolio-income-row=cash] th", text: I18n.t("portfolios.income.securities.cash")
@@ -117,12 +117,12 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
   # the overview's card leaves it out.
   test "the section says why the overview's income card differs, only when it does" do
     entry = pay 30, on: Date.new(2026, 9, 5)
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
     assert_select "#portfolio-income-card-note", count: 0
 
     entry.update!(excluded: true)
     pay 12, on: Date.new(2026, 9, 6)
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
     assert_equal "$42.00", rows["total"]
     assert_select "#portfolio-income-card-note", text: /\$12\.00/
     assert_select "#portfolio-income-card-note .privacy-sensitive", text: "$12.00"
@@ -135,7 +135,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     income_transaction account: @account, date: Date.new(2026, 9, 6), amount: 7.5, label: "Interest"
     holding_snapshot account: @account, date: Date.current, qty: 10, price: 50, cost_basis: 40, security: @payer
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     yields = css_select("[data-portfolio-income-row]").to_h { |row| [ row["data-portfolio-income-row"], row.css("td").last.text.squish ] }
     assert_equal({ "TSTINC" => "7.50%", "SOLDX" => "—", "unattributed" => "", "total" => "" }, yields)
@@ -149,7 +149,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     newer = pay 12, on: Date.new(2026, 9, 5)
     unnamed = income_transaction account: @account, date: Date.new(2026, 9, 6), amount: 7.5
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_equal({ newer.id => "$12.00", older.id => "$10.00" }, payments("TSTINC"))
     assert_equal [ newer.id, older.id ], payments("TSTINC").keys
@@ -162,21 +162,21 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     pay 30, on: Date.new(2026, 9, 5)
     reinvest 18, security: @payer
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     sentence = "#portfolio-income-securities-detail-0 p.privacy-sensitive"
     assert_select sentence, text: I18n.t("portfolios.income.payments.reinvested", amount: "$18.00", total: "$30.00")
 
     # More was spent than the income found for it, so no amount is stated.
     reinvest 13, security: @payer
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
     assert_select sentence, count: 0
   end
 
   test "an opened row gives the last twelve months beside the twelve before" do
     { Date.new(2026, 9, 5) => 30, Date.new(2026, 3, 5) => 12, Date.new(2025, 8, 5) => 20, Date.new(2024, 9, 1) => 90 }.each { |date, amount| pay amount, on: date }
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_select "#portfolio-income-securities-detail-0 p.privacy-sensitive",
                   text: I18n.t("portfolios.income.payments.two_years", current: "$42.00", previous: "$20.00"), count: 1
@@ -189,7 +189,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
       income_trade account: account, date: Date.new(2026, 9, day), amount: amount, label: "Interest", security: Security.cash_for(account)
     end
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_equal entries.reverse.map(&:id), payments("cash").keys
   end
@@ -197,7 +197,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
   test "a month of net reversals is drawn on the second bar and named" do
     pay(-8, on: Date.new(2026, 9, 5))
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_equal [ [ 0.0, 8.0 ] ], bars.map { |bar| bar.values_at("income", "expense") }
     assert_equal [ I18n.t("portfolios.income.chart_label"), I18n.t("portfolios.income.reversals") ], legend
@@ -208,7 +208,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     [ Date.new(2026, 9, 5), Date.new(2026, 9, 6) ].each do |reversed_on|
       entries = [ pay(12, on: Date.new(2026, 9, 5)), pay(-12, on: reversed_on) ]
 
-      get portfolio_path(period: "last_30_days")
+      get section_portfolio_path(key: "income", period: "last_30_days")
 
       assert_equal({ "TSTINC" => "$0.00", "total" => "$0.00" }, rows, reversed_on)
       assert_no_match I18n.t("portfolios.income.no_income"), response.body
@@ -217,14 +217,14 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     end
 
     [ 7, -7 ].each { |amount| income_transaction account: @account, date: Date.new(2026, 9, 5), amount: amount }
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
     assert_equal({ "unattributed" => "$0.00", "total" => "$0.00" }, rows)
   end
 
   test "a stock dividend alone, which pays no cash, is nothing paid" do
     pay 0, on: Date.new(2026, 9, 5)
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_equal I18n.t("portfolios.income.no_income"), css_select("#portfolio-income").sole.text.squish
   end
@@ -232,7 +232,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
   test "a period that paid nothing says so, and still gives the twelve months" do
     pay 12, on: Date.new(2026, 3, 5)
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     text = css_select("#portfolio-income").sole.text.squish
     assert_equal "#{I18n.t("portfolios.income.no_income")} #{I18n.t("portfolios.income.trailing_total")}: $12.00", text
@@ -240,7 +240,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
   end
 
   test "a year that paid nothing has no twelve-month figure" do
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_equal I18n.t("portfolios.income.no_income"), css_select("#portfolio-income").sole.text.squish
   end
@@ -250,7 +250,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     pay 30, on: Date.new(2026, 9, 5)
     fee_entry account: @account, date: Date.new(2026, 9, 6), amount: 4
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_equal "$30.00", css_select("#portfolio-income p.text-3xl").sole.text.squish
     assert_equal [ I18n.t("portfolios.income.fees"), "$4.00", I18n.t("portfolios.income.fee_ratio", ratio: "0.20%") ], fees
@@ -260,7 +260,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
   test "a net fee rebate is shown, and fees show in a period with no income" do
     fee_entry account: @account, date: Date.new(2026, 9, 6), amount: -5
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_equal "-$5.00", fees.second
     assert_select "#portfolio-income p", text: I18n.t("portfolios.income.no_income")
@@ -272,12 +272,12 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     income_trade account: yen, date: Date.new(2026, 9, 5), amount: 500, security: @payer
     body = I18n.t("portfolios.income.rate_missing_body", currency: "USD")
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
     assert_select "#portfolio-income p", text: body
     assert_select "#portfolio-income p", text: I18n.t("portfolios.income.no_income")
 
     pay 30, on: Date.new(2026, 9, 5)
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
     assert_select "#portfolio-income p", text: body
     assert_equal "$30.00", rows["total"]
   end
@@ -292,11 +292,11 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     hidden.update!(owner: users(:family_member))
     income_trade account: hidden, date: Date.new(2026, 9, 6), amount: 900, security: @payer
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
     assert_equal "$34.00", rows["total"]
     assert_equal({ "trailing_total" => "$39.00" }, figures)
 
-    get portfolio_path(period: "last_30_days", account_id: other.id)
+    get section_portfolio_path(key: "income", period: "last_30_days", account_id: other.id)
     assert_equal({ "TSTINC" => "$4.00", "total" => "$4.00" }, rows)
     assert_equal({ "trailing_total" => "$9.00" }, figures)
   end
@@ -306,7 +306,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     { Date.new(2026, 8, 6) => 36.4, Date.new(2026, 5, 6) => 30, Date.new(2026, 2, 6) => 30, Date.new(2025, 11, 6) => 30 }.each { |date, amount| pay amount, on: date }
     holding_snapshot account: @account, date: Date.current, qty: 40, price: 50, cost_basis: 40, security: @payer
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_select "#portfolio-income p", text: I18n.t("portfolios.income.no_income")
     assert_select "#portfolio-expected-payments span", text: I18n.t("portfolios.income.expected.inferred")
@@ -315,7 +315,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
 
     travel_to Date.new(2026, 11, 10)
     holding_snapshot account: @account, date: Date.current, qty: 40, price: 50, cost_basis: 40, security: @payer
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
     assert_equal "Around November 06, 2026, not recorded yet", expected("TSTINC").second
   end
 
@@ -323,7 +323,7 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
     [ Date.new(2026, 9, 5), Date.new(2026, 6, 7), Date.new(2026, 5, 8), Date.new(2025, 8, 1) ].each { |date| pay 10, on: date }
     holding_snapshot account: @account, date: Date.current, qty: 40, price: 50, cost_basis: 40, security: @payer
 
-    get portfolio_path(period: "last_30_days")
+    get section_portfolio_path(key: "income", period: "last_30_days")
 
     assert_select "#portfolio-income-securities"
     assert_select "#portfolio-expected-payments", count: 0
@@ -331,9 +331,9 @@ class PortfoliosIncomeTest < ActionDispatch::IntegrationTest
 
   test "the number of queries does not grow with the securities that paid" do
     pay 30, on: Date.new(2026, 9, 5)
-    one = capture_sql_queries { get portfolio_path(period: "last_30_days") }
+    one = capture_sql_queries { get section_portfolio_path(key: "income", period: "last_30_days") }
     3.times { |i| pay 5, on: Date.new(2026, 9, 6), security: Security.create!(ticker: "MORE#{i}", name: "More #{i}") }
-    four = capture_sql_queries { get portfolio_path(period: "last_30_days") }
+    four = capture_sql_queries { get section_portfolio_path(key: "income", period: "last_30_days") }
 
     assert_equal 5, rows.size
     assert_equal one.size, four.size, (four - one).join("\n")

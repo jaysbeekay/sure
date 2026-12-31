@@ -4,6 +4,8 @@ zh-TW:
     account_filter:
       all: 所有帳戶
       aria_label: 顯示的帳戶：%{account}
+    deferred_section:
+      loading: 載入中…
     empty_state:
       add_account: 新增投資帳戶
       description: 您納入財務與報表的證券、退休金與加密貨幣帳戶，會連同餘額一起列在這裡。

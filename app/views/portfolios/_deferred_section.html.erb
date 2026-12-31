@@ -1,0 +1,10 @@
+<%# locals: (statement:, period:, as_of:, key:, account_id:) %>
+<%# Loads when the section is scrolled to, and in a collapsed one when it is
+    opened. The period goes as dates: a key would be saved as the user's
+    default, and this can load after another was picked. `refresh: :morph`, or a
+    morph refresh would put the placeholder back. %>
+<%= turbo_frame_tag "portfolio_section_#{key}",
+      src: section_portfolio_path(key: key, start_date: period.start_date, end_date: period.end_date, account_id: account_id),
+      loading: :lazy, target: "_top", refresh: :morph, class: "block" do %>
+  <p class="px-4 py-8 text-sm text-secondary text-center animate-pulse"><%= t("portfolios.deferred_section.loading") %></p>
+<% end %>
