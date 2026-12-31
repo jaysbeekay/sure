@@ -65,6 +65,19 @@ class PortfoliosDeferredSectionsTest < ActionDispatch::IntegrationTest
     end
   end
 
+  # The page falls back to every account, and says so in its filter. A section
+  # arriving on its own would show their figures under the one account's name.
+  test "a section for an account that can no longer be shown is not found" do
+    account = @accounts.first
+    get section_portfolio_path(key: "income", account_id: account.id)
+    assert_response :success
+
+    account.update!(exclude_from_reports: true)
+
+    get section_portfolio_path(key: "income", account_id: account.id)
+    assert_response :not_found
+  end
+
   test "a section is preview-gated like the page" do
     @user.update!(preferences: @user.preferences.merge("preview_features_enabled" => false))
 

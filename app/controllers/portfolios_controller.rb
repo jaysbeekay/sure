@@ -18,7 +18,9 @@ class PortfoliosController < ApplicationController
   # A section the page leaves to load on its own. Its frame gives the period as
   # dates, which Periodable doesn't save as the user's default.
   def section
-    @section = load_registry.deferred(params[:key])
+    registry = load_registry
+    # Without the account asked for, the figures would be every account's.
+    @section = registry.deferred(params[:key]) if @account || params[:account_id].blank?
     head :not_found unless @section
   end
 
