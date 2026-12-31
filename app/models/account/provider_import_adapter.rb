@@ -264,24 +264,22 @@ class Account::ProviderImportAdapter
       # repayment imported onto a linked Loan/CreditCard account must stay
       # loan_payment/cc_payment (a budgeted expense) rather than being reclassified, so
       # the account-type branches below win over the provider hint.
-      auto_kind = nil
-      auto_category = nil
-      if Transaction::INTERNAL_MOVEMENT_LABELS.include?(detected_label)
-        auto_kind = "funds_movement"
-      elsif detected_label == "Contribution" && (account.investment? || account.crypto?)
-        # Some providers (SnapTrade for Wealthsimple cash accounts) label every
-        # deposit on a bank account CONTRIBUTION. There it is salary or another
-        # inflow, not money moving into an investment, so it keeps its own kind.
-        auto_kind = "investment_contribution"
-        auto_category = account.family.investment_contributions_category
-      elsif account.accountable_type == "Loan" && entry.amount.negative?
-        auto_kind = "loan_payment"
-      end
-      auto_kind ||= kind.presence
+      #
+      # A label a rule set, or the user set or cleared, overrules the provider's
+      # label and hint: the row keeps the kind it has
+      # (Transaction#follow_activity_label!).
+      own_label = entry.transaction.investment_activity_label
+      relabelled = detected_label.present? && own_label.presence != detected_label &&
+        (entry.transaction.locked?(:investment_activity_label) ||
+          entry.transaction.data_enrichments.exists?(attribute_name: "investment_activity_label", source: "rule"))
+      auto_kind = Transaction.kind_for_activity_label(detected_label, account) unless relabelled
+      auto_category = account.family.investment_contributions_category if auto_kind == "investment_contribution"
+      auto_kind ||= "loan_payment" if account.accountable_type == "Loan" && entry.amount.negative?
+      auto_kind ||= kind.presence unless relabelled
 
       # Set investment activity label, kind, and category if detected
       if entry.entryable.is_a?(Transaction)
-        if detected_label.present? && entry.transaction.investment_activity_label.blank?
+        if detected_label.present? && own_label.blank? && !relabelled
           entry.transaction.assign_attributes(investment_activity_label: detected_label)
         end
 
@@ -292,10 +290,12 @@ class Account::ProviderImportAdapter
         # both legs. Deriving it from the transfer also repairs legs an earlier
         # sync already overwrote. An unconfirmed auto-match gets its kinds only
         # in Transfer#confirm!, so until then the leg keeps its own kind.
-        if auto_kind.present?
+        # A relabelled row has no kind of its own here, but its transfer's holds.
+        if auto_kind.present? || relabelled
           transfer = matched_transfer_for(entry)
           transfer = nil if transfer&.pending?
-          entry.transaction.assign_attributes(kind: transfer ? transfer.kind_for_leg(entry.transaction) : auto_kind)
+          leg_kind = transfer ? transfer.kind_for_leg(entry.transaction) : auto_kind
+          entry.transaction.assign_attributes(kind: leg_kind) if leg_kind
         end
 
         # Only while the leg is a contribution: a matched transfer can make it

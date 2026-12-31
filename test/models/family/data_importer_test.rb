@@ -1686,6 +1686,29 @@ class Family::DataImporterTest < ActiveSupport::TestCase
     assert_equal "Cash received", transfer.inflow_transaction.entry.name
   end
 
+  # The file's kind and category are restored as they were kept, even where a
+  # label edited today would change them.
+  test "imports a split line's own label without changing the kind and category in the file" do
+    ndjson = build_ndjson([
+      { type: "Account", data: { id: "brokerage", name: "Brokerage", balance: "0", currency: "USD", accountable_type: "Investment" } },
+      { type: "Category", data: { id: "cat-contributions", name: "Investment Contributions", color: "#FF0000", classification: "expense" } },
+      { type: "Transaction", data: {
+        id: "deposit", account_id: "brokerage", date: "2024-01-15", amount: "-100.00", name: "Deposit", currency: "USD",
+        kind: "investment_contribution", investment_activity_label: "Contribution",
+        split_lines: [
+          { id: "part-a", amount: "-60.00", name: "Part A", kind: "investment_contribution", category_id: "cat-contributions", investment_activity_label: "Other" },
+          { id: "part-b", amount: "-40.00", name: "Part B" }
+        ]
+      } }
+    ])
+
+    Family::DataImporter.new(@family, ndjson).import!
+
+    part = @family.entries.find_by!(name: "Part A").transaction
+    assert_equal [ "Other", "investment_contribution", "Investment Contributions" ],
+                 [ part.investment_activity_label, part.kind, part.category&.name ]
+  end
+
   test "imports split lines without adding omitted parent taxonomy to explicit empty values" do
     ndjson = build_ndjson([
       {
